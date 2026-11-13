@@ -212,7 +212,12 @@ class ComicSourceManager with ChangeNotifier, Init {
       return;
     }
     await for (var entity in Directory(path).list()) {
-      if (entity is File && entity.path.endsWith(".js")) {
+      // `_template_.js` / `_venera_.js` 是模板与类型声明文件，没有 key，
+      // 按源解析只会刷出「key  is invalid」这种无意义报错。
+      final fileName = entity.uri.pathSegments.last;
+      if (entity is File &&
+          entity.path.endsWith(".js") &&
+          !fileName.startsWith("_")) {
         try {
           var source = await ComicSourceParser().parse(
             await entity.readAsString(),
@@ -231,6 +236,44 @@ class ComicSourceManager with ChangeNotifier, Init {
     // Directory listing order is filesystem-defined, so the arrangement has to
     // be re-applied after the scan on every startup and reload.
     _applyOrder();
+    // 「发现 / 分类」只显示设置里登记过的页面标题。直接拷入脚本目录（而不是走
+    // 「添加源」流程）的源没有任何登记项，于是整源在界面上消失；这里给一个
+    // 页面都没登记的源补登记一次，用户精简过的列表不会被复活。
+    _registerMissingSourcePages();
+  }
+
+  void _registerMissingSourcePages() {
+    final explorePages = ((appdata.settings['explore_pages'] as List?) ?? const [])
+        .whereType<String>()
+        .toList();
+    final categoryPages = ((appdata.settings['categories'] as List?) ?? const [])
+        .whereType<String>()
+        .toList();
+    final registeredExplore = explorePages.toSet();
+    final registeredCategory = categoryPages.toSet();
+    var changed = false;
+    for (final source in _sources) {
+      final titles = source.explorePages.map((page) => page.title).toList();
+      final categoryKey = source.categoryData?.key;
+      final hasExplore = titles.any(registeredExplore.contains);
+      final hasCategory =
+          categoryKey != null && registeredCategory.contains(categoryKey);
+      if (hasExplore || hasCategory) continue;
+      for (final title in titles) {
+        if (registeredExplore.add(title)) {
+          explorePages.add(title);
+          changed = true;
+        }
+      }
+      if (categoryKey != null && registeredCategory.add(categoryKey)) {
+        categoryPages.add(categoryKey);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    appdata.settings['explore_pages'] = explorePages;
+    appdata.settings['categories'] = categoryPages;
+    appdata.saveData();
   }
 
   Future reload() async {
@@ -733,6 +776,18 @@ class ExplorePageData {
   /// return a `List` contains `List<Comic>` or `ExplorePagePart`
   final Future<Res<List<Object>>> Function(int index)? loadMixed;
 
+  /// Filter groups shown above the list, in the same format as the search
+  /// options. Sources that do not declare `optionList` on the explore page
+  /// leave this null and are rendered exactly as before.
+  final List<SearchOptions>? filterOptions;
+
+  /// Paged loader that receives the selected filter values, in the order the
+  /// groups are declared in [filterOptions].
+  final ComicListBuilderWithOptions? loadPageWithOptions;
+
+  /// Same as [loadPageWithOptions] but for sources paging by a next token.
+  final ComicListBuilderWithOptionsNext? loadNextWithOptions;
+
   /// Fires when the underlying content changes (for example a remote library
   /// finished synchronising), so the page can rebuild without a manual reload.
   final Listenable? changeListenable;
@@ -754,6 +809,9 @@ class ExplorePageData {
     this.changeListenable,
     this.statusMessage,
     this.onRefresh,
+    this.filterOptions,
+    this.loadPageWithOptions,
+    this.loadNextWithOptions,
   });
 }
 
@@ -818,6 +876,13 @@ class SearchOptions {
   const SearchOptions(this.options, this.label, this.type, this.defaultVal);
 
   String get defaultValue => defaultVal ?? options.keys.firstOrNull ?? "";
+
+  /// Header and separator entries only draw a section title or a line, they
+  /// hold no value and are skipped when the selected values are collected.
+  bool get isDisplayOnly => type == 'header' || type == 'separator';
+
+  /// True for options the user can actually change.
+  bool get isInput => !isDisplayOnly;
 }
 
 typedef CategoryComicsLoader =

@@ -19,6 +19,7 @@ import 'package:venera/foundation/throttled_task_runner.dart';
 import 'package:venera/network/webdav.dart';
 import 'package:venera/network/remote_storage/remote_storage.dart';
 import 'remote_archive_comic.dart';
+import 'package:venera/features/comic_storage/remote_mobi.dart';
 import 'remote_comic_work.dart';
 import 'package:webdav_client/webdav_client.dart' hide File;
 
@@ -901,6 +902,13 @@ class WebDavLibrarySource {
   const WebDavLibrarySource._();
 
   static const sourceKey = 'webdav_library';
+
+  /// Whether [key] names a cloud library source. Their page lists come from the
+  /// archive index, and a big PDF only reports its page count once the whole
+  /// volume has been mirrored, so loading them legitimately takes much longer
+  /// than a network source's small JSON response.
+  static bool isCloudLibrarySourceKey(String? key) =>
+      key != null && (key == sourceKey || key.startsWith('remote_library_'));
   static String get _activeSourceKey =>
       (Zone.current[_webDavLibraryContextKey] as _WebDavLibraryContext?)
           ?.config
@@ -1404,8 +1412,62 @@ class WebDavLibrarySource {
     id.startsWith('/') ? id : config.childFilePath(config.remotePath, id),
   );
 
+  /// 快照里烘焙的是扫描当时的绝对路径。库根目录改过（或旧锚点已失效）后，
+  /// 这些路径会指向不存在的目录，表现为「章节加载失败 / 没有封面」。
+  /// 因此每次读快照都把归档路径改写回当前根目录。
+  static _WebDavComicSnapshot _normalizeSnapshot(
+    WebDavLibraryConfig config,
+    _WebDavComicSnapshot snapshot,
+  ) {
+    final json = snapshot.toJson();
+    if (!_remapArchivePaths(config, json)) return snapshot;
+    return _WebDavComicSnapshot.fromJson(json);
+  }
+
+  static bool _remapArchivePaths(WebDavLibraryConfig config, Object? node) {
+    var changed = false;
+    if (node is Map) {
+      for (final entry in node.entries.toList(growable: false)) {
+        final value = entry.value;
+        if (entry.key == 'path' && value is String) {
+          final remapped = _remapLegacyPath(config, value);
+          if (remapped != value) {
+            node[entry.key] = remapped;
+            changed = true;
+          }
+          continue;
+        }
+        if (_remapArchivePaths(config, value)) changed = true;
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        if (_remapArchivePaths(config, item)) changed = true;
+      }
+    }
+    return changed;
+  }
+
   static bool _isArchiveId(String id) =>
       !id.endsWith('/') && isRemoteComicArchive(id);
+
+  /// 供测试直接校验快照路径改写（真实快照里 archive.path 指向已失效的旧锚点）。
+  @visibleForTesting
+  static Map<String, dynamic> debugRemapSnapshotPaths(
+    Map<String, dynamic> json, {
+    required String root,
+    String? anchor,
+  }) {
+    final config = WebDavLibraryConfig(
+      url: '',
+      user: '',
+      pass: '',
+      remotePath: root,
+      legacyAnchor: anchor,
+    );
+    final copy = jsonDecode(jsonEncode(json)) as Map<String, dynamic>;
+    _remapArchivePaths(config, copy);
+    return copy;
+  }
 
   static ({String directory, String fileName, String title}) _metadataTarget(
     WebDavLibraryConfig config,
@@ -1843,7 +1905,7 @@ class WebDavLibrarySource {
         final archive = await _loadWorkVolume(config, snapshot, volume.id);
         final pages = archive.isPdf
             ? [
-                for (var page = 1; page <= archive.pdfPageCount!; page++)
+                for (var page = 1; page <= (archive.pdfPageCount ?? 0); page++)
                   'pdf:$page',
               ]
             : archive.epubPages ??
@@ -1879,7 +1941,10 @@ class WebDavLibrarySource {
         if (snapshot == null) {
           final cached = _cache.find(config.cacheKey, id);
           if (cached?.isReady == true) {
-            snapshot = _WebDavComicSnapshot.fromJson(cached!.snapshot!);
+            snapshot = _normalizeSnapshot(
+              config,
+              _WebDavComicSnapshot.fromJson(cached!.snapshot!),
+            );
             _snapshotCache[memoryKey] = snapshot;
           }
         }
@@ -1952,7 +2017,10 @@ class WebDavLibrarySource {
       }
       final diskCached = _cache.find(config.cacheKey, id);
       if (diskCached?.isReady == true) {
-        final snapshot = _WebDavComicSnapshot.fromJson(diskCached!.snapshot!);
+        final snapshot = _normalizeSnapshot(
+          config,
+          _WebDavComicSnapshot.fromJson(diskCached!.snapshot!),
+        );
         _snapshotCache[memoryKey] = snapshot;
         if (summaryOnly || snapshot.chaptersInspected) return snapshot;
       }
@@ -2002,7 +2070,10 @@ class WebDavLibrarySource {
       final existing = _cache.find(config.cacheKey, id);
       final previousSnapshot = existing?.snapshot == null
           ? null
-          : _WebDavComicSnapshot.fromJson(existing!.snapshot!);
+          : _normalizeSnapshot(
+              config,
+              _WebDavComicSnapshot.fromJson(existing!.snapshot!),
+            );
       var aggregate = work ?? previousSnapshot?.work;
       var workEntries = rootEntries;
       if (aggregate == null && id.startsWith(remoteComicWorkPrefix)) {
@@ -2100,16 +2171,27 @@ class WebDavLibrarySource {
 
   static List<WebDavLibraryEntry> _archiveFiles(
     List<WebDavLibraryEntry> entries,
-  ) =>
-      entries
-          .where(
-            (entry) =>
-                !entry.isDirectory &&
-                !isIgnoredComicStorageEntry(entry.name) &&
-                isRemoteComicArchive(entry.name),
-          )
-          .toList()
-        ..sort((a, b) => compareComicFileNames(a.name, b.name));
+  ) {
+    final files = entries
+        .where(
+          (entry) =>
+              !entry.isDirectory &&
+              !isIgnoredComicStorageEntry(entry.name) &&
+              isRemoteComicArchive(entry.name),
+        )
+        .toList();
+    // Zero-byte archives cannot be opened at all (the server reports length 0
+    // for them), so they are kept out of the chapter list instead of failing
+    // when the reader asks for the first page.
+    final readable = files.where((entry) => entry.size != 0).toList();
+    if (readable.length != files.length) {
+      Log.info(
+        'WebDAV Library',
+        'Skipping ${files.length - readable.length} empty archive file(s)',
+      );
+    }
+    return readable..sort((a, b) => compareComicFileNames(a.name, b.name));
+  }
 
   static RemoteComicVolume _archiveVolume(
     WebDavLibraryConfig config,
@@ -2117,7 +2199,6 @@ class WebDavLibrarySource {
     String parent, {
     String edition = '',
   }) {
-    final name = RemoteComicVolumeName.parse(file.name);
     return RemoteComicVolume(
       archive: RemoteArchiveComic(
         path: config.childFilePath(
@@ -2128,7 +2209,8 @@ class WebDavLibrarySource {
         eTag: file.eTag,
         modifiedAt: file.modifiedAt,
       ),
-      title: name.title,
+      // 章节名直接使用原文件名（去掉扩展名），不再改写成「第01卷」这类解析结果。
+      title: comicFileStem(file.name),
       edition: edition,
     );
   }
@@ -2188,7 +2270,7 @@ class WebDavLibrarySource {
         directory: directory,
         title: family ?? _directoryName(directory),
         family: family,
-        volumes: separateRemoteComicEditions(volumes),
+        volumes: sortRemoteComicVolumes(volumes),
       ),
       entries: entries,
     );
@@ -2639,7 +2721,8 @@ class WebDavLibrarySource {
           r'^pdf:([1-9][0-9]*)$',
         ).firstMatch(entryName ?? '');
         final page = int.tryParse(match?.group(1) ?? '');
-        if (page == null || page > archive.pdfPageCount!) {
+        final pageCount = archive.pdfPageCount;
+        if (page == null || pageCount == null || page > pageCount) {
           throw const FormatException('PDF page is missing');
         }
         return await RemotePdfReader.renderPage(
@@ -2649,6 +2732,25 @@ class WebDavLibrarySource {
           sourceName: 'remote-pdf:${archive.version}',
           pageNumber: page,
           expectedPageCount: archive.pdfPageCount,
+          cancelToken: token,
+        );
+      }
+      if (archive.isMobi) {
+        final pages = archive.mobiPages;
+        if (pages == null || pages.isEmpty) {
+          throw const FormatException('MOBI file has no images');
+        }
+        // 封面可能来自 EXTH，也可能根本没有：没有时退回第一页，别把空 key
+        // 当成错误抛到图片加载层。
+        final range =
+            RemoteMobiIndex.parsePage(entryName ?? '') ??
+            RemoteMobiIndex.parsePage(pages.first);
+        if (range == null) {
+          throw const FormatException('MOBI page is missing');
+        }
+        return await reader.read(
+          range.$1,
+          range.$2,
           cancelToken: token,
         );
       }
@@ -2921,7 +3023,10 @@ class WebDavLibrarySource {
     final archive = _isArchiveId(pending.comicId)
         ? (_snapshotCache[memoryKey]?.archive ??
               (cached?.isReady == true
-                  ? _WebDavComicSnapshot.fromJson(cached!.snapshot!).archive
+                  ? _normalizeSnapshot(
+                      config,
+                      _WebDavComicSnapshot.fromJson(cached!.snapshot!),
+                    ).archive
                   : null))
         : null;
     await _runMetadataWrite(config, pending.comicId, () async {
@@ -3719,7 +3824,7 @@ class WebDavLibrarySource {
       final work = RemoteComicWork(
         directory: config.childDirectoryPath(id),
         title: _directoryName(config.childDirectoryPath(id)),
-        volumes: separateRemoteComicEditions(volumes),
+        volumes: sortRemoteComicVolumes(volumes),
       );
       return publishWork(work, entries);
     }
@@ -3729,58 +3834,26 @@ class WebDavLibrarySource {
       String parent,
     ) async {
       final files = _archiveFiles(entries);
+      // 一个目录里的压缩包就是同一部作品的各卷：全部放进同一个详情，按文件名自然
+      // 排序。目录里还有子目录时也一样——否则这些卷会被当成一部部独立的书冒到
+      // 上一层去。库根目录例外：根下散放的压缩包各自是一本书，硬合成一条就会造出
+      // 以库名命名的假合集。
       if (files.length >= 2 &&
-          _hasMetadataFile(entries) &&
-          _sortedDirectories(entries).isEmpty &&
+          parent.isNotEmpty &&
           !_imageEntries(
             entries,
           ).any((entry) => !isNamedComicCover(entry.name))) {
         final work = RemoteComicWork(
           directory: config.childDirectoryPath(parent),
           title: _directoryName(config.childDirectoryPath(parent)),
-          volumes: separateRemoteComicEditions([
+          volumes: sortRemoteComicVolumes([
             for (final file in files) _archiveVolume(config, file, parent),
           ]),
         );
         return [await publishWork(work, entries)];
       }
       final comics = <_WebDavDiscoveredDirectory>[];
-      final families = <String, List<WebDavLibraryEntry>>{};
-      final titles = <String, String>{};
       for (final file in files) {
-        final name = RemoteComicVolumeName.parse(file.name);
-        if (!name.numbered) continue;
-        final family = remoteComicSeriesKey(name.series);
-        (families[family] ??= []).add(file);
-        titles.putIfAbsent(family, () => name.series);
-      }
-      final consumed = <String>{};
-      for (final family in families.entries) {
-        if (family.value.length < 2) continue;
-        final ownDirectory =
-            !config.directories.contains(config.childDirectoryPath(parent)) &&
-            family.value.length == files.length &&
-            _sortedDirectories(entries).isEmpty &&
-            !_imageEntries(
-              entries,
-            ).any((entry) => !isNamedComicCover(entry.name));
-        final title = ownDirectory || titles[family.key]!.isEmpty
-            ? _directoryName(config.childDirectoryPath(parent))
-            : titles[family.key]!;
-        final work = RemoteComicWork(
-          directory: config.childDirectoryPath(parent),
-          title: title,
-          family: ownDirectory ? null : title,
-          volumes: separateRemoteComicEditions([
-            for (final file in family.value)
-              _archiveVolume(config, file, parent),
-          ]),
-        );
-        comics.add(await publishWork(work, entries));
-        consumed.addAll(family.value.map((file) => file.name));
-      }
-      for (final file in files) {
-        if (consumed.contains(file.name)) continue;
         _throwIfSynchronizationObsolete(syncRun);
         final archiveId = _joinRelativeDirectoryPath(parent, file.name);
         if (!seenArchives.add(
@@ -3805,6 +3878,28 @@ class WebDavLibrarySource {
     if (rootWork != null) return [rootWork];
     result.addAll(await archives(rootEntries, ''));
 
+    bool hasReadableImages(List<WebDavLibraryEntry> entries) => _imageEntries(
+      entries,
+    ).any((entry) => !isNamedComicCover(entry.name));
+
+    // 目录里只有 mobi/azw3/rar/7z 这类本应用读不了的格式时，不要把它当成一部
+    // 漫画登记（打开才会报 "No images found"），只记一条日志后跳过。
+    void logUnsupportedFormats(String id, List<WebDavLibraryEntry> entries) {
+      const unsupported = {'mobi', 'azw3', 'azw', 'rar', '7z', 'tar', 'txt'};
+      final skipped = [
+        for (final entry in entries)
+          if (!entry.isDirectory &&
+              unsupported.contains(comicFileExtension(entry.name)))
+            entry.name,
+      ];
+      if (skipped.isEmpty) return;
+      Log.info(
+        'WebDAV Library',
+        'Skipping "$id": ${skipped.length} unsupported file(s), '
+        'first is "${skipped.first}"',
+      );
+    }
+
     Future<List<_WebDavDiscoveredDirectory>> scan({
       required WebDavLibraryEntry directory,
       required String id,
@@ -3815,6 +3910,25 @@ class WebDavLibrarySource {
       _throwIfSynchronizationObsolete(syncRun);
       final work = await directoryWork(id, entries, depth);
       if (work != null) return [work];
+      // 目录里只有压缩包时，目录本身只是容器：多个压缩包属于同一部作品，合成一条
+      // 合集记录。否则同一部作品会以「文件夹」和每个「压缩包」各一条记录的形式
+      // 出现在书库里，用户看到的就是一堆重复条目。
+      final directArchives = _archiveFiles(entries);
+      if (directArchives.length > 1 &&
+          !_hasMetadataFile(entries) &&
+          _sortedDirectories(entries).isEmpty &&
+          !_imageEntries(
+            entries,
+          ).any((entry) => !isNamedComicCover(entry.name))) {
+        final container = RemoteComicWork(
+          directory: config.childDirectoryPath(id),
+          title: _directoryName(config.childDirectoryPath(id)),
+          volumes: sortRemoteComicVolumes([
+            for (final file in directArchives) _archiveVolume(config, file, id),
+          ]),
+        );
+        return [await publishWork(container, entries)];
+      }
       final archiveComics = await archives(entries, id);
       final chapterArchives = <_WebDavDiscoveredDirectory>[];
       final version = _directoryContentVersion(directory, entries);
@@ -3840,11 +3954,10 @@ class WebDavLibrarySource {
       }
       final childDirectories = _sortedDirectories(entries);
       if (childDirectories.isEmpty) {
-        return archiveComics.isNotEmpty
-            ? archiveComics
-            : preserveFallback
-            ? current()
-            : const [];
+        if (archiveComics.isNotEmpty) return archiveComics;
+        if (preserveFallback && hasReadableImages(entries)) return current();
+        logUnsupportedFormats(id, entries);
+        return const [];
       }
 
       if (depth >= _maxDiscoveryDepth) {
@@ -3959,7 +4072,9 @@ class WebDavLibrarySource {
       }
 
       if (nested.isNotEmpty) return nested;
-      return preserveFallback ? current() : const [];
+      if (preserveFallback && hasReadableImages(entries)) return current();
+      logUnsupportedFormats(id, entries);
+      return const [];
     }
 
     final failedDirectories = <String>{};
@@ -4007,11 +4122,29 @@ class WebDavLibrarySource {
     final unique = {
       for (final comic in result) comic.id: comic,
     }.values.toList();
-    unique.sort(
+    // 合集记录已经代表了它所有的卷。同一部作品如果既生成了合集、又在上级目录的
+    // 归档扫描里各生成一条卷记录，书库里就会出现「合集 + 每个卷」两份重复条目，
+    // 因此这里把属于某个合集的卷记录剔除掉。
+    final volumePaths = <String>{
+      for (final comic in unique)
+        if (comic.work != null)
+          for (final volume in comic.work!.volumes) volume.id,
+    };
+    final listed = volumePaths.isEmpty
+        ? unique
+        : unique
+              .where(
+                (comic) =>
+                    comic.work != null ||
+                    comic.archiveFile == null ||
+                    !volumePaths.contains(_archivePath(config, comic.id)),
+              )
+              .toList();
+    listed.sort(
       (a, b) =>
           compareComicFileNames(a.work?.title ?? a.id, b.work?.title ?? b.id),
     );
-    return unique;
+    return listed;
   }
 
   static ({String? eTag, int? modifiedAt}) _directoryContentVersion(
@@ -4077,6 +4210,8 @@ class WebDavLibrarySource {
     String comicId,
     String epId,
   ) async {
+    // 空 key 说明这条记录没有封面/图片，拼出来的地址只会是服务器根目录，直接拒绝。
+    if (imageKey.trim().isEmpty) return <String, dynamic>{};
     final config = WebDavLibraryConfig.fromSettings();
     if (imageKey.startsWith(remoteArchiveImagePrefix) ||
         imageKey.startsWith(remoteComicWorkImagePrefix)) {
@@ -4101,6 +4236,7 @@ class WebDavLibrarySource {
     String imageKey,
     String? comicId,
   ) async {
+    if (imageKey.trim().isEmpty) return <String, dynamic>{};
     final config = WebDavLibraryConfig.fromSettings();
     if (imageKey.startsWith(remoteArchiveImagePrefix) ||
         imageKey.startsWith(remoteComicWorkImagePrefix)) {

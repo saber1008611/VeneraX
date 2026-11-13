@@ -12,10 +12,37 @@ import 'package:venera/utils/translations.dart';
 import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/image.dart';
 import 'package:venera/foundation/image_provider/avif_fallback.dart';
+import 'package:venera/foundation/log.dart';
 
 import 'app_dio.dart';
+import 'image_load_queue.dart';
 
 const _imageStreamIdleTimeout = Duration(seconds: 30);
+
+/// 内置源（例如云盘漫画库、压缩包内页）会把不可直接请求的 key（`remote-zip:…`）
+/// 交给 `loadBytes` 解码。若配置里没有 `loadBytes`，这个 key 不是 URL，
+/// 直接请求只会得到 `builder error for url` 并刷满日志，所以先判断一次。
+/// 有些源把协议相对地址（`//host/path`）自行拼成 `https:////host/path`，或者把
+/// 目录和文件名用多余的斜杠连起来。这样的地址不会被当成合法 URL，请求会直接失败，
+/// 所以先把协议后面的斜杠收拢成两个。
+String _normalizeImageUrl(String url) {
+  final value = url.trim();
+  final match = RegExp(r'^(https?):/+').firstMatch(value);
+  if (match != null) {
+    return '${match.group(1)}://${value.substring(match.end)}';
+  }
+  if (value.startsWith('//')) {
+    return 'https:$value';
+  }
+  return value;
+}
+
+bool _isFetchableImageUrl(String url) {
+  final uri = Uri.tryParse(_normalizeImageUrl(url));
+  return uri != null &&
+      (uri.scheme == 'http' || uri.scheme == 'https') &&
+      uri.host.isNotEmpty;
+}
 
 /// Loads image bytes for a built-in (Dart) source and cancels its work.
 typedef ComicImageBytesLoader =
@@ -89,6 +116,10 @@ abstract class ImageDownloader {
     String? sourceKey, [
     String? cid,
   ]) async* {
+    // 没有封面时上游会传空字符串。若照原样交给源去拼地址，会拼出服务器根目录
+    // （例如 WebDAV 的 `/dav/`）并拿到 405，日志里全是噪音，因此直接跳过。
+    if (url.trim().isEmpty) return;
+
     // Apply AVIF fallback if this URL previously failed to decode.
     url = AvifFallbackRegistry.instance.applyFallback(url);
 
@@ -149,6 +180,15 @@ abstract class ImageDownloader {
       }
     }
 
+    final normalizedUrl = _normalizeImageUrl((configs['url'] as String?) ?? url);
+    if (loadBytes == null && !_isFetchableImageUrl(normalizedUrl)) {
+      Log.info(
+        "图片",
+        "缩略图地址无法直接请求，已跳过：$normalizedUrl",
+      );
+      return;
+    }
+
     var buffer = <int>[];
     if (loadBytes != null) {
       buffer = await loadBytes(CancelToken());
@@ -162,10 +202,7 @@ abstract class ImageDownloader {
         ),
       );
 
-      String requestUrl = configs['url'] ?? url;
-      if (requestUrl.startsWith('//')) {
-        requestUrl = 'https:$requestUrl';
-      }
+      String requestUrl = normalizedUrl;
       var req = await requestImageWithHeaderTimeout(
         dio,
         requestUrl,
@@ -235,13 +272,22 @@ abstract class ImageDownloader {
     String cid,
     String eid, {
     void Function(Duration? retryAfter)? onRateLimited,
+    int priority = ImageLoadQueue.page,
   }) {
     final cacheKey = imageCacheKey(imageKey, sourceKey, cid, eid);
     if (_loadingImages.containsKey(cacheKey)) {
       return _loadingImages[cacheKey]!.stream;
     }
     final stream = _StreamWrapper<ImageDownloadProgress>(
-      _loadComicImage(imageKey, sourceKey, cid, eid, false, onRateLimited),
+      _loadComicImage(
+        imageKey,
+        sourceKey,
+        cid,
+        eid,
+        false,
+        onRateLimited,
+        priority,
+      ),
       (wrapper) {
         _loadingImages.remove(cacheKey);
       },
@@ -258,7 +304,15 @@ abstract class ImageDownloader {
     String eid, {
     bool forDownload = false,
   }) {
-    return _loadComicImage(imageKey, sourceKey, cid, eid, forDownload);
+    return _loadComicImage(
+      imageKey,
+      sourceKey,
+      cid,
+      eid,
+      forDownload,
+      null,
+      ImageLoadQueue.preload,
+    );
   }
 
   static Stream<ImageDownloadProgress> _loadComicImage(
@@ -268,6 +322,7 @@ abstract class ImageDownloader {
     String eid, [
     bool forDownload = false,
     void Function(Duration? retryAfter)? onRateLimited,
+    int priority = ImageLoadQueue.page,
   ]) async* {
     // Apply AVIF fallback if this URL previously failed to decode.
     imageKey = AvifFallbackRegistry.instance.applyFallback(imageKey);
@@ -309,7 +364,19 @@ abstract class ImageDownloader {
     }
     var retryLimit = 5;
     var netRetries = 3;
+    if (configs['loadBytes'] == null &&
+        !_isFetchableImageUrl((configs['url'] as String?) ?? imageKey)) {
+      Log.error(
+        "图片",
+        "图片地址无法直接请求，已跳过：${(configs['url'] as String?) ?? imageKey}",
+      );
+      return;
+    }
     while (true) {
+      // Hold a slot for the request: the page on screen must not queue behind
+      // the preload window, and a burst of requests is what makes a site
+      // rate-limit one of them and retry it seconds later.
+      await ImageLoadQueue.acquire(priority);
       try {
         configs['headers'] ??= {'user-agent': webUA};
 
@@ -342,7 +409,7 @@ abstract class ImageDownloader {
 
           var req = await requestImageWithHeaderTimeout(
             dio,
-            configs['url'] ?? imageKey,
+            _normalizeImageUrl(configs['url'] ?? imageKey),
             data: configs['data'],
           );
           var stream =
@@ -448,6 +515,7 @@ abstract class ImageDownloader {
         // 4xx（非 429）或重试次数耗尽：重试无益，快速失败。
         rethrow;
       } finally {
+        ImageLoadQueue.release();
         if (onLoadFailed != null) {
           (configs['onLoadFailed'] as JSInvokable).free();
         }

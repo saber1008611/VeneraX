@@ -3,11 +3,19 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:venera/features/comic_storage/comic_storage.dart';
+import 'package:venera/features/comic_storage/remote_mobi.dart';
 
 const remoteArchiveImagePrefix = 'remote-zip:';
 
+const remoteMobiExtensions = {'mobi', 'azw', 'azw3', 'prc'};
+
+/// Kindle books (MOBI/AZW/AZW3) are read page by page through the record table.
+bool isRemoteMobiFile(String name) =>
+    remoteMobiExtensions.contains(comicFileExtension(name));
+
 bool isRemoteComicArchive(String name) =>
-    const {'zip', 'cbz', 'epub', 'pdf'}.contains(comicFileExtension(name));
+    const {'zip', 'cbz', 'epub', 'pdf'}.contains(comicFileExtension(name)) ||
+    isRemoteMobiFile(name);
 
 /// A persisted remote comic page index, without image contents or native handles.
 class RemoteArchiveComic {
@@ -20,6 +28,8 @@ class RemoteArchiveComic {
     this.epubPages,
     this.pdfPageCount,
     String? pdfReadId,
+    this.mobiPages,
+    String? mobiReadId,
     this.metadata,
     this.embeddedMetadata,
     this.chapters = const {},
@@ -28,6 +38,13 @@ class RemoteArchiveComic {
   }) : pdfReadId =
            pdfReadId ??
            (comicFileExtension(path) == 'pdf' &&
+                   !(eTag?.isNotEmpty ?? false) &&
+                   modifiedAt == null
+               ? '${DateTime.now().microsecondsSinceEpoch}-${_nextPdfReadId++}'
+               : null),
+       mobiReadId =
+           mobiReadId ??
+           (isRemoteMobiFile(path) &&
                    !(eTag?.isNotEmpty ?? false) &&
                    modifiedAt == null
                ? '${DateTime.now().microsecondsSinceEpoch}-${_nextPdfReadId++}'
@@ -46,11 +63,19 @@ class RemoteArchiveComic {
 
   final int? pdfPageCount;
 
+  /// MOBI/AZW3 image records in reading order, encoded as `<offset>:<length>`.
+  final List<String>? mobiPages;
+
+  /// A MOBI book has no archive fingerprint either; refreshes must not reuse
+  /// bytes from a previous same-size file.
+  final String? mobiReadId;
+
   /// An unvalidated PDF has no ZIP directory fingerprint; refreshes must not
   /// reuse bytes from a previous same-size file. Clones keep this identity.
   final String? pdfReadId;
 
   bool get isPdf => comicFileExtension(path) == 'pdf';
+  bool get isMobi => isRemoteMobiFile(path);
   bool get _isEpub => comicFileExtension(path) == 'epub';
 
   /// Effective metadata after any sidecar fields have been merged by the source.
@@ -64,15 +89,18 @@ class RemoteArchiveComic {
 
   bool get isInspected => isPdf
       ? (pdfPageCount ?? 0) > 0
+      : isMobi
+      ? mobiPages?.isNotEmpty == true
       : index != null && (!_isEpub || epubPages != null);
 
   /// Display titles retain an explicit volume/chapter root without changing IDs.
   Map<String, String> get chapterTitles {
     final zip = index;
-    if ((zip == null && !isPdf) || metadata?.chapters?.isNotEmpty == true) {
+    if ((zip == null && !isPdf && !isMobi) ||
+        metadata?.chapters?.isNotEmpty == true) {
       return chapters;
     }
-    final root = _isEpub || isPdf ? '' : _archiveLayout(zip!).root;
+    final root = _isEpub || isPdf || isMobi ? '' : _archiveLayout(zip!).root;
     final rootName = root.isEmpty
         ? ''
         : root.substring(0, root.length - 1).trim();
@@ -102,6 +130,8 @@ class RemoteArchiveComic {
   /// All visible image pages, independent of metadata chapter ranges.
   int? get pageCount => isPdf
       ? pdfPageCount
+      : isMobi
+      ? mobiPages?.length
       : _isEpub
       ? epubPages?.length
       : index?.entries
@@ -126,6 +156,7 @@ class RemoteArchiveComic {
             modifiedAt,
             index?.toJson(),
             if (isPdf && pdfReadId != null) pdfReadId,
+            if (isMobi && mobiReadId != null) mobiReadId,
           ]),
         ),
       )
@@ -170,6 +201,14 @@ class RemoteArchiveComic {
     if (isPdf && pdfPageCount != null) {
       return _withPdfLayout(pdfPageCount!, effective, embeddedMetadata);
     }
+    if (isMobi && mobiPages != null) {
+      return _withMobiLayout(
+        mobiPages!,
+        effective,
+        embeddedMetadata,
+        cover: coverEntry!,
+      );
+    }
     final zip = index;
     if (zip == null || (_isEpub && epubPages == null)) {
       effective?.validateChapterRanges();
@@ -182,6 +221,8 @@ class RemoteArchiveComic {
         epubPages: epubPages,
         pdfPageCount: pdfPageCount,
         pdfReadId: pdfReadId,
+        mobiPages: mobiPages,
+        mobiReadId: mobiReadId,
         metadata: effective,
         embeddedMetadata: embeddedMetadata,
         chapters: chapters,
@@ -218,6 +259,19 @@ class RemoteArchiveComic {
         pdf.pageCount,
         metadata ?? pdf.metadata,
         pdf.metadata,
+      );
+    }
+    if (isMobi) {
+      final mobi = await RemoteMobiIndex.read(
+        size: size,
+        read: read,
+        fallbackTitle: comicFileStem(path),
+      );
+      return _withMobiLayout(
+        mobi.pages,
+        metadata ?? mobi.metadata,
+        mobi.metadata,
+        cover: mobi.coverEntry,
       );
     }
     final zip = index ?? await RemoteZipIndex.read(fileSize: size, read: read);
@@ -356,6 +410,44 @@ class RemoteArchiveComic {
     );
   }
 
+  RemoteArchiveComic _withMobiLayout(
+    List<String> pages,
+    ComicMetaData? effective,
+    ComicMetaData? embedded, {
+    required String cover,
+  }) {
+    if (pages.isEmpty) {
+      throw const FormatException('MOBI book contains no pages');
+    }
+    effective?.validateChapterRanges(pageCount: pages.length);
+    final names = <String, String>{};
+    final groups = <String, List<String>>{};
+    if (effective?.chapters?.isNotEmpty == true) {
+      for (var i = 0; i < effective!.chapters!.length; i++) {
+        final chapter = effective.chapters![i];
+        final id = '__mobi_range_$i';
+        names[id] = chapter.title;
+        groups[id] = pages.sublist(chapter.start - 1, chapter.end);
+      }
+    } else {
+      names['__root__'] = 'Images';
+      groups['__root__'] = List<String>.from(pages);
+    }
+    return RemoteArchiveComic(
+      path: path,
+      size: size,
+      eTag: eTag,
+      modifiedAt: modifiedAt,
+      mobiPages: List<String>.unmodifiable(pages),
+      mobiReadId: mobiReadId,
+      metadata: effective,
+      embeddedMetadata: embedded,
+      chapters: names,
+      chapterImages: groups,
+      coverEntry: cover,
+    );
+  }
+
   RemoteArchiveComic _withPdfLayout(
     int count,
     ComicMetaData? effective,
@@ -401,6 +493,8 @@ class RemoteArchiveComic {
     'modifiedAt': modifiedAt,
     if (index != null) 'index': index!.toJson(),
     if (epubPages != null) 'epubPages': epubPages,
+    if (mobiPages != null) 'mobiPages': mobiPages,
+    if (mobiReadId != null) 'mobiReadId': mobiReadId,
     if (pdfPageCount != null) 'pdfPageCount': pdfPageCount,
     if (pdfReadId != null) 'pdfReadId': pdfReadId,
     if (metadata != null) 'metadata': metadata!.toJson(),
@@ -432,6 +526,10 @@ class RemoteArchiveComic {
       epubPages: json['epubPages'] is List
           ? List<String>.from(json['epubPages'] as List)
           : null,
+      mobiPages: json['mobiPages'] is List
+          ? List<String>.from(json['mobiPages'] as List)
+          : null,
+      mobiReadId: json['mobiReadId'] as String?,
       pdfPageCount: json['pdfPageCount'] as int?,
       pdfReadId: json['pdfReadId'] as String?,
       metadata: metadata,

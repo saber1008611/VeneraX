@@ -374,7 +374,13 @@ class _NormalComicChaptersState extends State<_NormalComicChapters>
                   : buildNormalTitle(
                       context,
                       reverse: reverse,
-                      onToggleOrder: () => setState(() => reverse = !reverse),
+                      onToggleOrder: () => setState(() {
+                        reverse = !reverse;
+                        // Remember the choice: reopening a comic used to reset
+                        // the order to the global default every time.
+                        appdata.settings["reverseChapterOrder"] = reverse;
+                        appdata.saveData();
+                      }),
                       onCustomizeOrder: _customizeOrder,
                     ),
             ),
@@ -791,7 +797,13 @@ class _GroupedComicChaptersState extends State<_GroupedComicChapters>
                   : buildNormalTitle(
                       context,
                       reverse: reverse,
-                      onToggleOrder: () => setState(() => reverse = !reverse),
+                      onToggleOrder: () => setState(() {
+                        reverse = !reverse;
+                        // Remember the choice: reopening a comic used to reset
+                        // the order to the global default every time.
+                        appdata.settings["reverseChapterOrder"] = reverse;
+                        appdata.saveData();
+                      }),
                       onCustomizeOrder: _customizeOrder,
                     ),
             ),

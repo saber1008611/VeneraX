@@ -2,6 +2,13 @@ part of 'reader.dart';
 
 const _readerPageLoadTimeout = Duration(seconds: 30);
 
+/// A cloud-library volume builds its page list from the archive index, and a big
+/// PDF cannot report its page count before the whole file has been mirrored, so
+/// the page list takes far longer than 30 seconds on the first open. Timing out
+/// there showed "Network error" while the download kept running, and the retry
+/// only appeared to work because the mirror had finished in the meantime.
+const _readerCloudLibraryPageLoadTimeout = Duration(minutes: 4);
+
 class _ReaderImages extends StatefulWidget {
   const _ReaderImages({super.key});
 
@@ -136,7 +143,11 @@ class _ReaderImagesState extends State<_ReaderImages> {
                   .comicSource!
                   .loadComicPages!(reader.widget.cid, cp)
                   .timeout(
-                    _readerPageLoadTimeout,
+                    WebDavLibrarySource.isCloudLibrarySourceKey(
+                          reader.type.sourceKey,
+                        )
+                        ? _readerCloudLibraryPageLoadTimeout
+                        : _readerPageLoadTimeout,
                     onTimeout: () => const Res.error("Network error"),
                   );
         if (!mounted) return;
@@ -180,7 +191,27 @@ class _ReaderImagesState extends State<_ReaderImages> {
     if (reader.isLoading) {
       // Finish the old view's cancellation before starting this one's loads.
       Future.microtask(load);
-      return const Center(child: CircularProgressIndicator());
+      if (!WebDavLibrarySource.isCloudLibrarySourceKey(reader.type.sourceKey)) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      // A big PDF only reports its page count once the volume is mirrored, which
+      // takes a while on the first open: say so instead of a bare spinner.
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 16),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 32),
+              child: Text(
+                "正在准备云盘文献，大体积 PDF 首次打开需要先下载整卷…".tl,
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ],
+        ),
+      );
     } else if (error != null) {
       return GestureDetector(
         onTap: () {
@@ -311,7 +342,11 @@ void _precacheImage(int page, BuildContext context) {
 
 /// [_preDownloadImage] is used to download the image for the given page.
 /// The image is downloaded using the [CacheManager] and saved to the local storage.
-void _preDownloadImage(int page, BuildContext context) {
+void _preDownloadImage(
+  int page,
+  BuildContext context, {
+  int priority = ImageLoadQueue.preload,
+}) {
   if (page <= 0 || page > context.reader.images!.length) {
     return;
   }
@@ -323,7 +358,13 @@ void _preDownloadImage(int page, BuildContext context) {
   var cid = reader.cid;
   var eid = reader.eid;
   var sourceKey = reader.type.comicSource?.key;
-  ImageDownloader.loadComicImage(imageKey, sourceKey, cid, eid);
+  ImageDownloader.loadComicImage(
+    imageKey,
+    sourceKey,
+    cid,
+    eid,
+    priority: priority,
+  );
 }
 
 void _preDownloadImageEntry(
@@ -342,6 +383,7 @@ void _preDownloadImageEntry(
     reader.type.comicSource?.key,
     reader.cid,
     eid,
+    priority: ImageLoadQueue.preload,
   );
 }
 

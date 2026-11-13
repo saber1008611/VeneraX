@@ -699,15 +699,17 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   ) ??
                   false)
                 SelectSetting(
-                  title: "Split wide pages".tl,
+                  title: "拆分 / 合并双页".tl,
                   settingKey: "splitWidePages",
                   optionTranslation: {
-                    "off": "Off".tl,
-                    "rightFirst": "Right half first".tl,
-                    "leftFirst": "Left half first".tl,
+                    "off": "关闭".tl,
+                    "rightFirst": "拆分双页（右半在前）".tl,
+                    "leftFirst": "拆分双页（左半在前）".tl,
+                    DoublePageMerge.leftFirstValue: "合并双页（左页在前）".tl,
+                    DoublePageMerge.rightFirstValue: "合并双页（右页在前）".tl,
                   },
                   help:
-                      "Cuts a landscape page, usually two pages scanned as one, down the middle and shows each half on a screen of its own. Only applies with one image per screen. For comics read right to left, choose \"Right half first\"."
+                      "「拆分」把一张横图从中间切成两半，各占一屏；「合并」把相邻两页并排显示在一条里，像翻开的书页。从右往左读的漫画请选「右半在前」或「右页在前」。"
                           .tl,
                   onChanged: () {
                     widget.onChanged?.call("splitWidePages");
@@ -738,15 +740,17 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               if ((_effectiveSetting('readerMode') as String?) ==
                   'continuousTopToBottom')
                 SelectSetting(
-                  title: "Split wide pages".tl,
+                  title: "拆分 / 合并双页".tl,
                   settingKey: "splitWidePages",
                   optionTranslation: {
-                    "off": "Off".tl,
-                    "rightFirst": "Right half on top".tl,
-                    "leftFirst": "Left half on top".tl,
+                    "off": "关闭".tl,
+                    "rightFirst": "拆分双页（右半在上）".tl,
+                    "leftFirst": "拆分双页（左半在上）".tl,
+                    DoublePageMerge.leftFirstValue: "合并双页（左页在前）".tl,
+                    DoublePageMerge.rightFirstValue: "合并双页（右页在前）".tl,
                   },
                   help:
-                      "Cuts a landscape page, usually two pages scanned as one, down the middle and stacks the halves so each fills the screen width. For comics read right to left, choose \"Right half on top\"."
+                      "「拆分」把一张横图从中间切成两半，上下叠放并各占满一屏宽；「合并」把相邻两页左右并排显示在同一条里。从右往左读的漫画请选「右半在上」或「右页在前」。"
                           .tl,
                   onChanged: () {
                     widget.onChanged?.call("splitWidePages");
@@ -769,6 +773,29 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   max: 50,
                   onChanged: () {
                     widget.onChanged?.call("readerPageSpacing");
+                  },
+                  comicId: isEnabledSpecificSettings ? widget.comicId : null,
+                  comicSource: isEnabledSpecificSettings
+                      ? widget.comicSource
+                      : null,
+                  useDeviceSettings: useDeviceSpecificSettings,
+                ),
+              if ((_effectiveSetting('readerMode') as String?)?.startsWith(
+                    'continuous',
+                  ) ??
+                  false)
+                _SliderSetting(
+                  title: "合并双页的图片大小".tl,
+                  description:
+                      "只影响「合并双页」：100% 正好填满一栏；调小后两页并排的一条会变窄居中，"
+                              "调大后整条按比例放大（超出屏幕的部分会被裁掉）。"
+                          .tl,
+                  settingsIndex: "mergeDoublePageSize",
+                  interval: 5,
+                  min: 20,
+                  max: 300,
+                  onChanged: () {
+                    widget.onChanged?.call("mergeDoublePageSize");
                   },
                   comicId: isEnabledSpecificSettings ? widget.comicId : null,
                   comicSource: isEnabledSpecificSettings

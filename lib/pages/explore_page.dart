@@ -5,7 +5,9 @@ import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/global_state.dart';
 import 'package:venera/foundation/res.dart';
+import 'package:venera/pages/categories_page.dart';
 import 'package:venera/pages/comic_source_page.dart';
+import 'package:venera/pages/search_page.dart';
 import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/utils/ext.dart';
 import 'package:venera/utils/translations.dart';
@@ -27,23 +29,47 @@ class _ExplorePageState extends State<ExplorePage>
 
   late List<String> pages;
 
-  /// Keeps only the first explore page of each source.
+  /// Keeps the explore pages of every source that is enabled in the settings.
   ///
   /// A source may declare several explore pages (for example "Recent" and
-  /// "Ranking"). Showing each of them as its own tab repeats the same source in
-  /// the tab bar, so only the first page of a source is shown here. The
-  /// remaining pages are listed in the category page of that source.
+  /// "Ranking"). Once one page of a source is enabled, all of its pages are
+  /// shown, so a page that a source gains later (a ranking page, a filter page)
+  /// shows up without the user having to tick it in the settings again.
   static List<String> filterExplorePages(List<String> configured) {
     var titles = <String>{};
     for (var source in ComicSource.all()) {
-      for (var page in source.explorePages) {
-        if (configured.contains(page.title)) {
+      if (source.explorePages.any((page) => configured.contains(page.title))) {
+        for (var page in source.explorePages) {
           titles.add(page.title);
-          break;
         }
       }
     }
     var result = configured.where(titles.contains).toList();
+    // 同源新增的页接在该源已配置的页后面，保持用户自己的顺序。
+    for (var source in ComicSource.all()) {
+      final sourcePages = source.explorePages
+          .map((page) => page.title)
+          .where(titles.contains)
+          .toList();
+      if (sourcePages.isEmpty) {
+        continue;
+      }
+      final anchor = sourcePages.firstWhere(
+        (title) => result.contains(title),
+        orElse: () => '',
+      );
+      if (anchor.isEmpty) {
+        continue;
+      }
+      var insertAt = result.indexOf(anchor) + 1;
+      for (final title in sourcePages) {
+        if (result.contains(title)) {
+          continue;
+        }
+        result.insert(insertAt, title);
+        insertAt++;
+      }
+    }
     // 运行时源（云盘漫画库）不在设置的清单里，直接把它们的发现页追加到末尾，
     // 这样新建的库不需要手动去「发现页设置」里勾选就能看到内容。
     for (var source in ComicSource.all()) {
@@ -145,13 +171,59 @@ class _ExplorePageState extends State<ExplorePage>
     return comicSource;
   }
 
+  /// 发现页每个源只显示一页（见 [filterExplorePages]），这一页统一用该源
+  /// 「分类」页的标题，和「分类」页里的同名标题保持一致。
+  String tabLabel(String page) {
+    final source = findSource(page);
+    final categoryTitle = source.categoryData?.title;
+    if (categoryTitle != null && categoryTitle.isNotEmpty) {
+      return categoryTitle;
+    }
+    return page.ts(source.key);
+  }
+
   TabPageSelectorItem buildSelectorItem(String page) {
     final source = findSource(page);
     final pageLabel = page.ts(source.key);
+    final categoryTitle = source.categoryData?.title;
     return TabPageSelectorItem(
-      label: source.name,
-      subtitle: pageLabel == source.name ? null : pageLabel,
+      label: categoryTitle ?? source.name,
+      subtitle: categoryTitle == null && pageLabel != source.name
+          ? pageLabel
+          : null,
       searchTerms: '${source.key} $page',
+    );
+  }
+
+  /// 长按发现页的标题：跳到「分类」页里同名的那一页。
+  void openCategoryOf(String page) {
+    final source = findSource(page);
+    final categoryKey = source.categoryData?.key;
+    if (categoryKey == null) {
+      return;
+    }
+    // 「分类」页只显示设置里勾选的分类，没有勾选就先补上，否则跳过去是空的。
+    final configured = List<String>.from(
+      (appdata.settings['categories'] as List?)?.whereType<String>() ?? const [],
+    );
+    if (!configured.contains(categoryKey)) {
+      configured.add(categoryKey);
+      appdata.settings['categories'] = configured;
+      appdata.saveData();
+    }
+    CategoriesPage.openCategory(context, categoryKey);
+  }
+
+  Tab buildTab(String page) {
+    final source = findSource(page);
+    final label = tabLabel(page);
+    final canJump = source.categoryData != null;
+    return Tab(
+      key: Key(page),
+      child: GestureDetector(
+        onLongPress: canJump ? () => openCategoryOf(page) : null,
+        child: Text(label),
+      ),
     );
   }
 
@@ -190,13 +262,7 @@ class _ExplorePageState extends State<ExplorePage>
     Widget tabBar = Material(
       child: AppTabBar(
         key: PageStorageKey(pages.toString()),
-        tabs: List.generate(
-          pages.length,
-          (index) => Tab(
-            text: selectorItems[index].subtitle ?? selectorItems[index].label,
-            key: Key(pages[index]),
-          ),
-        ),
+        tabs: pages.map(buildTab).toList(),
         controller: controller,
         trailing: TabPageSelectorButton(
           controller: controller,
@@ -338,6 +404,40 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
 
   VoidCallback? refreshHandler;
 
+  /// Selected value of every filter group, in declaration order. Empty when
+  /// the page declares no filters.
+  late List<String> _filterValues;
+
+  List<SearchOptions> get _filters => data.filterOptions ?? const [];
+
+  String get _filterStorageKey =>
+      'explore_filters::$comicSourceKey::${widget.title}';
+
+  List<String> _loadFilterValues() {
+    final filters = _filters;
+    if (filters.isEmpty) {
+      return [];
+    }
+    final stored = appdata.settings[_filterStorageKey];
+    final values = <String>[];
+    for (var i = 0; i < filters.length; i++) {
+      final filter = filters[i];
+      if (stored is List &&
+          i < stored.length &&
+          stored[i] is String &&
+          filter.options.containsKey(stored[i])) {
+        values.add(stored[i] as String);
+      } else {
+        values.add(filter.defaultValue);
+      }
+    }
+    return values;
+  }
+
+  bool get _supportsFilters =>
+      _filters.isNotEmpty &&
+      (data.loadPageWithOptions != null || data.loadNextWithOptions != null);
+
   void onSettingsChanged() {
     var explorePages = appdata.settings["explore_pages"];
     if (!explorePages.contains(widget.title)) {
@@ -354,6 +454,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
         if (d.title == widget.title) {
           data = d;
           comicSourceKey = source.key;
+          _filterValues = _loadFilterValues();
           appdata.settings.addListener(onSettingsChanged);
           return;
         }
@@ -383,15 +484,28 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
         },
       );
     } else if (data.loadPage != null || data.loadNext != null) {
-      return ComicList(
+      final list = ComicList(
         enablePageStorage: true,
-        loadPage: data.loadPage,
-        loadNext: data.loadNext,
+        loadPage: _supportsFilters && data.loadPageWithOptions != null
+            ? (page) => data.loadPageWithOptions!(page, _filterValues)
+            : data.loadPage,
+        loadNext: _supportsFilters && data.loadNextWithOptions != null
+            ? (next) => data.loadNextWithOptions!(next, _filterValues)
+            : data.loadNext,
         key: const PageStorageKey("comic_list"),
         controller: scrollController,
         refreshHandlerCallback: (c) {
           refreshHandler = c;
         },
+      );
+      if (!_supportsFilters) {
+        return list;
+      }
+      return Column(
+        children: [
+          _buildFilterBar(context),
+          Expanded(child: list),
+        ],
       );
     } else if (data.loadMixed != null) {
       return _MixedExplorePage(
@@ -406,6 +520,163 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
     } else {
       return const Center(child: Text("Empty Page"));
     }
+  }
+
+  /// Human readable form of one selected filter, empty when it is untouched.
+  String _filterSummary(SearchOptions filter, String value) {
+    if (filter.isDisplayOnly || value == filter.defaultValue) {
+      return '';
+    }
+    switch (filter.type) {
+      case 'checkbox':
+        return value == 'true' ? filter.label : '';
+      case 'tristate':
+        final label = ['忽略', '包含', '排除'][int.tryParse(value) ?? 0];
+        return '$label${filter.label}';
+      case 'sort':
+        final parts = value.split(':');
+        final index = int.tryParse(parts.first) ?? 0;
+        final ascending = parts.length > 1 ? parts[1] != 'desc' : true;
+        return '${filter.options['$index'] ?? ''}${ascending ? '↑' : '↓'}';
+      case 'text':
+        return value;
+      default:
+        return filter.options[value] ?? value;
+    }
+  }
+
+  Widget _buildFilterBar(BuildContext context) {
+    final filters = _filters;
+    final active = <String>[
+      for (var i = 0; i < filters.length; i++)
+        if (i < _filterValues.length)
+          _filterSummary(filters[i], _filterValues[i]),
+    ].where((e) => e.isNotEmpty).toList();
+    return SizedBox(
+      height: 48,
+      child: Row(
+        children: [
+          TextButton.icon(
+            onPressed: _showFilterPanel,
+            icon: const Icon(Icons.filter_list, size: 20),
+            label: Text("筛选".tl),
+          ),
+          Expanded(
+            child: Text(
+              active.join(" · "),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          const SizedBox(width: 16),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showFilterPanel() async {
+    final filters = _filters;
+    if (filters.isEmpty) {
+      return;
+    }
+    final temp = List<String>.from(_filterValues);
+    final applied = await showModalBottomSheet<bool>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            return SafeArea(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 8, 0),
+                    child: Row(
+                      children: [
+                        Text(
+                          "筛选".tl,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const Spacer(),
+                        TextButton(
+                          onPressed: () {
+                            setSheetState(() {
+                              for (var i = 0; i < temp.length; i++) {
+                                temp[i] = filters[i].defaultValue;
+                              }
+                            });
+                          },
+                          child: Text("重置".tl),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (var i = 0; i < filters.length; i++)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: SearchOptionWidget(
+                                option: filters[i],
+                                value: temp[i],
+                                onChanged: (v) {
+                                  setSheetState(() {
+                                    temp[i] = v;
+                                  });
+                                },
+                                sourceKey: comicSourceKey,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        onPressed: () => Navigator.of(context).pop(true),
+                        child: Text("应用".tl),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+    if (applied != true || !mounted) {
+      return;
+    }
+    var changed = false;
+    for (var i = 0; i < temp.length; i++) {
+      if (i >= _filterValues.length || temp[i] != _filterValues[i]) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    setState(() {
+      _filterValues = temp;
+      appdata.settings[_filterStorageKey] = temp;
+    });
+    appdata.saveData();
+    // Apply after the rebuild so the list reloads with the new values.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        refreshHandler?.call();
+      }
+    });
   }
 
   @override

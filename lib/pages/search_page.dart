@@ -495,7 +495,7 @@ class _SearchPageState extends State<SearchPage> {
   }
 }
 
-class SearchOptionWidget extends StatelessWidget {
+class SearchOptionWidget extends StatefulWidget {
   const SearchOptionWidget({
     super.key,
     required this.option,
@@ -513,15 +513,89 @@ class SearchOptionWidget extends StatelessWidget {
   final String sourceKey;
 
   @override
+  State<SearchOptionWidget> createState() => _SearchOptionWidgetState();
+}
+
+class _SearchOptionWidgetState extends State<SearchOptionWidget> {
+  TextEditingController? _textController;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.option.type == 'text') {
+      _textController = TextEditingController(text: widget.value);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant SearchOptionWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final controller = _textController;
+    if (controller != null &&
+        oldWidget.value != widget.value &&
+        controller.text != widget.value) {
+      controller.text = widget.value;
+    }
+  }
+
+  @override
+  void dispose() {
+    _textController?.dispose();
+    super.dispose();
+  }
+
+  /// Sort values are stored as `<index>:<asc|desc>`.
+  (int, bool) get _sortValue {
+    final parts = widget.value.split(':');
+    final index = int.tryParse(parts.first) ?? 0;
+    final ascending = parts.length > 1 ? parts[1] != 'desc' : true;
+    return (index, ascending);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          title: Text(option.label.ts(sourceKey)),
+    final option = widget.option;
+    final value = widget.value;
+    final sourceKey = widget.sourceKey;
+
+    if (option.type == 'separator') {
+      return const Divider(height: 24);
+    }
+
+    if (option.type == 'header') {
+      return Padding(
+        padding: const EdgeInsets.only(top: 12, bottom: 4),
+        child: Text(
+          option.label.ts(sourceKey),
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
         ),
-        if (option.type == 'select')
+      );
+    }
+
+    if (option.type == 'checkbox') {
+      return CheckboxListTile(
+        contentPadding: EdgeInsets.zero,
+        controlAffinity: ListTileControlAffinity.leading,
+        title: Text(option.label.ts(sourceKey)),
+        value: value == 'true',
+        onChanged: (checked) {
+          widget.onChanged(checked == true ? 'true' : 'false');
+        },
+      );
+    }
+
+    final children = <Widget>[
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(option.label.ts(sourceKey)),
+      ),
+    ];
+
+    switch (option.type) {
+      case 'select':
+        children.add(
           Wrap(
             runSpacing: 8,
             spacing: 8,
@@ -530,42 +604,120 @@ class SearchOptionWidget extends StatelessWidget {
                 text: e.value.ts(sourceKey),
                 isSelected: value == e.key,
                 onTap: () {
-                  onChanged(e.key);
+                  widget.onChanged(e.key);
                 },
               );
             }).toList(),
           ),
-        if (option.type == 'multi-select')
+        );
+      case 'multi-select':
+        final selected = _decodeSelection(value);
+        children.add(
           Wrap(
             runSpacing: 8,
             spacing: 8,
             children: option.options.entries.map((e) {
               return OptionChip(
                 text: e.value.ts(sourceKey),
-                isSelected: (jsonDecode(value) as List).contains(e.key),
+                isSelected: selected.contains(e.key),
                 onTap: () {
-                  var list = jsonDecode(value) as List;
+                  final list = _decodeSelection(value);
                   if (list.contains(e.key)) {
                     list.remove(e.key);
                   } else {
                     list.add(e.key);
                   }
-                  onChanged(jsonEncode(list));
+                  widget.onChanged(jsonEncode(list));
                 },
               );
             }).toList(),
           ),
-        if (option.type == 'dropdown')
+        );
+      case 'dropdown':
+        children.add(
           Select(
             current: option.options[value],
             values: option.options.values.toList(),
             onTap: (index) {
-              onChanged(option.options.keys.elementAt(index));
+              widget.onChanged(option.options.keys.elementAt(index));
             },
             minWidth: 96,
           ),
-      ],
+        );
+      case 'text':
+        children.add(
+          TextField(
+            controller: _textController,
+            decoration: const InputDecoration(
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+            onChanged: widget.onChanged,
+          ),
+        );
+      case 'tristate':
+        const labels = ['忽略', '包含', '排除'];
+        children.add(
+          Wrap(
+            runSpacing: 8,
+            spacing: 8,
+            children: List.generate(3, (index) {
+              return OptionChip(
+                text: labels[index].tl,
+                isSelected: value == '$index',
+                onTap: () {
+                  widget.onChanged('$index');
+                },
+              );
+            }),
+          ),
+        );
+      case 'sort':
+        final (index, ascending) = _sortValue;
+        children.add(
+          Row(
+            children: [
+              Expanded(
+                child: Select(
+                  current: option.options['$index'],
+                  values: option.options.values.toList(),
+                  onTap: (selected) {
+                    widget.onChanged('$selected:${ascending ? 'asc' : 'desc'}');
+                  },
+                  minWidth: 96,
+                ),
+              ),
+              IconButton(
+                tooltip: (ascending ? "升序" : "降序").tl,
+                icon: Icon(ascending ? Icons.arrow_upward : Icons.arrow_downward),
+                onPressed: () {
+                  widget.onChanged('$index:${ascending ? 'desc' : 'asc'}');
+                },
+              ),
+            ],
+          ),
+        );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: children,
     );
+  }
+
+  List<String> _decodeSelection(String value) {
+    if (value.isEmpty) {
+      return [];
+    }
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is List) {
+        return decoded.map((e) => '$e').toList();
+      }
+    } catch (_) {
+      // Fall through to the comma separated form.
+    }
+    return value.split(',').where((e) => e.isNotEmpty).toList();
   }
 }
 

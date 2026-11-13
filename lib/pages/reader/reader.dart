@@ -28,6 +28,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_state_repository.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/consts.dart';
+import 'package:venera/foundation/double_page_merge.dart';
 import 'package:venera/foundation/eink_screen.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/gallery_layout.dart';
@@ -47,7 +48,9 @@ import 'package:venera/foundation/reading_statistics.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/foundation/shortcuts.dart';
 import 'package:venera/foundation/wide_page_split.dart';
+import 'package:venera/features/webdav_library/webdav_library_source.dart';
 import 'package:venera/network/download.dart';
+import 'package:venera/network/image_load_queue.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/pages/reader/auto_page_turning_button.dart';
 import 'package:venera/pages/reader/auto_scroll_activity.dart';
@@ -882,9 +885,19 @@ abstract mixin class _ImagePerPageHandler {
   bool _splitsWide(int perScreen) =>
       perScreen == 1 && galleryWidePageSplit != WidePageSplit.off;
 
+  /// How two consecutive pages are merged into one column, from the comic's
+  /// settings. It applies to every reader mode; off shows one page at a time.
+  DoublePageMerge get doublePageMerge => DoublePageMerge.fromSetting(
+    appdata.settings.getReaderSetting(cid, type.sourceKey, 'splitWidePages'),
+  );
+
+  /// The images one screen holds, two while a merge is on.
+  int get _screenImages =>
+      doublePageMerge.isOn ? 2 : math.max(1, imagesPerPage);
+
   /// Whether the grouping depends on which images are landscape.
   bool get _layoutUsesWideImages =>
-      imagesPerPage > 1 || _splitsWide(imagesPerPage);
+      _screenImages > 1 || _splitsWide(_screenImages);
 
   GalleryLayout? _layout;
 
@@ -901,7 +914,7 @@ abstract mixin class _ImagePerPageHandler {
   }
 
   /// How the current chapter's images are grouped into pages.
-  GalleryLayout get galleryLayout => _layout = _layoutFor(imagesPerPage);
+  GalleryLayout get galleryLayout => _layout = _layoutFor(_screenImages);
 
   /// The 0-based [start, end) images on the page being read; empty on the
   /// chapter comments page.

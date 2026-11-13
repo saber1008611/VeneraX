@@ -544,8 +544,11 @@ class Settings with ChangeNotifier {
     'readerCenterPageOnTurn': false,
     // 连续模式相邻图片之间的间隙（逻辑像素，0 = 紧贴）。
     'readerPageSpacing': 0.0, // 0 - 50
-    // Continuous (top to bottom): cut landscape pages into stacked halves.
-    'splitWidePages': 'off', // off, rightFirst, leftFirst
+    // 连续模式下「合并双页」那一条的大小（百分比，100 = 占满栏宽）。
+    'mergeDoublePageSize': 100.0, // 20 - 300
+    // Cut a landscape page in half, or merge two pages into one column:
+    // off, rightFirst, leftFirst, mergeLeftFirst, mergeRightFirst.
+    'splitWidePages': 'off',
     'localFavoritesFirst': true,
     'autoCloseFavoritePanel': false,
     'showChapterComments': true, // show chapter comments in reader

@@ -11,6 +11,7 @@ import 'package:rhttp/rhttp.dart' as rhttp;
 import 'package:rhttp/src/rust/frb_generated.dart' show RustLib;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/network/http3_client_pool.dart';
 import 'package:venera/network/image_http3_fallback.dart';
 import 'package:venera/network/proxy.dart';
 
@@ -248,23 +249,51 @@ class RHttpAdapter implements HttpClientAdapter {
           final fallbackToken = rhttp.CancelToken();
           if (cancelled) fallbackToken.cancel();
           final timeout = imageHttp3HeaderTimeout(options, configured);
-          res = await _request(
-            options,
-            null,
-            fallbackToken,
-            configured.copyWith(
-              httpVersionPref: rhttp.HttpVersionPref.http3,
-            ),
-          ).timeout(
-            timeout,
-            onTimeout: () {
-              fallbackToken.cancel();
-              throw DioException.connectionTimeout(
-                requestOptions: options,
-                timeout: timeout,
-              );
-            },
+          final http3Settings = configured.copyWith(
+            httpVersionPref: rhttp.HttpVersionPref.http3,
           );
+          // A UDP path to the same host is often lossy: a dropped packet breaks
+          // the QUIC stream, which rhttp reports as a body decoding error. A
+          // request built by `Rhttp.request` also has no client to reuse, so it
+          // pays for a fresh QUIC handshake every time — and the handshake is
+          // what fails most often. Going through Http3ClientPool keeps one
+          // connection alive, so retries only cover genuinely dead connections.
+          Object? fallbackError;
+          for (var attempt = 0; attempt < imageHttp3Attempts; attempt++) {
+            if (cancelled) break;
+            final token = attempt == 0 ? fallbackToken : rhttp.CancelToken();
+            try {
+              final client = await Http3ClientPool.acquire(http3Settings);
+              res = await _requestWith(
+                client,
+                options,
+                null,
+                token,
+              ).timeout(timeout, onTimeout: () {
+                token.cancel();
+                throw DioException.connectionTimeout(
+                  requestOptions: options,
+                  timeout: timeout,
+                );
+              });
+              Http3ClientPool.touch(http3Settings);
+              fallbackError = null;
+              break;
+            } catch (error) {
+              fallbackError = error;
+              Http3ClientPool.discard(http3Settings);
+              if (cancelled) break;
+              await Future.delayed(
+                Duration(milliseconds: 150 * (attempt + 1)),
+              );
+            }
+          }
+          if (fallbackError != null) {
+            throw ImageHttp3FallbackFailure(
+              originalError: originalError,
+              fallbackError: fallbackError,
+            );
+          }
         }
       }
     } catch (_) {
@@ -302,11 +331,33 @@ class RHttpAdapter implements HttpClientAdapter {
       expectBody: rhttp.HttpExpectBody.stream,
       cancelToken: cancelToken,
       body: requestStream == null ? null : rhttp.HttpBody.stream(requestStream),
-      headers: rhttp.HttpHeaders.rawMap(
-        Map.fromEntries(
-          options.headers.entries.map(
-            (e) => MapEntry(e.key, e.value.toString().trim()),
-          ),
+      headers: _headers(options),
+    );
+  }
+
+  /// Same as [_request] but reuses an existing [rhttp.RhttpClient], which is
+  /// what keeps an established QUIC connection alive across requests.
+  Future<rhttp.HttpResponse> _requestWith(
+    rhttp.RhttpClient client,
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    rhttp.CancelToken? cancelToken,
+  ) {
+    return client.request(
+      method: rhttp.HttpMethod(options.method),
+      url: options.uri.toString(),
+      expectBody: rhttp.HttpExpectBody.stream,
+      cancelToken: cancelToken,
+      body: requestStream == null ? null : rhttp.HttpBody.stream(requestStream),
+      headers: _headers(options),
+    );
+  }
+
+  rhttp.HttpHeaders _headers(RequestOptions options) {
+    return rhttp.HttpHeaders.rawMap(
+      Map.fromEntries(
+        options.headers.entries.map(
+          (e) => MapEntry(e.key, e.value.toString().trim()),
         ),
       ),
     );

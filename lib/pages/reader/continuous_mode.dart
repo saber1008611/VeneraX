@@ -22,6 +22,8 @@ class _ContinuousReaderEntry {
     required this.chapter,
     required this.page,
     required this.imageKey,
+    this.pairImageKey,
+    this.pairPage = 0,
   }) : nextChapter = null,
        hasNext = false,
        isLoading = false,
@@ -34,11 +36,21 @@ class _ContinuousReaderEntry {
     this.isLoading = false,
     this.error,
   }) : page = 0,
-       imageKey = null;
+       imageKey = null,
+       pairImageKey = null,
+       pairPage = 0;
 
   final int chapter;
+
+  /// The first page of the entry, 1-based.
   final int page;
   final String? imageKey;
+
+  /// The second page of a merged spread, and its 1-based number; null and 0 on
+  /// a single-page entry.
+  final String? pairImageKey;
+  final int pairPage;
+
   final int? nextChapter;
   final bool hasNext;
   final bool isLoading;
@@ -46,6 +58,12 @@ class _ContinuousReaderEntry {
 
   bool get isImage => imageKey != null;
   bool get isSeparator => !isImage;
+
+  /// Whether this entry holds two pages, a spread merged into one column.
+  bool get isPair => pairImageKey != null;
+
+  /// Whether [page] is one of the pages this entry holds.
+  bool holds(int page) => page == this.page || page == pairPage;
 }
 
 /// Where a continuous-mode page turn comes to rest. [lowerHalf] is the second
@@ -101,6 +119,19 @@ class _ContinuousModeState extends State<_ContinuousMode>
           ),
         )
       : WidePageSplit.off;
+
+  /// Size of a merged spread as a fraction of the scrolling column, from the
+  /// reader's "合并双页的图片大小" slider (a percentage); 1 fills the column,
+  /// values above 1 zoom in past the column and are clipped at its edges.
+  double get _mergeSpreadWidthFactor {
+    final raw = appdata.settings.getReaderSetting(
+      reader.cid,
+      reader.type.sourceKey,
+      'mergeDoublePageSize',
+    );
+    final percent = raw is num ? raw.toDouble() : 100;
+    return (percent / 100).clamp(0.2, 3.0);
+  }
 
   /// Whether the user was scrolling the page.
   /// The gesture detector has a delay to detect tap event.
@@ -168,12 +199,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // appends this chapter's comments.
       final imgs = reader.images ?? const <String>[];
       _entries = [
-        for (var i = 0; i < imgs.length; i++)
-          _ContinuousReaderEntry.image(
-            chapter: reader.chapter,
-            page: i + 1,
-            imageKey: imgs[i],
-          ),
+        ..._imageEntries(reader.chapter, imgs),
         if (reader.showChapterCommentsAtEnd)
           _ContinuousReaderEntry.separator(
             chapter: reader.chapter,
@@ -185,6 +211,26 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _anchorIndex = _indexOfEntry(_anchorChapter, _anchorPage);
     _lastCacheAroundChapter = -1;
     _lastCacheAroundPage = -1;
+  }
+
+  /// The image entries of one chapter, pairing two consecutive pages into one
+  /// entry while a merge is on. The pair never spans a chapter join: each
+  /// chapter starts a fresh column.
+  List<_ContinuousReaderEntry> _imageEntries(int chapter, List<String> images) {
+    final merge = reader.doublePageMerge.isOn;
+    final step = merge ? 2 : 1;
+    return [
+      for (var i = 0; i < images.length; i += step)
+        _ContinuousReaderEntry.image(
+          chapter: chapter,
+          page: i + 1,
+          imageKey: images[i],
+          pairImageKey: merge && i + 1 < images.length
+              ? images[i + 1]
+              : null,
+          pairPage: merge && i + 1 < images.length ? i + 2 : 0,
+        ),
+    ];
   }
 
   void delayedSetIsScrolling(bool value) {
@@ -326,15 +372,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       if (images == null) {
         break;
       }
-      for (var i = 0; i < images.length; i++) {
-        entries.add(
-          _ContinuousReaderEntry.image(
-            chapter: chapter,
-            page: i + 1,
-            imageKey: images[i],
-          ),
-        );
-      }
+      entries.addAll(_imageEntries(chapter, images));
       final nextChapter = reader.visibleChapterFrom(chapter, 1);
       entries.add(
         _ContinuousReaderEntry.separator(
@@ -363,7 +401,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   int _indexOfEntry(int chapter, int page) {
     for (var i = 0; i < _entries.length; i++) {
       final entry = _entries[i];
-      if (entry.isImage && entry.chapter == chapter && entry.page == page) {
+      if (entry.isImage && entry.chapter == chapter && entry.holds(page)) {
         return i;
       }
     }
@@ -1171,27 +1209,84 @@ class _ContinuousModeState extends State<_ContinuousMode>
     } else {
       width = double.infinity;
     }
-    final image = _createImageProviderFromKey(
-      entry.imageKey!,
-      context,
-      entry.page,
-      chapter: entry.chapter,
-    );
+    Widget imageOf(String key, int page) {
+      return ComicImage(
+        filterQuality: FilterQuality.medium,
+        image: _createImageProviderFromKey(
+          key,
+          context,
+          page,
+          chapter: entry.chapter,
+        ),
+        width: width,
+        height: height,
+        fit: BoxFit.contain,
+        widePageSplit: _widePageSplit,
+        onInit: (state) => imageStates.add(state),
+        onDispose: (state) => imageStates.remove(state),
+      );
+    }
+
+    final pairKey = entry.pairImageKey;
+    Widget content;
+    if (pairKey == null) {
+      content = imageOf(entry.imageKey!, entry.page);
+    } else {
+      // A merged spread: two pages inside the column this entry occupies. A
+      // vertical strip has room beside each other; a horizontal one stacks them
+      // instead, since its width is unbounded. The size slider scales the
+      // spread around the column's centre: below 1 it shrinks with a margin on
+      // both sides, above 1 it grows past the column and the outer edges are
+      // clipped. UnconstrainedBox is what lets the spread exceed the column
+      // while the entry still reports the scaled height to the scroll view.
+      final merge = reader.doublePageMerge;
+      final first = imageOf(entry.imageKey!, entry.page);
+      final second = imageOf(pairKey, entry.pairPage);
+      final left = merge.rightToLeft ? second : first;
+      final right = merge.rightToLeft ? first : second;
+      final vertical = reader.mode == ReaderMode.continuousTopToBottom;
+      content = LayoutBuilder(
+        builder: (context, constraints) {
+          final factor = _mergeSpreadWidthFactor;
+          if (vertical) {
+            final width = constraints.maxWidth;
+            return UnconstrainedBox(
+              constrainedAxis: Axis.vertical,
+              alignment: Alignment.center,
+              clipBehavior: Clip.hardEdge,
+              child: SizedBox(
+                width: width * factor,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: left),
+                    Expanded(child: right),
+                  ],
+                ),
+              ),
+            );
+          }
+          final height = constraints.maxHeight;
+          return UnconstrainedBox(
+            constrainedAxis: Axis.horizontal,
+            alignment: Alignment.center,
+            clipBehavior: Clip.hardEdge,
+            child: SizedBox(
+              height: height.isFinite ? height * factor : null,
+              child: Column(
+                children: [
+                  Expanded(child: left),
+                  Expanded(child: right),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    }
     return KeyedSubtree(
       key: _itemKeyFor(entry.chapter, entry.page),
-      child: ColoredBox(
-        color: reader.readerBackgroundColor,
-        child: ComicImage(
-          filterQuality: FilterQuality.medium,
-          image: image,
-          width: width,
-          height: height,
-          fit: BoxFit.contain,
-          widePageSplit: _widePageSplit,
-          onInit: (state) => imageStates.add(state),
-          onDispose: (state) => imageStates.remove(state),
-        ),
-      ),
+      child: ColoredBox(color: reader.readerBackgroundColor, child: content),
     );
   }
 

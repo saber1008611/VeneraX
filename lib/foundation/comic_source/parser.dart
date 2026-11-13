@@ -348,6 +348,11 @@ class ComicSourceParser {
       Future<Res<List<Comic>>> Function(int page)? loadPage;
       Future<Res<List<Comic>>> Function(String? next)? loadNext;
       Future<Res<List<Object>>> Function(int index)? loadMixed;
+      final List<SearchOptions> filterOptions = _parseOptionList(
+        _getValue("explore[$i].optionList") ?? const [],
+      );
+      ComicListBuilderWithOptions? loadPageWithOptions;
+      ComicListBuilderWithOptionsNext? loadNextWithOptions;
       if (type == "singlePageWithMultiPart") {
         loadMultiPart = () async {
           try {
@@ -411,6 +416,51 @@ class ComicSourceParser {
               return Res.error(e.toString());
             }
           };
+        }
+        // Filtered variants: only built when the page declares `optionList`,
+        // so pages without filters keep the exact previous behaviour.
+        if (filterOptions.isNotEmpty) {
+          if (_checkExists("explore[$i].load")) {
+            loadPageWithOptions = (page, options) async {
+              try {
+                var res = await JsEngine().runCode("""
+                ComicSource.sources.$_key.explore[$i].load(
+                  ${jsonEncode(page)}, ${jsonEncode(options)},
+                  ${_filterArguments(filterOptions, options)})
+                """);
+                return Res(
+                  List.generate(
+                    res["comics"].length,
+                    (index) => Comic.fromJson(res["comics"][index], _key!),
+                  ),
+                  subData: res["maxPage"],
+                );
+              } catch (e, s) {
+                Log.error("Network", "$e\n$s");
+                return Res.error(e.toString());
+              }
+            };
+          } else if (_checkExists("explore[$i].loadNext")) {
+            loadNextWithOptions = (next, options) async {
+              try {
+                var res = await JsEngine().runCode("""
+                ComicSource.sources.$_key.explore[$i].loadNext(
+                  ${jsonEncode(next)}, ${jsonEncode(options)},
+                  ${_filterArguments(filterOptions, options)})
+                """);
+                return Res(
+                  List.generate(
+                    res["comics"].length,
+                    (index) => Comic.fromJson(res["comics"][index], _key!),
+                  ),
+                  subData: res["next"],
+                );
+              } catch (e, s) {
+                Log.error("Network", "$e\n$s");
+                return Res.error(e.toString());
+              }
+            };
+          }
         }
       } else if (type == "multiPartPage") {
         loadMultiPart = () async {
@@ -482,6 +532,9 @@ class ComicSourceParser {
           loadNext,
           loadMultiPart,
           loadMixed,
+          filterOptions: filterOptions.isEmpty ? null : filterOptions,
+          loadPageWithOptions: loadPageWithOptions,
+          loadNextWithOptions: loadNextWithOptions,
         ),
       );
     }
@@ -818,13 +871,49 @@ class ComicSourceParser {
     );
   }
 
-  SearchPageData? _loadSearchData() {
-    if (!_checkExists("search")) return null;
+  /// Parses an `optionList` in the format used by `search.optionList` and
+  /// `categoryComics.optionList`, so explore pages can declare filters with the
+  /// same syntax.
+  List<SearchOptions> _parseOptionList(Object? optionList) {
     var options = <SearchOptions>[];
-    for (var element in _getValue("search.optionList") ?? []) {
+    if (optionList is! List) {
+      return options;
+    }
+    for (var element in optionList) {
+      if (element is! Map) {
+        continue;
+      }
+      final String type = (element['type'] as String?) ?? 'select';
+      final String label = (element['label'] as String?) ?? '';
+      // A group is only a visual section: its children are flattened behind a
+      // header, so every value stays in one flat list.
+      if (type == 'group') {
+        if (label.isNotEmpty) {
+          options.add(SearchOptions(LinkedHashMap(), label, 'header', null));
+        }
+        options.addAll(
+          _parseOptionList(element['children'] ?? element['options']),
+        );
+        continue;
+      }
       LinkedHashMap<String, String> map = LinkedHashMap<String, String>();
-      for (var option in element["options"]) {
-        if (option.isEmpty || !option.contains("-")) {
+      var index = 0;
+      for (var option in (element["options"] as List? ?? const [])) {
+        if (option is Map) {
+          final value = '${option['value'] ?? option['key'] ?? ''}';
+          if (value.isEmpty) {
+            continue;
+          }
+          map[value] = '${option['label'] ?? option['text'] ?? value}';
+          continue;
+        }
+        if (option is! String || option.isEmpty) {
+          continue;
+        }
+        // Sort values are plain display names in declaration order, everything
+        // else is written as `value-display`.
+        if (type == 'sort' || !option.contains('-')) {
+          map['${index++}'] = option;
           continue;
         }
         var split = option.split("-");
@@ -835,12 +924,60 @@ class ComicSourceParser {
       options.add(
         SearchOptions(
           map,
-          element["label"],
-          element['type'] ?? 'select',
-          element['default'] == null ? null : jsonEncode(element['default']),
+          label,
+          type,
+          _optionDefaultValue(type, element),
         ),
       );
     }
+    return options;
+  }
+
+  /// Encodes the JS side default of an option as the value string our widgets
+  /// and sources use: raw text for text/checkbox/tri-state/sort, so a source
+  /// can compare `filters["排序"]` without unwrapping JSON. Only multi-select
+  /// stays JSON encoded because it holds a list.
+  String? _optionDefaultValue(String type, Map element) {
+    final raw = element['default'];
+    switch (type) {
+      case 'header':
+      case 'separator':
+        return null;
+      case 'checkbox':
+        return raw == true ? 'true' : 'false';
+      case 'tristate':
+        return '${raw is int ? raw : 0}';
+      case 'text':
+        return raw is String ? raw : '';
+      case 'sort':
+        final start = raw is int ? raw : 0;
+        final ascending = (element['defaultAsc'] as bool?) ?? true;
+        return '$start:${ascending ? 'asc' : 'desc'}';
+      case 'multi-select':
+        return raw == null ? null : jsonEncode(raw);
+      default:
+        return raw == null ? null : '$raw';
+    }
+  }
+
+  /// Hands the selected values to JS twice: as a positional list (what every
+  /// existing source reads) and as a `{label: value}` map so new sources can
+  /// name their filters instead of counting indices.
+  String _filterArguments(List<SearchOptions> options, List<String> values) {
+    final map = <String, String>{};
+    for (var i = 0; i < options.length; i++) {
+      if (options[i].isDisplayOnly) {
+        continue;
+      }
+      map[options[i].label] =
+          i < values.length ? values[i] : options[i].defaultValue;
+    }
+    return jsonEncode(map);
+  }
+
+  SearchPageData? _loadSearchData() {
+    if (!_checkExists("search")) return null;
+    var options = _parseOptionList(_getValue("search.optionList") ?? const []);
 
     SearchFunction? loadPage;
 
@@ -851,7 +988,8 @@ class ComicSourceParser {
         try {
           var res = await JsEngine().runCode("""
           ComicSource.sources.$_key.search.load(
-            ${jsonEncode(keyword)}, ${jsonEncode(searchOption)}, ${jsonEncode(page)})
+            ${jsonEncode(keyword)}, ${jsonEncode(searchOption)}, ${jsonEncode(page)},
+            ${_filterArguments(options, searchOption)})
         """);
           return Res(
             List.generate(
@@ -870,7 +1008,8 @@ class ComicSourceParser {
         try {
           var res = await JsEngine().runCode("""
           ComicSource.sources.$_key.search.loadNext(
-            ${jsonEncode(keyword)}, ${jsonEncode(searchOption)}, ${jsonEncode(next)})
+            ${jsonEncode(keyword)}, ${jsonEncode(searchOption)}, ${jsonEncode(next)},
+            ${_filterArguments(options, searchOption)})
         """);
           return Res(
             List.generate(

@@ -292,65 +292,15 @@ final _seriesKeyPattern = RegExp(r'[\s\[\]【】_—–-]+');
 String remoteComicSeriesKey(String title) =>
     title.toLowerCase().replaceAll(_seriesKeyPattern, '');
 
-void sortRemoteComicVolumes(List<RemoteComicVolume> volumes) {
-  final names = {
-    for (final volume in volumes)
-      volume.id: RemoteComicVolumeName.parse(volume.archive.path),
-  };
-  volumes.sort((a, b) {
-    final edition = compareComicFileNames(a.edition, b.edition);
-    if (edition != 0) return edition;
-    final left = names[a.id]!;
-    final right = names[b.id]!;
-    const units = {'卷': 0, '': 0, '话': 1, '章': 2};
-    if (left.numbered && right.numbered) {
-      final unit = units[left.unit]!.compareTo(units[right.unit]!);
-      if (unit != 0) return unit;
-      final number = left.first!.compareTo(right.first!);
-      if (number != 0) return number;
-    }
-    return compareComicFileNames(a.archive.path, b.archive.path);
-  });
-}
-
-/// Duplicate volumes are alternate editions, never extra consecutive volumes.
-List<RemoteComicVolume> separateRemoteComicEditions(
+/// 章节顺序就是文件名的自然顺序。
+///
+/// 不再按「同系列+编号」解释文件名：同一个目录下的压缩包按名字里的卷/话数字
+/// 重新分组的做法，会让一部作品在详情里被拆成好几段，也会为重复编号凭空造出
+/// 「ZIP (2)」这样的分组。用户要的是纯自然排序。
+List<RemoteComicVolume> sortRemoteComicVolumes(
   List<RemoteComicVolume> volumes,
 ) {
-  final identities = <String>{};
-  var duplicates = false;
-  for (final volume in volumes) {
-    if (!identities.add(
-      '${volume.edition}:${RemoteComicVolumeName.parse(volume.id).identity}',
-    )) {
-      duplicates = true;
-    }
-  }
-  if (!duplicates) {
-    sortRemoteComicVolumes(volumes);
-    return volumes;
-  }
-  final groups = <String, List<Set<String>>>{};
-  final result = <RemoteComicVolume>[];
-  for (final volume in volumes) {
-    final format = comicFileExtension(volume.id).toUpperCase();
-    final base = volume.edition.isEmpty ? format : volume.edition;
-    final bins = groups.putIfAbsent(base, () => []);
-    final identity = RemoteComicVolumeName.parse(volume.id).identity;
-    var bin = bins.indexWhere((identities) => !identities.contains(identity));
-    if (bin < 0) {
-      bin = bins.length;
-      bins.add({});
-    }
-    bins[bin].add(identity);
-    result.add(
-      RemoteComicVolume(
-        archive: volume.archive,
-        title: volume.title,
-        edition: bin == 0 ? base : '$base (${bin + 1})',
-      ),
-    );
-  }
-  sortRemoteComicVolumes(result);
-  return result;
+  volumes.sort((a, b) => compareComicFileNames(a.archive.path, b.archive.path));
+  return volumes;
 }
+

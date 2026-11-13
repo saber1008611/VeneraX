@@ -40,16 +40,22 @@ class HistoryImageProvider
       }
       var comicSource =
           history.type.comicSource ?? (throw "Comic source not found.");
-      var comic = await comicSource.loadComicInfo!(history.id);
-      checkStop();
-      url = comic.data.cover;
-      history.cover = url;
-      // Keep the row's list visibility: this fetch can land after the user
-      // deleted the record, and a plain add would put it back (issue #270).
-      final current = HistoryManager().find(history.id, history.type);
-      if (current != null) {
-        current.cover = url;
-        HistoryManager().updateHistoryKeepingVisibility(current);
+      try {
+        var comic = await comicSource.loadComicInfo!(history.id);
+        checkStop();
+        url = comic.data.cover;
+        history.cover = url;
+        // Keep the row's list visibility: this fetch can land after the user
+        // deleted the record, and a plain add would put it back (issue #270).
+        final current = HistoryManager().find(history.id, history.type);
+        if (current != null) {
+          current.cover = url;
+          HistoryManager().updateHistoryKeepingVisibility(current);
+        }
+      } catch (e) {
+        // 云盘漫画库重扫后条目 id 会变，旧历史记录可能已经找不到对应漫画。
+        // 这种情况沿用已保存的封面地址，不要把源的错误抛到界面上。
+        if (url.trim().isEmpty) rethrow;
       }
     }
     await for (var progress in ImageDownloader.loadThumbnail(

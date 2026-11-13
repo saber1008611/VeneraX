@@ -6,6 +6,13 @@
 import 'package:dio/dio.dart';
 import 'package:rhttp/rhttp.dart' as rhttp;
 
+/// How many HTTP/3 attempts a request gets before it is reported as failed.
+///
+/// With a pooled client (see [Http3ClientPool]) the first attempt uses an
+/// already established connection, so the extra attempts only cover a
+/// connection that died since it was opened.
+const imageHttp3Attempts = 4;
+
 /// Only connection-stage TLS EOF/reset errors qualify, not status/body errors.
 bool isImageTlsConnectionInterruption(Object error) {
   if (error is! rhttp.RhttpConnectionException) return false;

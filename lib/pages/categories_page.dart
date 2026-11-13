@@ -13,6 +13,21 @@ import 'comic_source_page.dart';
 class CategoriesPage extends StatefulWidget {
   const CategoriesPage({super.key});
 
+  /// 由「发现」页长按标题时设置，页面重建后选中对应的分类页。
+  static String? pendingCategory;
+
+  /// 切到「分类」页并选中 [categoryKey] 那一页。
+  static void openCategory(BuildContext context, String categoryKey) {
+    pendingCategory = categoryKey;
+    final pane = NaviPane.of(context);
+    final index = pane.indexOfPane('Categories'.tl);
+    if (index == null) {
+      pendingCategory = null;
+      return;
+    }
+    pane.updatePage(index);
+  }
+
   @override
   State<CategoriesPage> createState() => _CategoriesPageState();
 }
@@ -73,7 +88,21 @@ class _CategoriesPageState extends State<CategoriesPage>
       List.from(appdata.settings["categories"]).whereType<String>().toList(),
     );
     appdata.settings.addListener(onSettingsChanged);
-    controller = TabController(length: this.categories.length, vsync: this);
+    controller = TabController(length: categories.length, vsync: this);
+    final pending = CategoriesPage.pendingCategory;
+    if (pending != null) {
+      CategoriesPage.pendingCategory = null;
+      final index = categories.indexOf(pending);
+      if (index >= 0) {
+        // AppTabBar 会在 didChangeDependencies 里恢复上次的页签，等它执行完
+        // 再切到目标分类。
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            controller.animateTo(index);
+          }
+        });
+      }
+    }
   }
 
   void addPage() {

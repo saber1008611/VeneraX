@@ -124,6 +124,16 @@ class NaviPaneState extends State<NaviPane>
     mainViewUpdateHandler?.call();
   }
 
+  /// Finds the pane whose label is [label], for jumping between panes.
+  int? indexOfPane(String label) {
+    for (var i = 0; i < widget.paneItems.length; i++) {
+      if (widget.paneItems[i].label == label) {
+        return i;
+      }
+    }
+    return null;
+  }
+
   @override
   void initState() {
     controller = AnimationController(

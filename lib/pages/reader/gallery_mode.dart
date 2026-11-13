@@ -129,6 +129,13 @@ class _GalleryModeState extends State<_GalleryMode>
     for (var i = shownStart; i < shownEnd; i++) {
       _measureImage(i);
     }
+    // The page being read first: its bytes must be in flight before the
+    // preload window's, otherwise the page you are looking at arrives after
+    // its neighbours. `loadComicImage` dedupes, so this costs nothing when the
+    // page's widget already started the request.
+    for (var i = shownStart; i < shownEnd; i++) {
+      _preDownloadImage(i + 1, context, priority: ImageLoadQueue.page);
+    }
     for (int i = startPage - 1; i <= startPage + preCacheCount; i++) {
       if (i == startPage ||
           i <= 0 ||
@@ -724,14 +731,21 @@ class _GalleryModeState extends State<_GalleryMode>
   }
 
   Widget buildPageImages(List<String> images, int startIndex) {
-    Axis axis = (reader.mode == ReaderMode.galleryTopToBottom)
+    // A merge always lays the two pages out beside each other, the way a
+    // printed spread does, whatever the gallery's own scroll axis is.
+    final merge = reader.doublePageMerge;
+    Axis axis = merge.isOn
+        ? Axis.horizontal
+        : (reader.mode == ReaderMode.galleryTopToBottom)
         ? Axis.vertical
         : Axis.horizontal;
 
     final order = galleryPageOrder(
       images,
       startIndex,
-      rightToLeft: reader.mode == ReaderMode.galleryRightToLeft,
+      rightToLeft: merge.isOn
+          ? merge.rightToLeft
+          : reader.mode == ReaderMode.galleryRightToLeft,
     );
 
     List<Widget> imageWidgets;

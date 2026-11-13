@@ -7,6 +7,16 @@ typedef ComicListBuilder = Future<Res<List<Comic>>> Function(int page);
 typedef ComicListBuilderWithNext =
     Future<Res<List<Comic>>> Function(String? next);
 
+/// build comic list for an explore page that declares filter options.
+/// [options] holds the selected value of every filter group, in declaration
+/// order. [Res.subData] should be maxPage.
+typedef ComicListBuilderWithOptions =
+    Future<Res<List<Comic>>> Function(int page, List<String> options);
+
+/// Same as [ComicListBuilderWithOptions] but paging by a next token.
+typedef ComicListBuilderWithOptionsNext =
+    Future<Res<List<Comic>>> Function(String? next, List<String> options);
+
 typedef LoginFunction = Future<Res<bool>> Function(String, String);
 
 typedef LoadComicFunc = Future<Res<ComicDetails>> Function(String id);
