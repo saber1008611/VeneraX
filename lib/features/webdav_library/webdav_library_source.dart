@@ -499,7 +499,8 @@ class WebDavLibraryConfig {
     return joinWebDavDirectoryPath(parent, name);
   }
 
-  String fileUrl(String remoteFilePath) => endpoint.fileUrl(remoteFilePath);
+  String fileUrl(String remoteFilePath) =>
+      endpoint.fileUrl(WebDavLibrarySource._remapLegacyPath(this, remoteFilePath));
 }
 
 class WebDavLibraryEntry {
