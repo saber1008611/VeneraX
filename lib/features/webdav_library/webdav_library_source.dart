@@ -1382,13 +1382,20 @@ class WebDavLibrarySource {
   /// 已落库的旧快照里存的是锚点路径，直接访问会 404，
   /// 因此读取时统一把锚点前缀换成真实根目录。
   static String _remapLegacyPath(WebDavLibraryConfig config, String path) {
+    final root = config.remotePath;
+    if (root.isEmpty) return path;
+    if (path == root || path.startsWith(root)) return path;
     final anchor = config.legacyAnchor;
-    if (anchor == null || anchor.isEmpty) return path;
-    if (anchor == config.remotePath) return path;
-    if (path == anchor || path.startsWith(anchor)) {
-      return '${config.remotePath}${path.substring(anchor.length)}';
+    if (anchor != null && anchor.isNotEmpty && path.startsWith(anchor)) {
+      final suffix = path.substring(anchor.length);
+      return root.endsWith('/') ? '$root$suffix' : '$root/$suffix';
     }
-    return path;
+    if (!path.startsWith('/')) return path;
+    // 旧配置遗留的绝对路径（例如锚点 /venera_comics/ 时代落库的快照）：
+    // 它不属于当前根目录，按文件名重建到当前根目录下。
+    final name = path.split('/').where((part) => part.isNotEmpty).lastOrNull;
+    if (name == null || name.isEmpty) return path;
+    return root.endsWith('/') ? '$root$name' : '$root/$name';
   }
 
   static String _archivePath(WebDavLibraryConfig config, String id) => _remapLegacyPath(
