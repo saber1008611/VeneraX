@@ -11,6 +11,7 @@ import 'package:rhttp/rhttp.dart' as rhttp;
 import 'package:rhttp/src/rust/frb_generated.dart' show RustLib;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/network/image_http3_fallback.dart';
 import 'package:venera/network/proxy.dart';
 
 Future<void>? _rhttpInitFuture;
@@ -183,30 +184,92 @@ class RHttpAdapter implements HttpClientAdapter {
       options.headers['User-Agent'] = 'venera/v${App.version}';
     }
 
+    var configured = await settings;
+
+    // A caller may override the Host header to reach a virtual host whose own
+    // name is blocked (see e.g. the zerobyw image host). HTTP/2 replaces Host
+    // with :authority, which silently sends the request to the wrong virtual
+    // host, so such requests must stay on HTTP/1.1.
+    final overridesHost = options.headers.keys.any(
+      (key) => key.toLowerCase() == 'host',
+    );
+    if (overridesHost &&
+        configured.httpVersionPref != rhttp.HttpVersionPref.http1_1) {
+      configured = configured.copyWith(
+        httpVersionPref: rhttp.HttpVersionPref.http1_1,
+      );
+    }
+
     // dio only reports the cancellation to its own caller; without forwarding
     // it the Rust side keeps streaming the body to completion. Harmless for a
     // small response, wasteful for a cancelled multi-hundred-MB download.
-    rhttp.CancelToken? cancelToken;
+    var cancelToken = rhttp.CancelToken();
+    var cancelled = false;
     if (cancelFuture != null) {
-      cancelToken = rhttp.CancelToken();
-      cancelFuture.whenComplete(() => cancelToken!.cancel());
+      cancelFuture.whenComplete(() {
+        cancelled = true;
+        cancelToken.cancel();
+      });
     }
 
-    final res = await rhttp.Rhttp.request(
-      method: rhttp.HttpMethod(options.method),
-      url: options.uri.toString(),
-      settings: await settings,
-      expectBody: rhttp.HttpExpectBody.stream,
-      cancelToken: cancelToken,
-      body: requestStream == null ? null : rhttp.HttpBody.stream(requestStream),
-      headers: rhttp.HttpHeaders.rawMap(
-        Map.fromEntries(
-          options.headers.entries.map(
-            (e) => MapEntry(e.key, e.value.toString().trim()),
-          ),
-        ),
-      ),
-    );
+    late rhttp.HttpResponse res;
+    try {
+      if (options.extra['allowImageHttp3Fallback'] != true &&
+        options.extra['allowHttp3Fallback'] != true) {
+        res = await _request(
+          options,
+          requestStream,
+          cancelToken,
+          configured,
+        );
+      } else {
+        try {
+          res = await _request(
+            options,
+            requestStream,
+            cancelToken,
+            configured,
+          );
+        } catch (originalError) {
+          // Only a connection-stage TLS interruption qualifies: the block this
+          // works around is an SNI-filtered TCP/TLS reset, while a genuine
+          // 4xx/5xx or a certificate problem must surface unchanged. HTTP/3
+          // runs over UDP/QUIC, which the same filter does not touch.
+          final eligible =
+              !cancelled &&
+              options.method.toUpperCase() == 'GET' &&
+              options.uri.scheme == 'https' &&
+              options.data == null &&
+              requestStream == null &&
+              configured.httpVersionPref == rhttp.HttpVersionPref.all &&
+              configured.proxySettings == const rhttp.ProxySettings.noProxy() &&
+              isImageTlsConnectionInterruption(originalError);
+          if (!eligible) rethrow;
+          final fallbackToken = rhttp.CancelToken();
+          if (cancelled) fallbackToken.cancel();
+          final timeout = imageHttp3HeaderTimeout(options, configured);
+          res = await _request(
+            options,
+            null,
+            fallbackToken,
+            configured.copyWith(
+              httpVersionPref: rhttp.HttpVersionPref.http3,
+            ),
+          ).timeout(
+            timeout,
+            onTimeout: () {
+              fallbackToken.cancel();
+              throw DioException.connectionTimeout(
+                requestOptions: options,
+                timeout: timeout,
+              );
+            },
+          );
+        }
+      }
+    } catch (_) {
+      rethrow;
+    }
     if (res is! rhttp.HttpStreamResponse) {
       throw Exception('Invalid response type: ${res.runtimeType}');
     }
@@ -223,6 +286,29 @@ class RHttpAdapter implements HttpClientAdapter {
       statusMessage: _getStatusMessage(res.statusCode),
       isRedirect: false,
       headers: headers,
+    );
+  }
+
+  Future<rhttp.HttpResponse> _request(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    rhttp.CancelToken? cancelToken,
+    rhttp.ClientSettings settings,
+  ) {
+    return rhttp.Rhttp.request(
+      method: rhttp.HttpMethod(options.method),
+      url: options.uri.toString(),
+      settings: settings,
+      expectBody: rhttp.HttpExpectBody.stream,
+      cancelToken: cancelToken,
+      body: requestStream == null ? null : rhttp.HttpBody.stream(requestStream),
+      headers: rhttp.HttpHeaders.rawMap(
+        Map.fromEntries(
+          options.headers.entries.map(
+            (e) => MapEntry(e.key, e.value.toString().trim()),
+          ),
+        ),
+      ),
     );
   }
 

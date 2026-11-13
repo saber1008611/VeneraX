@@ -17,10 +17,10 @@ import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/read_later.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
-import 'package:venera/foundation/webdav_library_store.dart';
+import 'package:venera/features/webdav_library/webdav_library_source.dart';
+import 'package:venera/network/remote_storage/remote_storage.dart';
 import 'package:venera/pages/comic_collections_page.dart';
 import 'package:venera/pages/comic_details_page/comic_page.dart';
-import 'package:venera/pages/webdav_library_page.dart';
 import 'package:venera/pages/comic_source_page.dart';
 import 'package:venera/pages/downloading_page.dart';
 import 'package:venera/pages/follow_updates_page.dart';
@@ -28,6 +28,8 @@ import 'package:venera/pages/guide_page.dart';
 import 'package:venera/pages/history_page.dart';
 import 'package:venera/pages/read_later_page.dart';
 import 'package:venera/pages/image_favorites_page/image_favorites_page.dart';
+import 'package:venera/pages/remote_libraries_page.dart';
+import 'package:venera/pages/remote_library_folder_page.dart';
 import 'package:venera/pages/reading_statistics_page.dart';
 import 'package:venera/pages/search_page.dart';
 import 'package:venera/pages/translated_comics_page.dart';
@@ -227,7 +229,9 @@ class _HomePageState extends State<HomePage> {
       ),
       'comicSource' => const _ComicSourceWidget(key: ValueKey('comicSource')),
       'imageFavorites' => const ImageFavorites(key: ValueKey('imageFavorites')),
-      'webdavLibrary' => const _WebdavLibrary(key: ValueKey('webdavLibrary')),
+      'webdavLibrary' => const _RemoteLibraries(
+        key: ValueKey('webdavLibrary'),
+      ),
       'collections' => const _Collections(key: ValueKey('collections')),
       _ => const SliverToBoxAdapter(child: SizedBox.shrink()),
     };
@@ -1400,17 +1404,24 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
   }
 }
 
-/// Home card for the WebDAV comic libraries. Hidden entirely until at least one
-/// is configured, so users who don't use the feature never see it. With several
-/// configured (#171) each gets its own row so switching servers is one tap.
-class _WebdavLibrary extends StatefulWidget {
-  const _WebdavLibrary({super.key});
+/// Home entry for comic collections: one row per collection that opens it as a
+/// comic, plus a row into the manage screen.
+///
+/// Hidden entirely when the user has no collections, so the feature costs
+/// nothing on the home page until it is used.
+/// 云盘漫画库：把每个库里配置的文件夹直接列在主页上，点进去看该文件夹下的漫画。
+class _RemoteLibraries extends StatefulWidget {
+  const _RemoteLibraries({super.key});
 
   @override
-  State<_WebdavLibrary> createState() => _WebdavLibraryState();
+  State<_RemoteLibraries> createState() => _RemoteLibrariesState();
 }
 
-class _WebdavLibraryState extends State<_WebdavLibrary> {
+class _RemoteLibrariesState extends State<_RemoteLibraries> {
+  void _onSettingsChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     appdata.settings.addListener(_onSettingsChanged);
@@ -1423,75 +1434,118 @@ class _WebdavLibraryState extends State<_WebdavLibrary> {
     super.dispose();
   }
 
-  void _onSettingsChanged() {
-    if (mounted) setState(() {});
+  /// 取路径最后一段作为文件夹显示名（`/115/画师/` → `画师`）。
+  static String _folderName(String root) {
+    var path = root;
+    while (path.length > 1 && path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+    final index = path.lastIndexOf('/');
+    final name = index >= 0 ? path.substring(index + 1) : path;
+    return name.isEmpty ? '/' : name;
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final libraries = WebdavLibraryStore.visible();
-    if (libraries.isEmpty) {
-      return const SliverToBoxAdapter(child: SizedBox.shrink());
-    }
-    return SliverToBoxAdapter(
-      child: _HomeSectionSurface(
-        child: Column(
+  Widget _folderTile(RemoteLibrary library, String root) {
+    final scheme = context.colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return InkWell(
+      onTap: () => context.to(
+        () => RemoteLibraryFolderPage(
+          sourceKey: library.sourceKey,
+          title: '${library.name} · ${_folderName(root)}',
+          root: root,
+        ),
+      ),
+      child: SizedBox(
+        height: 52,
+        child: Row(
           children: [
-            for (var i = 0; i < libraries.length; i++) ...[
-              if (i > 0)
-                Divider(
-                  height: 0.6,
-                  thickness: 0.6,
-                  color: context.colorScheme.outlineVariant.toOpacity(0.5),
-                ),
-              _buildRow(
-                // A single library keeps the old, generic label; with several the
-                // row has to name the server it opens.
-                libraries.length == 1
-                    ? 'WebDAV Library'.tl
-                    : libraries[i].displayName,
-                libraries[i].id,
+            const SizedBox(width: 16),
+            Icon(Icons.folder_outlined, size: 20, color: scheme.onSurfaceVariant),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    _folderName(root),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodyMedium,
+                  ),
+                  Text(
+                    root,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
+            _homeChevron(context),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildRow(String title, String libraryId) {
-    return InkWell(
-      onTap: () {
-        context.to(() => WebdavLibraryPage(libraryId: libraryId));
-      },
-      child: SizedBox(
-        height: 56,
-        child: Row(
+  @override
+  Widget build(BuildContext context) {
+    final libraries = RemoteComicLibraryRegistry.read();
+    final rows = <(RemoteLibrary, String)>[
+      for (final library in libraries)
+        for (final root in library.directories) (library, root),
+    ];
+    return SliverToBoxAdapter(
+      child: _HomeSectionSurface(
+        child: Column(
           children: [
-            _homeSectionIcon(context, Icons.cloud_outlined),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                title,
-                style: _homeSectionTitleStyle(context),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+            InkWell(
+              onTap: () => context.to(() => const RemoteLibrariesPage()),
+              child: SizedBox(
+                height: 56,
+                child: Row(
+                  children: [
+                    _homeSectionIcon(context, Icons.cloud_outlined),
+                    const SizedBox(width: 12),
+                    _HomeSectionTitle(
+                      title: 'Cloud comic libraries'.tl,
+                      count: rows.isEmpty ? null : rows.length,
+                    ),
+                    _homeChevron(context),
+                  ],
+                ),
+              ).paddingHorizontal(16),
             ),
-            const SizedBox(width: 8),
-            _homeChevron(context),
+            if (rows.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(
+                  left: 16,
+                  right: 16,
+                  bottom: 14,
+                ),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'No Remote Comic Libraries'.tl,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: context.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              )
+            else
+              ...rows.map((row) => _folderTile(row.$1, row.$2)),
           ],
         ),
-      ).paddingHorizontal(16),
+      ),
     );
   }
 }
 
-/// Home entry for comic collections: one row per collection that opens it as a
-/// comic, plus a row into the manage screen.
-///
-/// Hidden entirely when the user has no collections, so the feature costs
-/// nothing on the home page until it is used.
 class _Collections extends StatefulWidget {
   const _Collections({super.key});
 
@@ -1612,7 +1666,6 @@ class _ComicSourceWidgetState extends State<_ComicSourceWidget> {
   static List<String> _scriptSourceNames() => ComicSource.all()
       .where(
         (e) =>
-            !WebdavLibraryStore.isLibrarySourceKey(e.key) &&
             !ComicCollectionStore.isCollectionSourceKey(e.key),
       )
       .map((e) => e.name)

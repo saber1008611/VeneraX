@@ -5,7 +5,7 @@ import 'package:venera/foundation/chapter_duplicates.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/local.dart';
-import 'package:venera/network/webdav_library.dart';
+import 'package:venera/utils/cbz.dart';
 import 'package:venera/utils/translations.dart';
 
 Future<bool?> showChapterOrderEditor({
@@ -16,7 +16,6 @@ Future<bool?> showChapterOrderEditor({
   int initialGroupIndex = 0,
   Future<Map<String, DateTime>> Function(Iterable<String>)? loadModifiedTimes,
 }) {
-  final webdav = WebdavLibraryClient.forSourceKey(sourceKey);
   final local = LocalManager().isInitialized
       ? LocalManager().find(comicId, ComicType.fromKey(sourceKey))
       : null;
@@ -27,10 +26,7 @@ Future<bool?> showChapterOrderEditor({
         comicId: comicId,
         sourceKey: sourceKey,
         initialGroupIndex: initialGroupIndex,
-        loadModifiedTimes:
-            loadModifiedTimes ??
-            webdav?.chapterModifiedTimes ??
-            local?.chapterModifiedTimes,
+        loadModifiedTimes: loadModifiedTimes ?? local?.chapterModifiedTimes,
       ),
     ),
   );
@@ -123,7 +119,7 @@ class _ChapterOrderEditorState extends State<_ChapterOrderEditor> {
         }
         compared = first.compareTo(second);
       } else {
-        compared = WebdavLibrary.naturalCompare(_titles[a], _titles[b]);
+        compared = CBZ.naturalCompare(_titles[a], _titles[b]);
       }
       if (compared == 0) return positions[a]!.compareTo(positions[b]!);
       return descending ? -compared : compared;

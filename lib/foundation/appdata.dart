@@ -567,6 +567,9 @@ class Settings with ChangeNotifier {
     'readerImageEnhanceClarity': 0.0, // 0.0 - 1.0 mid-radius local contrast
     'readerImageEnhanceContrast': 0.0, // 0.0 - 1.0 level-stretch amount
     'readerImageEnhanceVibrance': 0.0, // 0.0 - 1.0 colour-page saturation lift
+    // Anime4K v4 ACNet 2x neural upscale of reader pages (see AcnetUpscaler).
+    // Costs a few hundred ms of CPU per page the first time it is shown.
+    'enableReaderAcnetUpscale': false,
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
     // flashing only helps an e-ink panel, so it must not follow sync to a phone.
     'einkFullRefresh': false,

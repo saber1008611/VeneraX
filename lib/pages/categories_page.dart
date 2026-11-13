@@ -25,18 +25,34 @@ class _CategoriesPageState extends State<CategoriesPage>
 
   late TabController controller;
 
-  void onSettingsChanged() {
-    var categories = List.from(
-      appdata.settings["categories"],
-    ).whereType<String>().toList();
+  /// 过滤出可用的分类页标题，并把运行时源（云盘漫画库）的分类页追加到末尾。
+  ///
+  /// 运行时源的标题不在设置清单里，追加后新建的漫画库无需手动勾选就能打开。
+  static List<String> filterCategories(List<String> configured) {
     var allCategories = ComicSource.all()
         .map((e) => e.categoryData?.key)
         .where((element) => element != null)
         .map((e) => e!)
         .toList();
-    categories = categories
+    var result = configured
         .where((element) => allCategories.contains(element))
         .toList();
+    for (var source in ComicSource.all()) {
+      if (!ComicSourceManager().isRuntimeSourceKey(source.key)) {
+        continue;
+      }
+      var key = source.categoryData?.key;
+      if (key != null && !result.contains(key)) {
+        result.add(key);
+      }
+    }
+    return result;
+  }
+
+  void onSettingsChanged() {
+    var categories = filterCategories(
+      List.from(appdata.settings["categories"]).whereType<String>().toList(),
+    );
     if (!categories.isEqualTo(this.categories)) {
       var oldController = controller;
       var newController = TabController(length: categories.length, vsync: this);
@@ -53,17 +69,9 @@ class _CategoriesPageState extends State<CategoriesPage>
   @override
   void initState() {
     super.initState();
-    var categories = List.from(
-      appdata.settings["categories"],
-    ).whereType<String>().toList();
-    var allCategories = ComicSource.all()
-        .map((e) => e.categoryData?.key)
-        .where((element) => element != null)
-        .map((e) => e!)
-        .toList();
-    this.categories = categories
-        .where((element) => allCategories.contains(element))
-        .toList();
+    categories = filterCategories(
+      List.from(appdata.settings["categories"]).whereType<String>().toList(),
+    );
     appdata.settings.addListener(onSettingsChanged);
     controller = TabController(length: this.categories.length, vsync: this);
   }

@@ -15,7 +15,6 @@ import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:venera/foundation/image_translation/translation_types.dart';
 import 'package:venera/foundation/related_source_tasks.dart';
 import 'package:venera/foundation/source_migration_tasks.dart';
-import 'package:venera/foundation/webdav_migration_tasks.dart';
 import 'package:venera/foundation/widget_utils.dart';
 import 'package:venera/pages/comic_details_page/comic_page.dart';
 import 'package:venera/utils/io.dart';
@@ -31,7 +30,6 @@ part 'tasks_page/source_migration_task_card.dart';
 part 'tasks_page/comic_source_update_task_card.dart';
 part 'tasks_page/import_task_card.dart';
 part 'tasks_page/export_task_card.dart';
-part 'tasks_page/webdav_migration_task_card.dart';
 part 'tasks_page/data_sync_task_card.dart';
 
 class TasksPage extends StatefulWidget {
@@ -58,7 +56,6 @@ class _TasksPageState extends State<TasksPage>
         _ComicSourceUpdateTaskCard,
         _ImportTaskCard,
         _ExportTaskCard,
-        _WebdavMigrationTaskCard,
         _DataSyncTaskCard {
   @override
   final followUpdateManager = FollowUpdateTaskManager.instance;
@@ -75,7 +72,6 @@ class _TasksPageState extends State<TasksPage>
   @override
   final exportManager = ExportTaskManager.instance;
   @override
-  final webdavMigrationManager = WebdavMigrationTaskManager.instance;
   final dataSyncManager = DataSyncTaskManager.instance;
   @override
   final modelStore = TranslationModelStore.instance;
@@ -98,7 +94,6 @@ class _TasksPageState extends State<TasksPage>
     comicSourceUpdateManager.addListener(update);
     importManager.addListener(update);
     exportManager.addListener(update);
-    webdavMigrationManager.addListener(update);
     dataSyncManager.addListener(update);
     modelStore.addListener(update);
     preTranslationManager.addListener(update);
@@ -114,7 +109,6 @@ class _TasksPageState extends State<TasksPage>
     comicSourceUpdateManager.removeListener(update);
     importManager.removeListener(update);
     exportManager.removeListener(update);
-    webdavMigrationManager.removeListener(update);
     dataSyncManager.removeListener(update);
     modelStore.removeListener(update);
     preTranslationManager.removeListener(update);
@@ -148,7 +142,6 @@ class _TasksPageState extends State<TasksPage>
               comicSourceUpdateManager.clearHistory();
               importManager.clearHistory();
               exportManager.clearHistory();
-              webdavMigrationManager.clearHistory();
               preTranslationManager.clearHistory();
               Navigator.pop(context);
             },
@@ -180,8 +173,6 @@ class _TasksPageState extends State<TasksPage>
         importManager.removeTask(id);
       case 'export':
         exportManager.removeTask(id);
-      case 'webdav_migration':
-        webdavMigrationManager.removeTask(id);
       case 'pre_translate':
         preTranslationManager.removeTask(id);
     }
@@ -363,18 +354,6 @@ class _TasksPageState extends State<TasksPage>
           status: task.status.name,
           time: history ? task.finishedAt ?? task.createdAt : task.createdAt,
           builder: (_) => buildExportTaskCard(task, expanded: false),
-        ),
-      for (final task
-          in history
-              ? webdavMigrationManager.historyTasks
-              : webdavMigrationManager.currentTasks)
-        TaskListEntry(
-          id: 'webdav_migration:${task.id}',
-          title: task.currentTitle ?? '',
-          category: 'WebDAV Migration',
-          status: task.status.name,
-          time: history ? task.finishedAt ?? task.createdAt : task.createdAt,
-          builder: (_) => buildWebdavMigrationTaskCard(task, expanded: false),
         ),
       for (final task
           in history

@@ -68,6 +68,13 @@ class OrtRuntime {
       candidates.add(() => 'libonnxruntime.dylib');
     }
     Object? lastError;
+    // An explicit path wins, which is what lets a plain `dart run` script use
+    // the runtime next to a built app (Windows' own System32 carries an
+    // unrelated onnxruntime.dll that the loader would otherwise pick).
+    var override = Platform.environment['ORT_LIBRARY'];
+    if (override != null && override.isNotEmpty) {
+      candidates.insert(0, () => override);
+    }
     // On iOS/macOS the runtime may be statically linked into the process.
     try {
       var process = DynamicLibrary.process();

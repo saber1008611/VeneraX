@@ -735,17 +735,6 @@ abstract mixin class _ComicPageActions {
             showSourceMigrationDialog(context, _toFavoriteItem());
           },
         ),
-      // Only offered for a comic whose images are actually on disk: migration
-      // uploads the local pages, so a not-yet-downloaded online comic has
-      // nothing to send. The multi-select list page has the batch entry.
-      if (_localDownloadedComic() != null)
-        MenuEntry(
-          icon: Icons.cloud_upload_outlined,
-          text: "Migrate to WebDAV source".tl,
-          onClick: () {
-            startWebdavMigrationFlow([_localDownloadedComic()!]);
-          },
-        ),
       MenuEntry(icon: Icons.block, text: "Block".tl, onClick: blockThisComic),
     ]);
   }

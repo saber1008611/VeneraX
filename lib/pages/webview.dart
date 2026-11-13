@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:desktop_webview_window/desktop_webview_window.dart';
@@ -61,7 +62,10 @@ class AppWebview extends StatefulWidget {
     this.onNavigation,
     this.singlePage = false,
     this.onStarted,
+    this.onLoadStart,
     this.onLoadStop,
+    this.initialScripts = const [],
+    this.userAgent,
     super.key,
   });
 
@@ -77,7 +81,19 @@ class AppWebview extends StatefulWidget {
 
   final void Function(InAppWebViewController controller)? onStarted;
 
+  /// Called with the target url before the page starts loading, so a login flow
+  /// can watch for its redirect callback.
+  final void Function(String url, InAppWebViewController controller)? onLoadStart;
+
   final void Function(InAppWebViewController controller)? onLoadStop;
+
+  /// Injected at document start on every page, used by the cloud drive login
+  /// flows to capture the OAuth callback into `window`.
+  final List<String> initialScripts;
+
+  /// Overrides the browser user agent, needed by drives that only issue tokens
+  /// to their desktop web client.
+  final String? userAgent;
 
   final bool singlePage;
 
@@ -199,11 +215,24 @@ class _AppWebviewState extends State<AppWebview> {
   Widget createWebviewWithEnvironment(WebViewEnvironment? e) {
     return InAppWebView(
       webViewEnvironment: e,
-      initialSettings: InAppWebViewSettings(isInspectable: kDebugMode),
+      initialSettings: InAppWebViewSettings(
+        isInspectable: kDebugMode,
+        userAgent: widget.userAgent,
+      ),
+      initialUserScripts: UnmodifiableListView([
+        for (final script in widget.initialScripts)
+          UserScript(
+            source: script,
+            injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          ),
+      ]),
       initialUrlRequest: URLRequest(
         url: WebUri(widget.initialUrl),
         headers: widget.initialHeaders,
       ),
+      onLoadStart: (c, url) {
+        widget.onLoadStart?.call(url?.toString() ?? "", c);
+      },
       onTitleChanged: (c, t) {
         if (mounted) {
           setState(() {
@@ -255,6 +284,10 @@ class DesktopWebview {
 
   final String? userDataFolderWindows;
 
+  /// Injected into every document right after it is created; the cloud drive
+  /// login flows use it to capture their OAuth callback.
+  final List<String> initialScripts;
+
   DesktopWebview({
     required this.initialUrl,
     this.onTitleChange,
@@ -262,6 +295,7 @@ class DesktopWebview {
     this.onStarted,
     this.onClose,
     this.userDataFolderWindows,
+    this.initialScripts = const [],
   });
 
   Webview? _webview;
@@ -276,12 +310,22 @@ class DesktopWebview {
       if (json["id"] == "document_created") {
         title = json["data"]["title"];
         _ua = json["data"]["ua"];
+        _injectInitialScripts();
         onTitleChange?.call(title!, this);
       }
     }
   }
 
   String? get userAgent => _ua;
+
+  /// Runs [initialScripts] once per document. The desktop webview cannot inject
+  /// at document start, so this is the closest equivalent: it happens as soon
+  /// as the document exists.
+  void _injectInitialScripts() {
+    for (final script in initialScripts) {
+      _webview?.evaluateJavaScript(script);
+    }
+  }
 
   Timer? timer;
 
@@ -310,7 +354,7 @@ class DesktopWebview {
     });
   }
 
-  void open() async {
+  Future<void> open() async {
     _webview = await WebviewWindow.create(
       configuration: CreateConfiguration(
         useWindowPositionAndSize: true,
@@ -375,7 +419,7 @@ class DesktopWebview {
     return acceptedDomains;
   }
 
-  void close() {
+  Future<void> close() async {
     _webview?.close();
     _webview = null;
   }

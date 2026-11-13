@@ -184,7 +184,7 @@ class ComicSourceParser {
       _name!,
       key,
       _loadAccountConfig(),
-      _loadCategoryData(),
+      _loadCategoryData() ?? _loadExploreOnlyCategoryData(),
       _loadCategoryComicsData(),
       _loadFavoriteData(),
       _loadExploreData(),
@@ -575,11 +575,76 @@ class ComicSourceParser {
       }
     }
 
+    var exploreLinksPart = _buildExploreLinksPart();
+    if (exploreLinksPart != null) {
+      categoryParts.add(exploreLinksPart);
+    }
+
     return CategoryData(
       title: title,
       categories: categoryParts,
       enableRankingPage: enableRankingPage ?? false,
       key: title,
+    );
+  }
+
+  /// Titles of all explore pages declared by this source, in declaration order.
+  List<String> _explorePageTitles() {
+    if (!_checkExists("explore")) {
+      return const [];
+    }
+    var length =
+        JsEngine().runCode("ComicSource.sources.$_key.explore.length") as int;
+    var titles = <String>[];
+    for (int i = 0; i < length; i++) {
+      var title = _getValue("explore[$i].title");
+      if (title is String && title.isNotEmpty) {
+        titles.add(title);
+      }
+    }
+    return titles;
+  }
+
+  /// Builds a category part that links to the explore pages of this source
+  /// which are not shown in the explore tab bar (i.e. all but the first one).
+  ///
+  /// The explore tab bar keeps only the first explore page of each source, so
+  /// the other pages (e.g. "Ranking") are listed here instead.
+  BaseCategoryPart? _buildExploreLinksPart() {
+    var titles = _explorePageTitles();
+    if (titles.length < 2) {
+      return null;
+    }
+    var sourceName = _name ?? "";
+    var items = <CategoryItem>[];
+    for (var title in titles.skip(1)) {
+      var label = title;
+      if (sourceName.isNotEmpty && label.startsWith("$sourceName-")) {
+        label = label.substring(sourceName.length + 1);
+      }
+      items.add(
+        CategoryItem(
+          label,
+          PageJumpTarget(_key!, "explore", {"title": title}),
+        ),
+      );
+    }
+    return FixedCategoryPart("更多栏目", items);
+  }
+
+  /// Category data for sources that declare several explore pages but no
+  /// category block, so their extra explore pages stay reachable.
+  CategoryData? _loadExploreOnlyCategoryData() {
+    var part = _buildExploreLinksPart();
+    if (part == null) {
+      return null;
+    }
+    var name = _name ?? _key ?? "";
+    return CategoryData(
+      title: name,
+      categories: [part],
+      enableRankingPage: false,
+      key: name,
     );
   }
 

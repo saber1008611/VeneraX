@@ -6,7 +6,7 @@ version: 2.3.12+257
 
 environment:
   sdk: '>=3.12.0 <4.0.0'
-  flutter: '>=3.44.3 <3.45.0'
+  flutter: '>=3.44.3'
 
 dependencies:
   flutter:
@@ -104,6 +104,14 @@ dependencies:
       ref: c0e5af7888a07d7d0ca1fcdbdf15d06023093f77
   unorm_dart: ^0.3.2
   ffi: ^2.2.0
+  # Used by the cloud storage library sources (firstWhereOrNull and friends).
+  collection: ^1.19.0
+  # Cloud storage libraries (remote ZIP/CBZ, EPUB, PDF readers) ported from
+  # Venera-Plus: image decoding for PDF page rendering and pdfrx/pdfium_dart for
+  # reading PDF pages straight from a remote file.
+  image: ^4.12.0
+  pdfrx: ^2.4.7
+  pdfium_dart: ^0.2.5
   pdfrx_engine: ^0.4.3
   # Supplies PDFium on all native platforms, including the Apple XCFramework.
   pdfium_flutter: ^0.2.3
@@ -150,6 +158,9 @@ flutter:
     - assets/new_logo3.ico
     - assets/user_logo.ico
     - assets/venera_original.ico
+    # Anime4K v4 ACNet (2x luma) super-resolution model, taken from
+    # Kiastr/Venera-SSR (GPL-3.0) and run through ONNX Runtime at read time.
+    - assets/models/anime4k_acnet.onnx
     # User guide, authored once and read both here and on the repo page.
     - doc/guide.zh.md
     - doc/guide.en.md
@@ -169,3 +180,29 @@ flutter_to_arch:
     - gtk3
     - webkit2gtk-4.1
     - libayatana-appindicator
+
+# 本地构建用：git 依赖按 pin 的 commit 用 codeload zip 预取到 _deps_plus，
+# 避免 pub 直接 git clone（网络不稳时会 early EOF）。
+dependency_overrides:
+  flutter_qjs:
+    path: G:/code/venera/_deps_plus/flutter_qjs
+  photo_view:
+    path: G:/code/venera/_deps_plus/photo_view
+  scrollable_positioned_list:
+    path: G:/code/venera/_deps_plus/flutter.widgets/packages/scrollable_positioned_list
+  desktop_webview_window:
+    path: G:/code/venera/_deps_plus/flutter_desktop_webview/packages/desktop_webview_window
+  flutter_inappwebview:
+    path: G:/code/venera/_deps_plus/flutter_inappwebview/flutter_inappwebview
+  lodepng_flutter:
+    path: G:/code/venera/_deps_plus/lodepng_flutter
+  webdav_client:
+    path: G:/code/venera/_deps_plus/webdav_client
+  flutter_saf:
+    path: G:/code/venera/_deps_plus/flutter_saf
+  flutter_7zip:
+    path: G:/code/venera/_deps_plus/flutter_7zip
+  flutter_onnxruntime:
+    path: G:/code/venera/_deps_plus/flutter_onnxruntime
+  flutter_to_debian:
+    path: G:/code/venera/_deps/flutter_to_debian

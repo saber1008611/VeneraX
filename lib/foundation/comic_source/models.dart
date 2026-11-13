@@ -596,6 +596,13 @@ class PageJumpTarget {
           param: attributes?["param"],
         ),
       );
+    } else if (page == "explore") {
+      var title = attributes?["title"];
+      if (title is! String || title.isEmpty) {
+        Log.error("Page Jump", "Explore page title is required");
+        return;
+      }
+      context.to(() => SingleExplorePageView(title));
     } else {
       Log.error("Page Jump", "Unknown page: $page");
     }

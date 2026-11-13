@@ -398,7 +398,7 @@ class _DataSyncSettingsState extends State<DataSyncSettings> {
               _CallbackSetting(
                 title: "WebDAV Comic Library".tl,
                 callback: () async {
-                  App.rootContext.to(() => const WebdavLibrariesPage());
+                  App.rootContext.to(() => const RemoteLibrariesPage());
                 },
                 actionTitle: 'Set'.tl,
               ),

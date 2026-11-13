@@ -1,0 +1,11 @@
+{
+  "architectures": [
+    "x86_64"
+  ],
+  "goVersion": "1.27.1",
+  "gomobileVersion": "v0.0.0-20260908204917-8b95e45f8d3e",
+  "platform": "windows-x64",
+  "rpcAbi": 1,
+  "sourceCommit": "36e90ae48ed50319daa7fff0612b5c1ed349abdc",
+  "version": "0.1.0-beta.6"
+}

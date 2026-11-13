@@ -7,7 +7,6 @@ import 'package:venera/foundation/export_tasks.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/pages/comic_details_page/comic_page.dart';
-import 'package:venera/pages/webdav_migration_dialog.dart';
 import 'package:venera/pages/downloading_page.dart';
 import 'package:venera/pages/favorites/favorites_page.dart';
 import 'package:venera/utils/io.dart';
@@ -215,12 +214,6 @@ class _LocalComicsPageState extends State<LocalComicsPage>
           icon: Icons.archive_outlined,
           text: "Export .venera_comics".tl,
           onClick: () => _startVeneraExport(selectedItems.keys.toList()),
-        ),
-      if (selectedItems.isNotEmpty)
-        MenuEntry(
-          icon: Icons.cloud_upload_outlined,
-          text: "Migrate to WebDAV source".tl,
-          onClick: () => _startWebdavMigration(selectedItems.keys.toList()),
         ),
     ]);
   }
@@ -710,15 +703,6 @@ class _LocalComicsPageState extends State<LocalComicsPage>
     listener();
   }
 
-  /// Migrates the selected comics into the configured WebDAV comic library,
-  /// re-laid-out so the WebDAV source can browse them (issue #149). The shared
-  /// dialog filters to downloaded comics and starts the background task.
-  void _startWebdavMigration(List<LocalComic> comics) async {
-    final started = await startWebdavMigrationFlow(comics);
-    if (started && mounted) {
-      exitSelectMode();
-    }
-  }
 
   Future<bool> deleteComics(List<LocalComic> comics) async {
     bool isDeleted = false;

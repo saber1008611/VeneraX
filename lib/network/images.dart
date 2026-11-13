@@ -17,6 +17,10 @@ import 'app_dio.dart';
 
 const _imageStreamIdleTimeout = Duration(seconds: 30);
 
+/// Loads image bytes for a built-in (Dart) source and cancels its work.
+typedef ComicImageBytesLoader =
+    Future<Uint8List> Function(CancelToken cancelToken);
+
 /// rhttp only bounds connection setup, so a server that accepts the connection
 /// but never answers would hang the request forever. Bound the header wait;
 /// the body is bounded separately by [_imageStreamIdleTimeout].
@@ -122,8 +126,9 @@ abstract class ImageDownloader {
     }
 
     var configs = <String, dynamic>{};
+    ComicSource? comicSource;
     if (sourceKey != null) {
-      var comicSource = ComicSource.find(sourceKey);
+      comicSource = ComicSource.find(sourceKey);
       configs =
           (await comicSource?.getThumbnailLoadingConfig?.call(url, cid)) ?? {};
     }
@@ -132,10 +137,11 @@ abstract class ImageDownloader {
         configs['headers']['User-Agent'] == null) {
       configs['headers']['user-agent'] = webUA;
     }
+    final loadBytes = configs['loadBytes'] as ComicImageBytesLoader?;
 
-    if (((configs['url'] as String?) ?? url).startsWith('cover.') &&
+    if (loadBytes == null &&
+        ((configs['url'] as String?) ?? url).startsWith('cover.') &&
         sourceKey != null) {
-      var comicSource = ComicSource.find(sourceKey);
       if (comicSource != null) {
         var comicInfo = await comicSource.loadComicInfo!(cid!);
         yield* loadThumbnail(comicInfo.data.cover, sourceKey);
@@ -143,36 +149,41 @@ abstract class ImageDownloader {
       }
     }
 
-    var dio = AppDio(
-      BaseOptions(
-        headers: Map<String, dynamic>.from(configs['headers']),
-        method: configs['method'] ?? 'GET',
-        responseType: ResponseType.stream,
-      ),
-    );
-
-    String requestUrl = configs['url'] ?? url;
-    if (requestUrl.startsWith('//')) {
-      requestUrl = 'https:$requestUrl';
-    }
-    var req = await requestImageWithHeaderTimeout(
-      dio,
-      requestUrl,
-      data: configs['data'],
-    );
-    var stream = req.data?.stream ?? (throw "Error: Empty response body.");
-    int? expectedBytes = req.data!.contentLength;
-    if (expectedBytes == -1) {
-      expectedBytes = null;
-    }
     var buffer = <int>[];
-    await for (var data in stream.timeout(_imageStreamIdleTimeout)) {
-      buffer.addAll(data);
-      if (expectedBytes != null) {
-        yield ImageDownloadProgress(
-          currentBytes: buffer.length,
-          totalBytes: expectedBytes,
-        );
+    if (loadBytes != null) {
+      buffer = await loadBytes(CancelToken());
+    } else {
+      var dio = AppDio(
+        BaseOptions(
+          headers: Map<String, dynamic>.from(configs['headers']),
+          method: configs['method'] ?? 'GET',
+          responseType: ResponseType.stream,
+          extra: const {'allowImageHttp3Fallback': true},
+        ),
+      );
+
+      String requestUrl = configs['url'] ?? url;
+      if (requestUrl.startsWith('//')) {
+        requestUrl = 'https:$requestUrl';
+      }
+      var req = await requestImageWithHeaderTimeout(
+        dio,
+        requestUrl,
+        data: configs['data'],
+      );
+      var stream = req.data?.stream ?? (throw "Error: Empty response body.");
+      int? expectedBytes = req.data!.contentLength;
+      if (expectedBytes == -1) {
+        expectedBytes = null;
+      }
+      await for (var data in stream.timeout(_imageStreamIdleTimeout)) {
+        buffer.addAll(data);
+        if (expectedBytes != null) {
+          yield ImageDownloadProgress(
+            currentBytes: buffer.length,
+            totalBytes: expectedBytes,
+          );
+        }
       }
     }
 
@@ -313,31 +324,40 @@ abstract class ImageDownloader {
           };
         }
 
-        var dio = AppDio(
-          BaseOptions(
-            headers: configs['headers'],
-            method: configs['method'] ?? 'GET',
-            responseType: ResponseType.stream,
-          ),
-        );
-
-        var req = await requestImageWithHeaderTimeout(
-          dio,
-          configs['url'] ?? imageKey,
-          data: configs['data'],
-        );
-        var stream = req.data?.stream ?? (throw "Error: Empty response body.");
-        int? expectedBytes = req.data!.contentLength;
-        if (expectedBytes == -1) {
-          expectedBytes = null;
-        }
+        // A built-in (Dart) source may hand over the bytes directly, e.g. a page
+        // inside a remote archive, whose image key is not a fetchable URL.
+        final loadBytes = configs['loadBytes'] as ComicImageBytesLoader?;
         var buffer = <int>[];
-        await for (var data in stream.timeout(_imageStreamIdleTimeout)) {
-          buffer.addAll(data);
-          yield ImageDownloadProgress(
-            currentBytes: buffer.length,
-            totalBytes: expectedBytes,
+        if (loadBytes != null) {
+          buffer = await loadBytes(CancelToken());
+        } else {
+          var dio = AppDio(
+            BaseOptions(
+              headers: configs['headers'],
+              method: configs['method'] ?? 'GET',
+              responseType: ResponseType.stream,
+              extra: const {'allowImageHttp3Fallback': true},
+            ),
           );
+
+          var req = await requestImageWithHeaderTimeout(
+            dio,
+            configs['url'] ?? imageKey,
+            data: configs['data'],
+          );
+          var stream =
+              req.data?.stream ?? (throw "Error: Empty response body.");
+          int? expectedBytes = req.data!.contentLength;
+          if (expectedBytes == -1) {
+            expectedBytes = null;
+          }
+          await for (var data in stream.timeout(_imageStreamIdleTimeout)) {
+            buffer.addAll(data);
+            yield ImageDownloadProgress(
+              currentBytes: buffer.length,
+              totalBytes: expectedBytes,
+            );
+          }
         }
 
         if (configs['onResponse'] is JSInvokable) {

@@ -6,6 +6,10 @@ project(venera LANGUAGES CXX)
 # the on-disk name of your application.
 set(BINARY_NAME "venera")
 
+# 默认 install 前缀是 "C:/Program Files/venera"（需要管理员权限），
+# 改到 runner 输出目录（Flutter 期望插件 DLL 与 exe 同目录）。
+set(CMAKE_INSTALL_PREFIX "${CMAKE_BINARY_DIR}/runner/Release" CACHE PATH "Install path prefix" FORCE)
+
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.
 cmake_policy(VERSION 3.14...3.25)
@@ -116,3 +120,15 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# OpenList core: the Go engine behind the cloud-drive drivers (Baidu, Quark,
+# 115, 123, OneDrive, Google Drive). Loaded at runtime from next to the
+# executable; without it only plain WebDAV accounts work.
+set(OPENLIST_CORE_DLL "${CMAKE_SOURCE_DIR}/../native/openlist_core/artifacts/windows/venera_openlist.dll")
+if(EXISTS "${OPENLIST_CORE_DLL}")
+  install(FILES "${OPENLIST_CORE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+endif()
+set(OPENLIST_CORE_LICENSE "${CMAKE_SOURCE_DIR}/../native/openlist_core/artifacts/windows/LICENSE.OpenList.txt")
+if(EXISTS "${OPENLIST_CORE_LICENSE}")
+  install(FILES "${OPENLIST_CORE_LICENSE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses" COMPONENT Runtime)
+endif()

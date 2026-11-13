@@ -72,6 +72,16 @@ class _ExploreSettingsState extends State<ExploreSettings> {
               icon: Icons.library_books_outlined,
               onTap: () => context.to(() => const SourceLibrariesPage()),
             ),
+            _SettingsLink(
+              title: 'Cloud comic libraries',
+              icon: Icons.folder_open_outlined,
+              onTap: () => context.to(() => const RemoteLibrariesPage()),
+            ),
+            _SettingsLink(
+              title: 'Storage accounts',
+              icon: Icons.cloud_outlined,
+              onTap: () => context.to(() => StorageAccountsPage()),
+            ),
           ],
         ),
         _SettingsSection(

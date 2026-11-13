@@ -18,6 +18,7 @@ import 'package:venera/foundation/onboarding.dart';
 import 'package:venera/foundation/ohos_follow_scheduler.dart';
 import 'package:venera/foundation/related_source_tasks.dart';
 import 'package:venera/foundation/reading_widget.dart';
+import 'package:venera/features/webdav_library/remote_library_runtime.dart';
 import 'package:venera/network/app_dio_io.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/pages/comic_source_page.dart';
@@ -81,6 +82,10 @@ Future<void> initDeferred() async {
     // [coreDataStoresReady].
     await SingleInstanceCookieJar.createInstance().wait();
     await initPlatformServices().wait();
+    // Cloud-drive libraries: the storage runtime and its source provider must
+    // exist before ComicSourceManager scans sources, otherwise the libraries
+    // would only appear after a manual reload.
+    await initRemoteStorageRuntime().wait();
     var futures = [
       App.initComponents().wait(),
       TagsTranslation.readData().wait(),

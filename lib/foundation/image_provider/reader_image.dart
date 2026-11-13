@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/js_engine.dart';
@@ -93,7 +94,9 @@ class ReaderImageProvider
     ui.ImageDescriptor? descriptor;
     try {
       checkStop();
-      final bytes = await load(chunks, checkStop);
+      // Deliberately the raw page: the header only needs the encoded size, so
+      // asking for the upscaled version would run the model for nothing.
+      final bytes = await _loadRaw(chunks, checkStop);
       checkStop();
       buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
@@ -108,6 +111,22 @@ class ReaderImageProvider
 
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
+    final bytes = await _loadRaw(chunkEvents, checkStop);
+    if (!AcnetUpscaler.instance.isEnabled) {
+      return bytes;
+    }
+    // Neural 2x upscale of the finished page. Returns null on any problem, in
+    // which case the original page is shown unchanged.
+    final upscaled = await AcnetUpscaler.instance.upscalePage(
+      bytes,
+      diskCacheKey,
+    );
+    return upscaled ?? bytes;
+  }
+
+  /// Fetches the page, applies translation and the user's custom processing,
+  /// and returns the encoded bytes — everything except neural upscaling.
+  Future<Uint8List> _loadRaw(chunkEvents, checkStop) async {
     Uint8List? imageBytes;
     if (imageKey.startsWith('file://')) {
       var file = File(imageKey);

@@ -1261,6 +1261,30 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   },
                 ),
               ],
+              _SwitchSetting(
+                title: "AI super-resolution (ACNet 2×)".tl,
+                subtitle:
+                    "Upscale every page with the Anime4K v4 ACNet neural network. The first view of a page takes a moment; results are cached"
+                        .tl,
+                settingKey: "enableReaderAcnetUpscale",
+                onChanged: () {
+                  setState(() {});
+                  widget.onChanged?.call("enableReaderAcnetUpscale");
+                },
+              ),
+              if (appdata.settings['enableReaderAcnetUpscale'] == true)
+                _CallbackSetting(
+                  title: "Super-resolution cache".tl,
+                  callback: () async {
+                    await AcnetUpscaler.instance.clearCache();
+                    if (context.mounted) {
+                      context.showMessage(
+                        message: "Super-resolution cache cleared".tl,
+                      );
+                    }
+                  },
+                  actionTitle: "Clear".tl,
+                ),
             ],
           ),
           _SettingsSection(

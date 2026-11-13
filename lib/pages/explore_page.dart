@@ -27,13 +27,42 @@ class _ExplorePageState extends State<ExplorePage>
 
   late List<String> pages;
 
+  /// Keeps only the first explore page of each source.
+  ///
+  /// A source may declare several explore pages (for example "Recent" and
+  /// "Ranking"). Showing each of them as its own tab repeats the same source in
+  /// the tab bar, so only the first page of a source is shown here. The
+  /// remaining pages are listed in the category page of that source.
+  static List<String> filterExplorePages(List<String> configured) {
+    var titles = <String>{};
+    for (var source in ComicSource.all()) {
+      for (var page in source.explorePages) {
+        if (configured.contains(page.title)) {
+          titles.add(page.title);
+          break;
+        }
+      }
+    }
+    var result = configured.where(titles.contains).toList();
+    // 运行时源（云盘漫画库）不在设置的清单里，直接把它们的发现页追加到末尾，
+    // 这样新建的库不需要手动去「发现页设置」里勾选就能看到内容。
+    for (var source in ComicSource.all()) {
+      if (!ComicSourceManager().isRuntimeSourceKey(source.key)) {
+        continue;
+      }
+      for (var page in source.explorePages) {
+        if (!result.contains(page.title)) {
+          result.add(page.title);
+        }
+      }
+    }
+    return result;
+  }
+
   void onSettingsChanged() {
-    var explorePages = List<String>.from(appdata.settings["explore_pages"]);
-    var all = ComicSource.all()
-        .map((e) => e.explorePages)
-        .expand((e) => e.map((e) => e.title))
-        .toList();
-    explorePages = explorePages.where((e) => all.contains(e)).toList();
+    var explorePages = filterExplorePages(
+      List<String>.from(appdata.settings["explore_pages"]),
+    );
     if (!pages.isEqualTo(explorePages)) {
       var oldController = controller;
       var newController = TabController(
@@ -66,12 +95,9 @@ class _ExplorePageState extends State<ExplorePage>
 
   @override
   void initState() {
-    pages = List<String>.from(appdata.settings["explore_pages"]);
-    var all = ComicSource.all()
-        .map((e) => e.explorePages)
-        .expand((e) => e.map((e) => e.title))
-        .toList();
-    pages = pages.where((e) => all.contains(e)).toList();
+    pages = filterExplorePages(
+      List<String>.from(appdata.settings["explore_pages"]),
+    );
     controller = TabController(length: pages.length, vsync: this);
     appdata.settings.addListener(onSettingsChanged);
     NaviPane.of(context).addNaviItemTapListener(onNaviItemTapped);
@@ -254,6 +280,41 @@ class _ExplorePageState extends State<ExplorePage>
 
   @override
   bool get wantKeepAlive => true;
+}
+
+/// Shows a single explore page in its own route.
+///
+/// The explore tab bar only keeps the first explore page of each source, so the
+/// remaining pages of a source are opened from the category page of that source.
+class SingleExplorePageView extends StatelessWidget {
+  const SingleExplorePageView(this.title, {super.key});
+
+  final String title;
+
+  String _label() {
+    for (var source in ComicSource.all()) {
+      for (var page in source.explorePages) {
+        if (page.title == title) {
+          var name = source.name;
+          if (name.isNotEmpty && title.startsWith("$name-")) {
+            return title.substring(name.length + 1);
+          }
+          return title;
+        }
+      }
+    }
+    return title;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(_label())),
+      body: Material(
+        child: _SingleExplorePage(title, key: PageStorageKey(title)),
+      ),
+    );
+  }
 }
 
 class _SingleExplorePage extends StatefulWidget {

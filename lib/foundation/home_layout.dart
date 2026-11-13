@@ -30,7 +30,7 @@ const List<HomeSectionMeta> kHomeSections = [
   HomeSectionMeta('followUpdates', 'Follow Updates', Icons.dynamic_feed),
   HomeSectionMeta('comicSource', 'Comic Source', Icons.source_outlined),
   HomeSectionMeta('imageFavorites', 'Image Favorites', Icons.image_outlined),
-  HomeSectionMeta('webdavLibrary', 'WebDAV Library', Icons.cloud_outlined),
+  HomeSectionMeta('webdavLibrary', 'Cloud comic libraries', Icons.cloud_outlined),
   HomeSectionMeta('collections', 'Collections', Icons.library_books_outlined),
 ];
 

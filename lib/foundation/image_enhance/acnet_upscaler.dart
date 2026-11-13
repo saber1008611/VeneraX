@@ -1,0 +1,320 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
+import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/image_enhance/acnet_core.dart';
+import 'package:venera/foundation/log.dart';
+
+/// Anime4K v4 ACNet super-resolution for reader pages.
+///
+/// The model (`assets/models/anime4k_acnet.onnx`) comes from
+/// [Kiastr/Venera-SSR](https://github.com/Kiastr/Venera-SSR) (GPL-3.0); see
+/// `acnet_core.dart` for the pixel pipeline and the worker isolate.
+///
+/// This class owns everything that needs Flutter: pulling the model out of the
+/// asset bundle, decoding the page, driving the worker, and caching the result
+/// as a PNG keyed by the page's disk cache key — so a page is upscaled once.
+class AcnetUpscaler {
+  AcnetUpscaler._();
+
+  static final AcnetUpscaler instance = AcnetUpscaler._();
+
+  /// Asset path of the bundled model.
+  static const String assetPath = 'assets/models/anime4k_acnet.onnx';
+
+  static const String _fileName = 'anime4k_acnet.onnx';
+
+  /// Pages above this many pixels are left untouched: a 2x pass would need
+  /// >48 MB of output pixels and several seconds of CPU for little gain.
+  static const int _maxPixels = 12000000;
+
+  /// Cache directory cap; oldest files are dropped once it is exceeded.
+  static const int _cacheLimitBytes = 400 * 1024 * 1024;
+
+  String? _modelPath;
+  Future<String?>? _extracting;
+
+  AcnetWorker? _worker;
+  Future<AcnetWorker>? _spawning;
+
+  /// Pages being processed right now, so a page requested twice (reader plus
+  /// prefetch) only costs one inference.
+  final Set<String> _inflight = <String>{};
+
+  int _writesSinceSweep = 0;
+
+  bool _warnedTooLarge = false;
+
+  /// Whether the user turned the feature on.
+  bool get isEnabled => appdata.settings['enableReaderAcnetUpscale'] == true;
+
+  static String get _modelFile => '${App.dataPath}/models/$_fileName';
+
+  static String get _cacheDir => '${App.cachePath}/acnet_upscale';
+
+  /// Copies the bundled model out of the asset bundle on first use.
+  ///
+  /// Returns `null` when the asset is missing or cannot be written, in which
+  /// case the reader silently keeps the original page.
+  Future<String?> ensureModel() {
+    final cached = _modelPath;
+    if (cached != null) return Future.value(cached);
+    return _extracting ??= _extractModel().whenComplete(() {
+      _extracting = null;
+    });
+  }
+
+  Future<String?> _extractModel() async {
+    final target = File(_modelFile);
+    try {
+      if (await target.exists() && await target.length() > 1024) {
+        return _modelPath = target.path;
+      }
+      final data = await rootBundle.load(assetPath);
+      final bytes = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
+      );
+      await target.parent.create(recursive: true);
+      // Write through a temporary file: an interrupted extraction must not
+      // leave a truncated model that would fail on every later start.
+      final tmp = File('${target.path}.tmp');
+      await tmp.writeAsBytes(bytes, flush: true);
+      if (await target.exists()) {
+        await target.delete();
+      }
+      await tmp.rename(target.path);
+      Log.info('AcnetUpscaler', 'Model ready at ${target.path}');
+      return _modelPath = target.path;
+    } catch (e, s) {
+      Log.error('AcnetUpscaler', 'Failed to extract model: $e', s);
+      return null;
+    }
+  }
+
+  Future<AcnetWorker> _ensureWorker() {
+    final existing = _worker;
+    if (existing != null) return Future.value(existing);
+    return _spawning ??= AcnetWorker.spawn().then((worker) {
+      _worker = worker;
+      return worker;
+    }).whenComplete(() {
+      _spawning = null;
+    });
+  }
+
+  void _dropWorker() {
+    _worker?.close();
+    _worker = null;
+  }
+
+  /// Upscales one page and returns PNG bytes of the 2x image, or `null` when
+  /// the feature is off, the page is unsuitable, or anything goes wrong (the
+  /// reader then shows the original page).
+  ///
+  /// [cacheKey] identifies the page; the reader passes its disk cache key.
+  Future<Uint8List?> upscalePage(Uint8List bytes, String cacheKey) async {
+    if (!isEnabled || bytes.isEmpty) return null;
+    final modelPath = await ensureModel();
+    if (modelPath == null) return null;
+
+    final key = md5.convert(utf8.encode(cacheKey)).toString();
+    final cacheFile = File('$_cacheDir/$key.png');
+    try {
+      if (await cacheFile.exists()) {
+        return await cacheFile.readAsBytes();
+      }
+    } catch (_) {
+      // A corrupt cache entry is simply regenerated below.
+    }
+
+    if (!_inflight.add(key)) return null;
+    final started = DateTime.now();
+    try {
+      final source = await _decode(bytes);
+      if (source == null) return null;
+      final pixels = source.width * source.height;
+      if (pixels > _maxPixels) {
+        if (!_warnedTooLarge) {
+          _warnedTooLarge = true;
+          Log.warning(
+            'AcnetUpscaler',
+            'Pages above $_maxPixels pixels are left as-is '
+            '(saw ${source.width}x${source.height}).',
+          );
+        }
+        return null;
+      }
+      final job = AcnetJob(
+        modelPath: modelPath,
+        rgba: source.rgba,
+        width: source.width,
+        height: source.height,
+      );
+
+      late Uint8List png;
+      try {
+        final worker = await _ensureWorker();
+        png = await worker.upscalePng(job);
+      } on AcnetException catch (e) {
+        // A worker that died (or refused the model) is replaced once, so one
+        // bad page cannot disable the feature for the rest of the session.
+        Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
+        _dropWorker();
+        try {
+          final worker = await _ensureWorker();
+          png = await worker.upscalePng(job);
+        } on AcnetException catch (e2) {
+          Log.error('AcnetUpscaler', e2.message);
+          return null;
+        }
+      }
+      await _writeCache(cacheFile, png);
+      Log.info(
+        'AcnetUpscaler',
+        'Upscaled ${source.width}x${source.height} -> '
+        '${source.width * 2}x${source.height * 2} in '
+        '${DateTime.now().difference(started).inMilliseconds} ms '
+        '(${png.lengthInBytes ~/ 1024} KB)',
+      );
+      return png;
+    } catch (e, s) {
+      Log.error('AcnetUpscaler', 'Upscale failed: $e', s);
+      return null;
+    } finally {
+      _inflight.remove(key);
+    }
+  }
+
+  /// Decodes [bytes] into straight RGBA pixels.
+  Future<_Rgba?> _decode(Uint8List bytes) async {
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (data == null) return null;
+      final rgba = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
+      );
+      final w = image.width;
+      final h = image.height;
+      // `rawRgba` is premultiplied; undo it so the luma conversion is exact
+      // for the (rare) pages that carry transparency.
+      var needsUnpremultiply = false;
+      for (var i = 3; i < rgba.length; i += 4) {
+        if (rgba[i] != 255) {
+          needsUnpremultiply = true;
+          break;
+        }
+      }
+      if (needsUnpremultiply) {
+        for (var i = 0; i < rgba.length; i += 4) {
+          final a = rgba[i + 3];
+          if (a == 0 || a == 255) continue;
+          for (var c = 0; c < 3; c++) {
+            rgba[i + c] = (rgba[i + c] * 255 ~/ a).clamp(0, 255);
+          }
+        }
+      }
+      return _Rgba(rgba, w, h);
+    } catch (e, s) {
+      Log.error('AcnetUpscaler', 'Decode failed: $e', s);
+      return null;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
+  }
+
+  Future<void> _writeCache(File file, Uint8List data) async {
+    try {
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(data, flush: false);
+    } catch (e) {
+      // A read-only cache directory must not break reading.
+      Log.warning('AcnetUpscaler', 'Cache write failed: $e');
+      return;
+    }
+    if (++_writesSinceSweep >= 20) {
+      _writesSinceSweep = 0;
+      unawaited(_sweepCache());
+    }
+  }
+
+  /// Drops the oldest entries once the cache exceeds [_cacheLimitBytes].
+  Future<void> _sweepCache() async {
+    try {
+      final dir = Directory(_cacheDir);
+      if (!await dir.exists()) return;
+      final entries = <File>[];
+      var total = 0;
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        try {
+          total += await entity.length();
+          entries.add(entity);
+        } catch (_) {}
+      }
+      if (total <= _cacheLimitBytes) return;
+      entries.sort(
+        (a, b) => a.statSync().modified.compareTo(b.statSync().modified),
+      );
+      for (final entity in entries) {
+        if (total <= _cacheLimitBytes) break;
+        try {
+          total -= await entity.length();
+          await entity.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// Total size of the super-resolution cache, in bytes.
+  Future<int> cacheSize() async {
+    try {
+      final dir = Directory(_cacheDir);
+      if (!await dir.exists()) return 0;
+      var total = 0;
+      await for (final entity in dir.list()) {
+        if (entity is File) {
+          try {
+            total += await entity.length();
+          } catch (_) {}
+        }
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Deletes every cached upscaled page.
+  Future<void> clearCache() async {
+    try {
+      final dir = Directory(_cacheDir);
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+      Log.info('AcnetUpscaler', 'Cache cleared');
+    } catch (e) {
+      Log.warning('AcnetUpscaler', 'Cache clear failed: $e');
+    }
+  }
+}
+
+class _Rgba {
+  _Rgba(this.rgba, this.width, this.height);
+
+  final Uint8List rgba;
+  final int width;
+  final int height;
+}

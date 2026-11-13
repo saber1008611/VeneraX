@@ -11,13 +11,12 @@ import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_collection_store.dart';
 import 'package:venera/foundation/comic_source/collection_source.dart';
 import 'package:venera/foundation/comic_source/source_library.dart';
-import 'package:venera/foundation/comic_source/webdav_source.dart';
-import 'package:venera/foundation/webdav_library_store.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/foundation/source_platform.dart';
 import 'package:venera/pages/category_comics_page.dart';
+import 'package:venera/pages/explore_page.dart';
 import 'package:venera/pages/search_result_page.dart';
 import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/ext.dart';
@@ -47,15 +46,18 @@ class ComicSourceManager with ChangeNotifier, Init {
 
   final _recoverableParseWarnings = <String>{};
 
-  /// Keys of the sources this manager registered for WebDAV libraries. Tracked
+  /// Keys of the sources this manager registered for comic collections. Tracked
   /// exactly rather than matched by prefix so a re-registration can never
   /// unregister a user's own script source that happens to be named like one.
-  final _webdavLibrarySourceKeys = <String>{};
-
-  /// Keys of the sources this manager registered for comic collections. Same
-  /// rationale as [_webdavLibrarySourceKeys]: tracked exactly so refreshing them
-  /// can never unregister an unrelated source.
   final _collectionSourceKeys = <String>{};
+
+  /// Keys of the sources supplied by [runtimeSourceProvider].
+  final _runtimeSourceKeys = <String>{};
+
+  /// Supplies non-script sources that exist only at runtime — currently the
+  /// cloud-drive comic libraries, whose engines are built from the storage
+  /// accounts. Set by `initRemoteStorageRuntime` before [init] runs.
+  static List<ComicSource> Function()? runtimeSourceProvider;
 
   factory ComicSourceManager() => _instance ??= ComicSourceManager._create();
 
@@ -159,7 +161,7 @@ class ComicSourceManager with ChangeNotifier, Init {
   }
 
   ComicSource? find(String key) =>
-      _findRegistered(key) ?? _adoptWebdavLibrary(key) ?? _adoptCollection(key);
+      _findRegistered(key) ?? _adoptCollection(key);
 
   /// Plain lookup among the sources already registered. Used internally where
   /// [find]'s self-healing must not kick in — notably the duplicate check in
@@ -168,34 +170,9 @@ class ComicSourceManager with ChangeNotifier, Init {
   ComicSource? _findRegistered(String key) =>
       _sources.firstWhereOrNull((element) => element.key == key);
 
-  /// Registers a WebDAV comic library that exists in the configuration but has
-  /// no source yet, then returns it.
-  ///
-  /// Settings can be replaced wholesale behind our back — a sync download, a
-  /// backup restore, or a scanned config transfer can all introduce a library
-  /// without going through the manage screen that re-registers sources. Without
-  /// this, such a library would list and browse fine (those read the config
-  /// directly) but fail the moment a comic was opened, since the reader and the
-  /// image loader resolve everything through [find]. Healing it here covers
-  /// every one of those paths at the single point they all funnel through.
-  ///
-  /// Deliberately does not notify listeners: [find] is called during builds and
-  /// image loads, where a notification would be re-entrant.
-  ComicSource? _adoptWebdavLibrary(String key) {
-    if (!WebdavLibraryStore.isLibrarySourceKey(key)) return null;
-    final config = WebdavLibraryStore.findBySourceKey(key);
-    if (config == null) return null;
-    final source = buildWebdavComicSource(config);
-    _sources.add(source);
-    _webdavLibrarySourceKeys.add(key);
-    _applyOrder();
-    SourcePlatformResolver.registerLegacyIntSourceKey(key.hashCode, key);
-    return source;
-  }
-
   /// Registers a comic collection that exists in the configuration but has no
   /// source yet, then returns it. Same self-healing role as
-  /// [_adoptWebdavLibrary]: a sync download or backup restore can introduce a
+/// a sync download or backup restore can introduce a
   /// collection without passing through the screen that registers sources, and
   /// every read path (reader, image loader, history) resolves through [find].
   ComicSource? _adoptCollection(String key) {
@@ -223,15 +200,11 @@ class ComicSourceManager with ChangeNotifier, Init {
     await JsEngine().ensureInit();
     ComicSourceLibraryManager.migrateIfNeeded();
     adoptSyncedProvenance();
-    WebdavLibraryStore.migrateIfNeeded();
-    // WebDAV comic libraries are native (non-script) sources, so they are
-    // registered directly rather than parsed from disk. Registered before the
-    // script scan (which may early-return when no scripts exist) so they are
-    // always present.
-    _registerWebdavLibrarySources();
     // Same for user-assembled collections: native sources, registered before
     // the script scan so they exist even when no scripts are installed.
     _registerCollectionSources();
+    // Cloud-drive comic libraries are native sources as well.
+    _registerRuntimeSources();
     final path = "${App.dataPath}/comic_source";
     if (!(await Directory(path).exists())) {
       await Directory(path).create(recursive: true);
@@ -263,35 +236,10 @@ class ComicSourceManager with ChangeNotifier, Init {
   Future reload() async {
     _sources.clear();
     _recoverableParseWarnings.clear();
-    _webdavLibrarySourceKeys.clear();
     _collectionSourceKeys.clear();
+    _runtimeSourceKeys.clear();
     JsEngine().runCode("ComicSource.sources = {};");
     await doInit();
-    notifyListeners();
-  }
-
-  /// Registers one native source per configured WebDAV comic library.
-  void _registerWebdavLibrarySources() {
-    for (final config in WebdavLibraryStore.effective()) {
-      if (_addParsedSource(buildWebdavComicSource(config), config.sourceKey)) {
-        _webdavLibrarySourceKeys.add(config.sourceKey);
-      }
-    }
-  }
-
-  /// Re-registers the WebDAV library sources after the user added, edited,
-  /// removed or reordered libraries.
-  ///
-  /// Only these sources are rebuilt — a full [reload] would re-parse every
-  /// script and reset the JS engine, dropping source login state for an edit
-  /// that has nothing to do with scripts. A library that was deleted loses its
-  /// source, which is intended: its comics are no longer reachable, and the
-  /// detail/reader pages already handle an unknown source key.
-  void refreshWebdavLibrarySources() {
-    _sources.removeWhere((e) => _webdavLibrarySourceKeys.contains(e.key));
-    _webdavLibrarySourceKeys.clear();
-    _registerWebdavLibrarySources();
-    _applyOrder();
     notifyListeners();
   }
 
@@ -309,7 +257,7 @@ class ComicSourceManager with ChangeNotifier, Init {
 
   /// Re-registers the collection sources after the user created, edited or
   /// deleted a collection. Same narrow-rebuild rationale as
-  /// [refreshWebdavLibrarySources].
+/// [refreshCollectionSources].
   ///
   /// Must be called after any change to a collection's members or display mode:
   /// the built source captures the configuration, so a stale one would keep
@@ -321,6 +269,35 @@ class ComicSourceManager with ChangeNotifier, Init {
     _applyOrder();
     notifyListeners();
   }
+
+  /// Registers the runtime sources (cloud-drive comic libraries) supplied by
+  /// [runtimeSourceProvider].
+  void _registerRuntimeSources() {
+    final provider = runtimeSourceProvider;
+    if (provider == null) return;
+    for (final source in provider()) {
+      if (_addParsedSource(source, source.key)) {
+        _runtimeSourceKeys.add(source.key);
+      }
+    }
+  }
+
+  /// Re-registers the runtime sources after the storage accounts or the
+  /// library list changed. Same narrow-rebuild rationale as
+/// [refreshCollectionSources]: scripts and their login state survive.
+  void refreshRuntimeSources() {
+    _sources.removeWhere((e) => _runtimeSourceKeys.contains(e.key));
+    _runtimeSourceKeys.clear();
+    _registerRuntimeSources();
+    _applyOrder();
+    notifyListeners();
+  }
+
+  /// 判断某个源是否是运行时源（云盘漫画库）。
+  ///
+  /// 运行时源的发现页与分类页标题不会写进设置里的清单，所以发现页和分类页
+  /// 会把它们单独追加进去，保证新建的漫画库无需手动勾选就能打开。
+  bool isRuntimeSourceKey(String key) => _runtimeSourceKeys.contains(key);
 
   /// Adds a parsed source. Returns false if a source with the same key is
   /// already installed (the duplicate is rejected), so callers can clean up the
@@ -374,7 +351,6 @@ class ComicSourceManager with ChangeNotifier, Init {
 
   void remove(String key) {
     _sources.removeWhere((element) => element.key == key);
-    _webdavLibrarySourceKeys.remove(key);
     // Drop cached update state so a reinstalled source with the same key does
     // not inherit a stale version badge, download URL, or switch hint.
     _availableUpdates.remove(key);
@@ -757,14 +733,28 @@ class ExplorePageData {
   /// return a `List` contains `List<Comic>` or `ExplorePagePart`
   final Future<Res<List<Object>>> Function(int index)? loadMixed;
 
+  /// Fires when the underlying content changes (for example a remote library
+  /// finished synchronising), so the page can rebuild without a manual reload.
+  final Listenable? changeListenable;
+
+  /// An optional message displayed above a paged comic list. Sources that do
+  /// not provide one keep the existing list layout unchanged.
+  final String? Function()? statusMessage;
+
+  /// Invoked by the refresh action of the page.
+  final Future<void> Function()? onRefresh;
+
   ExplorePageData(
     this.title,
     this.type,
     this.loadPage,
     this.loadNext,
     this.loadMultiPart,
-    this.loadMixed,
-  );
+    this.loadMixed, {
+    this.changeListenable,
+    this.statusMessage,
+    this.onRefresh,
+  });
 }
 
 class ExplorePagePart {
