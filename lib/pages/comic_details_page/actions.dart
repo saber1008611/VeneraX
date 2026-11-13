@@ -113,6 +113,9 @@ abstract mixin class _ComicPageActions {
   void quickFavorite() {
     var folder = appdata.settings['quickFavorite'];
     if (folder is! String || !LocalFavoritesManager().existsFolder(folder)) {
+      // No preset folder yet: fall back to the panel instead of silently
+      // doing nothing, since a tap on 收藏 now means "quick favorite".
+      openFavPanel();
       return;
     }
     LocalFavoritesManager().addComic(

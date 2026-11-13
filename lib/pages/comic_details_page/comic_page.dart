@@ -1149,8 +1149,10 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
                   activeIcon: const Icon(Icons.bookmark_rounded),
                   isActive: isFavorite || isAddToLocalFav,
                   text: 'Favorite'.tl,
-                  onPressed: openFavPanel,
-                  onLongPressed: quickFavorite,
+                  // Tap quick-favorites into the preset folder; long press opens
+                  // the favorite panel (folder / tag / network favorite).
+                  onPressed: quickFavorite,
+                  onLongPressed: openFavPanel,
                 ),
                 _ActionButton(
                   icon: const Icon(Icons.schedule_rounded),
