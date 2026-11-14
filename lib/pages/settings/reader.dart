@@ -1309,6 +1309,9 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                     widget.onChanged?.call("readerAcnetDirect");
                   },
                 ),
+              if (appdata.settings['enableReaderAcnetUpscale'] == true &&
+                  App.isAndroid)
+                _AcnetBenchmarkSetting(),
               if (appdata.settings['enableReaderAcnetUpscale'] == true)
                 _SwitchSetting(
                   title: "使用 GPU 超分（实验）".tl,
@@ -1956,5 +1959,69 @@ class __CustomImageProcessingState extends State<_CustomImageProcessing> {
         ],
       ),
     );
+  }
+}
+
+/// Shows how fast this device runs the model, and re-measures on demand.
+///
+/// The tier decides how far ahead the reader prepares pages (see
+/// [AcnetTier.boostWindow] and [AcnetTier.idleWindow]). It is measured rather
+/// than guessed because two devices of the same generation can differ by more
+/// than three times on this model.
+class _AcnetBenchmarkSetting extends StatefulWidget {
+  const _AcnetBenchmarkSetting();
+
+  @override
+  State<_AcnetBenchmarkSetting> createState() => _AcnetBenchmarkSettingState();
+}
+
+class _AcnetBenchmarkSettingState extends State<_AcnetBenchmarkSetting> {
+  bool _running = false;
+
+  String _tierName(AcnetTier tier) => switch (tier) {
+    AcnetTier.fast => "Fast".tl,
+    AcnetTier.mid => "Average".tl,
+    AcnetTier.slow => "Slow".tl,
+    AcnetTier.unknown => "Not measured yet".tl,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final upscaler = AcnetUpscaler.instance;
+    final tier = upscaler.tier;
+    final msPerMegapixel = upscaler.benchmarkMsPerMegapixel;
+    final subtitle = tier == AcnetTier.unknown || msPerMegapixel <= 0
+        ? "Measure how fast this device runs the model; the reader prepares more pages ahead on a fast device and fewer on a slow one"
+              .tl
+        : "@tier · @ms ms per megapixel · @pages page(s) prepared ahead".tlParams({
+            "tier": _tierName(tier),
+            "ms": msPerMegapixel,
+            "pages": upscaler.boostWindow,
+          });
+    return ListTile(
+      title: Text("Super-resolution speed test".tl),
+      subtitle: Text(subtitle),
+      trailing: _running
+          ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : TextButton(onPressed: _run, child: Text("Run".tl)),
+      onTap: _running ? null : _run,
+    );
+  }
+
+  Future<void> _run() async {
+    if (_running) return;
+    setState(() => _running = true);
+    final result = await AcnetUpscaler.instance.benchmarkDevice();
+    if (!mounted) return;
+    setState(() => _running = false);
+    if (result == null) {
+      context.showMessage(
+        message: "The native pipeline is not available on this device".tl,
+      );
+    }
   }
 }

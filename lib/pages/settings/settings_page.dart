@@ -22,6 +22,7 @@ import 'package:venera/foundation/eink_screen.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/home_layout.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
+import 'package:venera/foundation/image_enhance/acnet_benchmark.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_translation/llm_translator.dart';
 import 'package:venera/foundation/image_translation/script_translator.dart';

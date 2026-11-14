@@ -63,6 +63,9 @@ class AcnetNcnn {
   static AcnetNcnn? _instance;
 
   /// The bridge, or null when this build/platform has no native library.
+  /// Message of the [AcnetException] a preempted pass throws.
+  static const String abortMessage = 'aborted';
+
   static AcnetNcnn? get instance {
     if (!_triedToOpen) {
       _triedToOpen = true;
@@ -227,7 +230,9 @@ class AcnetNcnn {
         gotHeight,
       );
       if (ret != 0) {
-        throw AcnetException(ret == -2 ? 'aborted' : 'native pass failed (ret=$ret)');
+        throw AcnetException(
+        ret == -2 ? abortMessage : 'native pass failed (ret=$ret)',
+      );
       }
       if (gotWidth.value != outWidth || gotHeight.value != outHeight) {
         throw AcnetException(

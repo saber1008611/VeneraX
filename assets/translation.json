@@ -1985,7 +1985,15 @@
     "Enhancing page @a · @b% · @c queued": "增强中 @a · @b% · 待处理 @c",
     "使用 Vulkan 超分": "使用 Vulkan 超分",
     "在手机 GPU 上跑同一个模型，CPU 完全不参与像素处理；驱动不支持时自动回落到上面的方式": "在手机 GPU 上跑同一个模型，CPU 完全不参与像素处理；驱动不支持时自动回落到上面的方式",
-    "极速（约 1.8 MP）": "极速（约 1.8 MP）"
+    "极速（约 1.8 MP）": "极速（约 1.8 MP）",
+    "Super-resolution speed test": "超分性能测试",
+    "Run": "运行",
+    "Average": "中等",
+    "Slow": "慢",
+    "Not measured yet": "未测试",
+    "Measure how fast this device runs the model; the reader prepares more pages ahead on a fast device and fewer on a slow one": "测试本机运行模型的速度。快机提前准备更多页，慢机少准备一些。",
+    "@tier · @ms ms per megapixel · @pages page(s) prepared ahead": "@tier · @ms 毫秒/百万像素 · 提前准备 @pages 页",
+    "The native pipeline is not available on this device": "本机没有可用的原生超分管线"
   },
   "zh_TW": {
     "Adaptive reading mode": "自適應閱讀模式",
@@ -3912,6 +3920,14 @@
     "Enhancing page @a · @b% · @c queued": "增強中 @a · @b% · 待處理 @c",
     "使用 Vulkan 超分": "使用 Vulkan 超分",
     "在手机 GPU 上跑同一个模型，CPU 完全不参与像素处理；驱动不支持时自动回落到上面的方式": "在手機 GPU 上跑同一個模型，CPU 完全不參與像素處理；驅動不支援時自動回落到上面的方式",
-    "极速（约 1.8 MP）": "極速（約 1.8 MP）"
+    "极速（约 1.8 MP）": "極速（約 1.8 MP）",
+    "Super-resolution speed test": "超分效能測試",
+    "Run": "執行",
+    "Average": "中等",
+    "Slow": "慢",
+    "Not measured yet": "未測試",
+    "Measure how fast this device runs the model; the reader prepares more pages ahead on a fast device and fewer on a slow one": "測試本機執行模型的速度。快機提前準備更多頁，慢機少準備一些。",
+    "@tier · @ms ms per megapixel · @pages page(s) prepared ahead": "@tier · @ms 毫秒/百萬像素 · 提前準備 @pages 頁",
+    "The native pipeline is not available on this device": "本機沒有可用的原生超分管線"
   }
 }

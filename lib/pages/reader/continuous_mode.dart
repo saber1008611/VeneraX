@@ -972,11 +972,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
   Future<void> _precacheAheadIdle(_ContinuousReaderEntry current) async {
     if (!mounted || AcnetUpscaler.busy) return;
     final idx = _indexOfEntry(current.chapter, current.page);
+    // How many pages to prepare is a property of the device, not a constant:
+    // a page costs one full-size texture upload on the raster thread, so a slow
+    // device prepares none and a fast one may do three. Stretching this to six
+    // once measured worse (4.26% vs 2.83% of frames over budget).
+    final window = AcnetUpscaler.instance.idleWindow;
+    if (window <= 0) return;
     var decoded = 0;
-    // Two pages only: widening this to six measured worse (4.26% vs 2.83% of
-    // frames over budget), because each extra precached page costs another
-    // full-size texture upload on the raster thread.
-    for (var i = idx + 1; i < _entries.length && decoded < 2; i++) {
+    for (var i = idx + 1; i < _entries.length && decoded < window; i++) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
       if (!mounted || AcnetUpscaler.busy) return;

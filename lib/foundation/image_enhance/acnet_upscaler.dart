@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_enhance/acnet_core.dart';
+import 'package:venera/foundation/image_enhance/acnet_benchmark.dart';
 import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
 import 'package:venera/foundation/log.dart';
 
@@ -155,6 +156,14 @@ class AcnetUpscaler {
 
   bool _pumping = false;
 
+  /// The request the worker is running right now, so it can be preempted when
+  /// the page on screen moves somewhere else.
+  AcnetUpscaleRequest? _activeRequest;
+
+  /// When the last pass was interrupted, so preemption cannot happen twice in a
+  /// row while the reader is scrolling.
+  DateTime? _lastPreempt;
+
   /// Tells the queue which page is on screen; it and the next one go first.
   void setCurrentPage(int page) {
     if (page == _currentPage) return;
@@ -164,12 +173,22 @@ class AcnetUpscaler {
     // so nothing is admitted until the view settles (see [busy]).
     if (!busy) _enhancedPages.add(page);
     var changed = false;
+    // How far ahead of the page on screen the queue may look is a property of
+    // the device: a fast one finishes a page in well under a second, so it can
+    // prepare the next four while the reader is still on this one (see
+    // [AcnetTier.boostWindow]).
+    final lastBoosted = page + boostWindow;
     for (final request in _queue) {
-      final next = request.page == page || request.page == page + 1 ? 1 : 0;
+      final next =
+          request.page >= page && request.page <= lastBoosted ? 1 : 0;
       if (request.priority != next) {
         request.priority = next;
         changed = true;
       }
+    }
+    final active = _activeRequest;
+    if (active != null && _shouldPreempt(active, page)) {
+      _preemptActive('the visible page moved');
     }
     if (changed) unawaited(_pump());
   }
@@ -285,7 +304,47 @@ class AcnetUpscaler {
     _enhancedPages.clear();
     _sessionProcessed = 0;
     _sessionBatch = 0;
+    final active = _activeRequest;
+    if (active != null && active.chapterEid != eid) {
+      _preemptActive('the chapter changed');
+    }
     _bump();
+  }
+
+  /// True when the pass in flight is worth losing.
+  ///
+  /// Aborting discards every tile already computed (the page starts over from
+  /// the decoder), and the visible page changes many times per second while
+  /// scrolling, so this has to stay rare: only when a page the reader is
+  /// actually waiting for is queued behind a pass that is working on a page the
+  /// reader already scrolled past.
+  bool _shouldPreempt(AcnetUpscaleRequest active, int page) {
+    final last = _lastPreempt;
+    if (last != null &&
+        DateTime.now().difference(last) <
+            const Duration(milliseconds: 1200)) {
+      return false;
+    }
+    // A page that is being admitted to the screen, or the one just after it,
+    // is about to be looked at: never take the worker away from it.
+    if (active.page >= page - 1) return false;
+    return _queue.any((request) => request.page == page && request.priority > 0);
+  }
+
+  /// Stops the pass in flight when the page it is working on stopped mattering.
+  ///
+  /// Only the native pipeline can be interrupted mid-page; on the ONNX Runtime
+  /// path the pass runs to completion and the page simply keeps its place in
+  /// the queue, which is what always happened before this existed.
+  void _preemptActive(String reason) {
+    final active = _activeRequest;
+    if (active == null || !_useNcnn) return;
+    // One interruption per page is enough: a page that keeps being taken away
+    // would never finish, and each attempt burns a full inference.
+    if (active.preemptions >= 1) return;
+    _lastPreempt = DateTime.now();
+    Log.info('AcnetUpscaler', 'Preempting page ${active.page + 1} ($reason)');
+    AcnetNcnn.instance?.requestAbort();
   }
 
   /// Drops queued work for pages outside [from]..[to] (chapter changed).
@@ -394,28 +453,51 @@ class AcnetUpscaler {
         }
         _activePage = request.page;
         _activeProgress = 0;
+        _activeRequest = request;
         _bump();
+        var aborted = false;
         try {
           await upscalePage(
             request.bytes,
             request.cacheKey,
             page: request.page,
           );
+        } on AcnetException catch (e) {
+          if (e.message == AcnetNcnn.abortMessage) {
+            aborted = true;
+          } else {
+            Log.error('AcnetUpscaler', 'Upscale queue error: ${e.message}');
+          }
         } catch (e, s) {
           Log.error('AcnetUpscaler', 'Upscale queue error: $e', s);
         } finally {
+          _activeRequest = null;
           _activePage = -1;
           _activeProgress = 0;
           _sessionProcessed++;
           _bump();
-          // A caller in direct mode is waiting on this page. Complete it even
-          // when upscalePage returned early (page already cached, skipped, or
-          // paused): leaving it pending parks the page on a spinner until the
-          // timeout.
-          final waiter = _directWaiters.remove(request.key);
-          if (waiter != null && !waiter.isCompleted) {
-            waiter.complete(_pixels[request.key]);
+        }
+        if (aborted) {
+          // The page lost its turn (the reader moved on). Put it back rather
+          // than losing it: the bytes are still in memory. Two preemptions on
+          // one page means it keeps being fought over, so drop it instead of
+          // looping.
+          if (request.preemptions < 1) {
+            _queue.add(request.repreempted());
+            _bump();
+          } else {
+            _markFailed(request.key);
+            _directWaiters.remove(request.key)?.complete(null);
           }
+          continue;
+        }
+        // A caller in direct mode is waiting on this page. Complete it even
+        // when upscalePage returned early (page already cached, skipped, or
+        // paused): leaving it pending parks the page on a spinner until the
+        // timeout.
+        final waiter = _directWaiters.remove(request.key);
+        if (waiter != null && !waiter.isCompleted) {
+          waiter.complete(_pixels[request.key]);
         }
       }
     } finally {
@@ -642,6 +724,104 @@ class AcnetUpscaler {
     if (!_useNcnn || param == null || bin == null) return;
     final worker = await _ensureWorker();
     worker.warmup(paramPath: param, binPath: bin);
+    // The first reader open is also the first moment both the model and a GPU
+    // context exist, so measure the device here. It costs one page of work and
+    // only runs until a tier is stored.
+    if (tier == AcnetTier.unknown) unawaited(benchmarkDevice());
+  }
+
+  /// Measured speed of this device, or [AcnetTier.unknown] before the first
+  /// benchmark finishes.
+  AcnetTier get tier => AcnetTier.parse(appdata.settings['readerAcnetTier']);
+
+  /// Pages after the current one that jump the queue.
+  int get boostWindow => tier.boostWindow;
+
+  /// Pages the reader may decode while the view is idle.
+  int get idleWindow => tier.idleWindow;
+
+  /// Milliseconds one output megapixel costs here; 0 before the benchmark.
+  int get benchmarkMsPerMegapixel =>
+      ((appdata.settings['readerAcnetBenchmarkMs'] as num?) ?? 0).round();
+
+  /// Thresholds for [benchmarkDevice], on the measurements listed in
+  /// [AcnetTier]. Above [_midMsPerMegapixel] the device cannot keep up with a
+  /// fast scroll, so nothing is prepared beyond the visible page.
+  static const double _fastMsPerMegapixel = 200;
+
+  static const double _midMsPerMegapixel = 320;
+
+  /// Times one synthetic page on the native pipeline and stores the tier.
+  ///
+  /// Uses the same FFI entry point as reading, so the number covers exactly
+  /// what the reader pays: upload, tiles, shaders, readback. Returns null when
+  /// the native pipeline is unavailable (desktop, or a device that fell back
+  /// to ONNX Runtime).
+  Future<AcnetBenchmarkResult?> benchmarkDevice() async {
+    if (!Platform.isAndroid) return null;
+    final ncnn = AcnetNcnn.instance;
+    if (ncnn == null) return null;
+    await _extractModel();
+    final param = _ncnnParamPath;
+    final bin = _ncnnBinPath;
+    if (param == null || bin == null) return null;
+    if (!ncnn.ensureLoaded(paramPath: param, binPath: bin)) return null;
+
+    const width = 800;
+    const height = 1100;
+    // Fill the buffer instead of leaving it zeroed: an all-zero page lets the
+    // driver short-circuit some work, and the benchmark must not be optimistic.
+    final rgba = Uint8List(width * height * 4);
+    for (var i = 0; i < rgba.length; i += 4) {
+      final v = (i >> 2) & 0xFF;
+      rgba[i] = v;
+      rgba[i + 1] = (v * 5) & 0xFF;
+      rgba[i + 2] = (v * 11) & 0xFF;
+      rgba[i + 3] = 255;
+    }
+
+    var tensMs = -1;
+    var outWidth = width * 2;
+    var outHeight = height * 2;
+    try {
+      // Two passes: the first pays for shader compilation and buffer
+      // allocation, which the reader pays once per session too.
+      for (var pass = 0; pass < 2; pass++) {
+        final watch = Stopwatch()..start();
+        final result = ncnn.upscale(rgba, width, height);
+        watch.stop();
+        outWidth = result.width;
+        outHeight = result.height;
+        if (pass == 1) tensMs = watch.elapsedMilliseconds;
+      }
+    } on AcnetException catch (e) {
+      Log.warning('AcnetUpscaler', 'Benchmark failed: ${e.message}');
+      return null;
+    }
+    if (tensMs < 0 || outWidth <= 0 || outHeight <= 0) return null;
+
+    final megapixels = outWidth * outHeight / 1000000;
+    final msPerMegapixel = tensMs / megapixels;
+    final measured = msPerMegapixel <= _fastMsPerMegapixel
+        ? AcnetTier.fast
+        : msPerMegapixel <= _midMsPerMegapixel
+            ? AcnetTier.mid
+            : AcnetTier.slow;
+    appdata.settings['readerAcnetTier'] = measured.name;
+    appdata.settings['readerAcnetBenchmarkMs'] = msPerMegapixel.round();
+    Log.info(
+      'AcnetUpscaler',
+      'Benchmark $outWidth' 'x' '$outHeight in ${tensMs}ms '
+          '(${msPerMegapixel.round()} ms/MP) -> ${measured.name}',
+    );
+    _bump();
+    return AcnetBenchmarkResult(
+      tier: measured,
+      inferenceMs: tensMs,
+      msPerMegapixel: msPerMegapixel,
+      width: outWidth,
+      height: outHeight,
+    );
   }
 
   Future<AcnetWorker> _ensureWorker() {
@@ -767,6 +947,8 @@ class AcnetUpscaler {
         return null;
       }
     } on AcnetException catch (e) {
+      // A preempted pass is not a failure: the queue puts the page back.
+      if (e.message == AcnetNcnn.abortMessage) rethrow;
       if (usedNcnn) {
         // The Vulkan pipeline is the fast path but some drivers reject the
         // model outright; drop to ONNX Runtime for the rest of the session
@@ -856,6 +1038,9 @@ class AcnetUpscaler {
     );
     return pixels;
     } catch (e, s) {
+      // A preempted pass must reach the queue so the page can be put back;
+      // marking it failed would leave it at the original resolution for good.
+      if (e is AcnetException && e.message == AcnetNcnn.abortMessage) rethrow;
       Log.error('AcnetUpscaler', 'Upscale failed: $e', s);
       _markFailed(key);
       return null;
@@ -917,6 +1102,9 @@ class AcnetUpscaler {
       final worker = await _ensureWorker();
       return await worker.upscale(job, onProgress: report);
     } on AcnetException catch (e) {
+      // An interrupted pass is not a broken worker: restarting it here would
+      // run the same page again immediately.
+      if (e.message == AcnetNcnn.abortMessage) rethrow;
       Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
       _dropWorker();
       final worker = await _ensureWorker();
@@ -1097,7 +1285,26 @@ class AcnetUpscaleRequest {
     required this.priority,
     required this.sequence,
     this.chapterEid,
+    this.preemptions = 0,
   });
+
+  /// This request after its pass was interrupted on purpose.
+  ///
+  /// The sequence is kept so the page keeps its place in the page-ordered
+  /// queue; the priority drops to zero so the visible pages still win.
+  AcnetUpscaleRequest repreempted() => AcnetUpscaleRequest(
+    key: key,
+    cacheKey: cacheKey,
+    page: page,
+    bytes: bytes,
+    priority: 0,
+    sequence: sequence,
+    chapterEid: chapterEid,
+    preemptions: preemptions + 1,
+  );
+
+  /// How many times a pass for this page was interrupted to run something else.
+  final int preemptions;
 
   /// Hashed disk cache key, the identity used by the cache and the sets here.
   final String key;
