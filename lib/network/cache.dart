@@ -120,8 +120,18 @@ class NetworkCacheManager extends Interceptor {
         method: "HEAD",
       );
       var dio = AppDio();
-      var response = await dio.fetch(o);
-      if (response.statusCode == 200 &&
+      // Revalidation is best effort. A HEAD that fails (blocked host, flaky
+      // edge, timeout) must fall through to the real request instead of
+      // failing it: the cached body is still the only copy we have, and the
+      // request path itself may well succeed.
+      Response? response;
+      try {
+        response = await dio.fetch(o);
+      } catch (_) {
+        response = null;
+      }
+      if (response != null &&
+          response.statusCode == 200 &&
           compareHeaders(cache.responseHeaders, response.headers.map)) {
         return handler.resolve(Response(
           requestOptions: options,

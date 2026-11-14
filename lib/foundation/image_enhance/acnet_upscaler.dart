@@ -41,6 +41,10 @@ class AcnetUpscaler {
   /// Pages being inferred right now, value is 0..1.
   final Map<String, double> _ratio = <String, double>{};
 
+  /// Set when the GPU provider failed on this device, so later pages go
+  /// straight to the CPU path instead of failing once each.
+  bool _gpuDisabled = false;
+
   static String _keyOf(String diskCacheKey) =>
       md5.convert(utf8.encode(diskCacheKey)).toString();
 
@@ -119,6 +123,28 @@ class AcnetUpscaler {
   /// next load request (after scrolling ends) picks the cache back up.
   static bool busy = false;
 
+  /// Pauses requested by foreground work (fetching a chapter list, opening a
+  /// comic).
+  ///
+  /// Counted rather than assigned: `busy` is also driven by scrolling, and two
+  /// overlapping foreground tasks that simply wrote `busy = true/false` would
+  /// resume inference while the other one still needs the CPU.
+  static int _foregroundPauses = 0;
+
+  static bool get _paused => busy || _foregroundPauses > 0;
+
+  /// Runs [action] with model inference held off, so CPU-bound foreground work
+  /// (network + JS on the same cores) is not starved by a tile loop.
+  static Future<T> suspendForForeground<T>(Future<T> Function() action) async {
+    if (!instance.isEnabled) return await action();
+    _foregroundPauses++;
+    try {
+      return await action();
+    } finally {
+      if (_foregroundPauses > 0) _foregroundPauses--;
+    }
+  }
+
   static String get _modelFile => '${App.dataPath}/models/$_fileName';
 
   static String get _cacheDir => '${App.cachePath}/acnet_upscale';
@@ -188,7 +214,7 @@ class AcnetUpscaler {
     if (!isEnabled || bytes.isEmpty) return null;
     // Never run the model against an active scroll: dropped frames cost more
     // than one page staying at its original resolution.
-    if (busy) return null;
+    if (_paused) return null;
     final modelPath = await ensureModel();
     if (modelPath == null) return null;
 
@@ -228,7 +254,8 @@ class AcnetUpscaler {
         _markFailed(key);
         return null;
       }
-      final useGpu = appdata.settings['readerAcnetUseGpu'] == true;
+      final useGpu =
+          !_gpuDisabled && appdata.settings['readerAcnetUseGpu'] == true;
       final job = AcnetJob(
         modelPath: modelPath,
         rgba: source.rgba,
@@ -244,18 +271,34 @@ class AcnetUpscaler {
         _bump();
       }
 
+      final gpuProvider = job.executionProvider;
       late Uint8List png;
       try {
-        final worker = await _ensureWorker();
-        png = await worker.upscalePng(job, onProgress: report);
+        png = await _runJob(job, report);
       } on AcnetException catch (e) {
-        // A worker that died (or refused the model) is replaced once, so one
-        // bad page cannot disable the feature for the rest of the session.
-        Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
+        if (gpuProvider == null) {
+          Log.error('AcnetUpscaler', e.message);
+          _markFailed(key);
+          return null;
+        }
+        // Some drivers (Mali/Immortalis in particular) accept the GPU provider
+        // but then fail every inference. Retry this page on the CPU session and
+        // keep the feature on the CPU for the rest of the session.
+        Log.warning(
+          'AcnetUpscaler',
+          'GPU provider "$gpuProvider" failed (${e.message}); '
+          'falling back to the CPU path.',
+        );
+        _gpuDisabled = true;
         _dropWorker();
+        final cpuJob = AcnetJob(
+          modelPath: modelPath,
+          rgba: source.rgba,
+          width: source.width,
+          height: source.height,
+        );
         try {
-          final worker = await _ensureWorker();
-          png = await worker.upscalePng(job, onProgress: report);
+          png = await _runJob(cpuJob, report);
         } on AcnetException catch (e2) {
           Log.error('AcnetUpscaler', e2.message);
           _markFailed(key);
@@ -287,6 +330,23 @@ class AcnetUpscaler {
     _failed.add(key);
     _ratio.remove(key);
     _bump();
+  }
+
+  /// Runs one job on the shared worker, replacing the worker once if it died so
+  /// a single bad page cannot disable the feature for the rest of the session.
+  Future<Uint8List> _runJob(
+    AcnetJob job,
+    void Function(int done, int total) report,
+  ) async {
+    try {
+      final worker = await _ensureWorker();
+      return await worker.upscalePng(job, onProgress: report);
+    } on AcnetException catch (e) {
+      Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
+      _dropWorker();
+      final worker = await _ensureWorker();
+      return worker.upscalePng(job, onProgress: report);
+    }
   }
 
   /// Decodes [bytes] into straight RGBA pixels.

@@ -247,9 +247,14 @@ class RHttpAdapter implements HttpClientAdapter {
           // A blocked handshake surfaces either as a TLS reset or — when the SYN
           // is silently dropped — as a plain connect timeout. Both must retry
           // over QUIC; a real 4xx/5xx or a certificate problem must not.
+          //
+          // HEAD qualifies too: `cache.dart` revalidates a stale cached GET by
+          // re-issuing it as HEAD. Leaving HEAD out meant a host reachable only
+          // over QUIC failed that revalidation, and the revalidation error was
+          // what the caller saw instead of the cached response.
           final eligible =
               !cancelled &&
-              options.method.toUpperCase() == 'GET' &&
+              const {"GET", "HEAD"}.contains(options.method.toUpperCase()) &&
               options.uri.scheme == 'https' &&
               options.data == null &&
               requestStream == null &&

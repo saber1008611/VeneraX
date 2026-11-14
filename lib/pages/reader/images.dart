@@ -9,6 +9,18 @@ const _readerPageLoadTimeout = Duration(seconds: 30);
 /// only appeared to work because the mirror had finished in the meantime.
 const _readerCloudLibraryPageLoadTimeout = Duration(minutes: 4);
 
+/// Deadline while super resolution is on.
+///
+/// The upscaler's tile loop keeps every big core busy, and the chapter list is
+/// fetched through the JS runtime plus the network stack on the same cores. A
+/// request that is perfectly healthy therefore misses the plain deadline, which
+/// looked exactly like a network failure: "Network error" appeared on pages
+/// whose images were still being upscaled (large pages only, because a small
+/// page is upscaled in a fraction of the time). Inference is paused for the
+/// fetch itself, but the deadline is also widened so a slow page cannot pull
+/// the rug out from under a real request.
+const _readerPageLoadTimeoutWithUpscaling = Duration(seconds: 120);
+
 class _ReaderImages extends StatefulWidget {
   const _ReaderImages({super.key});
 
@@ -136,20 +148,31 @@ class _ReaderImagesState extends State<_ReaderImages> {
         var cp = reader.widget.chapters?.ids.elementAtOrNull(
           reader.chapter - 1,
         );
+        final pageLoadTimeout = WebDavLibrarySource.isCloudLibrarySourceKey(
+          reader.type.sourceKey,
+        )
+            ? _readerCloudLibraryPageLoadTimeout
+            : (AcnetUpscaler.instance.isEnabled
+                  ? _readerPageLoadTimeoutWithUpscaling
+                  : _readerPageLoadTimeout);
         var res = _loadedImages != null
             ? Res(_loadedImages)
-            : await reader
-                  .type
-                  .comicSource!
-                  .loadComicPages!(reader.widget.cid, cp)
-                  .timeout(
-                    WebDavLibrarySource.isCloudLibrarySourceKey(
-                          reader.type.sourceKey,
-                        )
-                        ? _readerCloudLibraryPageLoadTimeout
-                        : _readerPageLoadTimeout,
-                    onTimeout: () => const Res.error("Network error"),
-                  );
+            : await AcnetUpscaler.suspendForForeground(
+                () => reader.type.comicSource!
+                    .loadComicPages!(reader.widget.cid, cp)
+                    .timeout(
+                      pageLoadTimeout,
+                      onTimeout: () {
+                        Log.warning(
+                          "Reader",
+                          "Chapter page list timed out after "
+                          "${pageLoadTimeout.inSeconds}s "
+                          "(upscaling=${AcnetUpscaler.instance.isEnabled}).",
+                        );
+                        return const Res.error("Network error");
+                      },
+                    ),
+              );
         if (!mounted) return;
         if (res.error) {
           setState(() {
