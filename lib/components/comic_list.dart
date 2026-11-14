@@ -493,9 +493,10 @@ class ComicListState extends State<ComicList> {
   }
 
   void storeState() {
-    if (enablePageStorage) {
-      PageStorage.of(context).writeState(context, state);
-    }
+    // A page load can finish after the list was popped; `State.context` throws
+    // once the element is unmounted.
+    if (!enablePageStorage || !mounted) return;
+    PageStorage.of(context).writeState(context, state);
   }
 
   void refresh() {

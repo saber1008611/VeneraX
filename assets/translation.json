@@ -1980,7 +1980,9 @@
     "Root directory": "根目录",
     "Cloud comic library is not available": "云盘漫画库不可用",
     "Cards per row": "每行显示数量",
-    "How many comic cards each row shows": "网格每一行放几个漫画卡片"
+    "How many comic cards each row shows": "网格每一行放几个漫画卡片",
+    "Enhancing page @a · @b%": "增强中 @a · @b%",
+    "Enhancing page @a · @b% · @c queued": "增强中 @a · @b% · 待处理 @c"
   },
   "zh_TW": {
     "Adaptive reading mode": "自適應閱讀模式",
@@ -3902,6 +3904,8 @@
     "Shift pages by one": "錯開一頁",
     "Undo page shift": "取消錯開",
     "Cards per row": "每行顯示數量",
-    "How many comic cards each row shows": "網格每一行放幾個漫畫卡片"
+    "How many comic cards each row shows": "網格每一行放幾個漫畫卡片",
+    "Enhancing page @a · @b%": "增強中 @a · @b%",
+    "Enhancing page @a · @b% · @c queued": "增強中 @a · @b% · 待處理 @c"
   }
 }

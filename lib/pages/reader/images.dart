@@ -326,12 +326,21 @@ ImageProvider _createImageProviderFromKey(
       translationConfig.mode,
     );
   }
+  final enhanceStamp = AcnetUpscaler.instance.upgradeStamp(
+    ImageDownloader.imageCacheKey(
+      imageKey,
+      reader.type.comicSource?.key,
+      reader.cid,
+      eid,
+    ),
+  );
   return ReaderImageProvider(
     imageKey,
     reader.type.comicSource?.key,
     reader.cid,
     eid,
     page,
+    enhanceStamp: enhanceStamp,
     enableResize: reader
         .mode
         .isContinuous, // For continuous mode, we need to resize the image to improve performance

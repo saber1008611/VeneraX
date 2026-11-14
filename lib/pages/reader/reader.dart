@@ -334,6 +334,10 @@ class _ReaderState extends State<Reader>
   @override
   void initState() {
     WidgetsBinding.instance.addObserver(this);
+    // An enhanced page lands asynchronously; rebuilding swaps in the sharp
+    // copy through the provider key (see ReaderImageProvider.enhanceStamp).
+    AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);
+    AcnetUpscaler.instance.resetSession();
     _appIsForeground =
         WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -459,8 +463,14 @@ class _ReaderState extends State<Reader>
     PaintingBinding.instance.imageCache.maximumSizeBytes = maxImageCacheSize;
   }
 
+  void _onPageEnhanced() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    AcnetUpscaler.instance.upgraded.removeListener(_onPageEnhanced);
     _stopReadingTimer();
     App.rootRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);

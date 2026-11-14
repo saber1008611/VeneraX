@@ -233,6 +233,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   @override
   Widget build(BuildContext context) {
+    AcnetUpscaler.instance.setCurrentPage(context.reader.page);
+    AcnetUpscaler.instance.setCurrentChapter(context.reader.eid);
     final isOnChapterCommentsPage = context.reader.isOnChapterCommentsPage;
     return Stack(
       children: [
@@ -271,6 +273,15 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
         if (appdata.settings['showPageNumberInReader'] == true &&
             !isOnChapterCommentsPage)
           buildPageInfoText(),
+        // Global super resolution status, mirroring mihon-webdav's
+        // ReaderProcessingStatusView placement (bottom-left, above the page
+        // number). Hidden whenever the worker is idle.
+        if (!isOnChapterCommentsPage)
+          const Positioned(
+            left: 20,
+            bottom: 40,
+            child: IgnorePointer(child: _AcnetStatusView()),
+          ),
         if (!isOnChapterCommentsPage) buildStatusInfo(),
         Positioned(
           right: 16,
@@ -1848,3 +1859,109 @@ class _SelectImageOverlayContentState
     );
   }
 }
+
+/// Global super resolution status, drawn at the bottom-left like
+/// `ReaderProcessingStatusView` in mihon-webdav: one line of text plus two thin
+/// bars (this page, then the whole batch). It shows the **worker's** state
+/// rather than one page's state, because every page starts out blurred and only
+/// sharpens when its turn comes; per-page state would flicker between
+/// "upscaling" and "queued".
+class _AcnetStatusView extends StatelessWidget {
+  const _AcnetStatusView();
+
+  @override
+  Widget build(BuildContext context) {
+    final upscaler = AcnetUpscaler.instance;
+    if (!upscaler.isEnabled) {
+      return const SizedBox.shrink();
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: upscaler.revision,
+      builder: (context, _, __) {
+        final activePage = upscaler.activePage;
+        final queued = upscaler.queuedCount;
+        // Idle and nothing waiting: hide, so the corner stays clean.
+        if (activePage < 0 && queued == 0) {
+          return const SizedBox.shrink();
+        }
+        final percent = (upscaler.activeProgress * 100).round().clamp(0, 100);
+        final text = queued > 0
+            ? 'Enhancing page @a · @b% · @c queued'.tlParams({
+                'a': activePage,
+                'b': percent,
+                'c': queued,
+              })
+            : 'Enhancing page @a · @b%'.tlParams({
+                'a': activePage,
+                'b': percent,
+              });
+        final batch = upscaler.sessionBatch;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              text,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                height: 1.1,
+                shadows: [Shadow(blurRadius: 5, color: Colors.black)],
+              ),
+            ),
+            const SizedBox(height: 3),
+            _AcnetBar(fraction: upscaler.activeProgress),
+            const SizedBox(height: 3),
+            _AcnetBar(
+              fraction: batch > 0 ? upscaler.sessionProcessed / batch : 0,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// One thin bar: dark track with a lighter filled part, matching mihon's
+/// `BarView` (track #AA2D2D2D, bar #FFEBEBEB). Painted by hand because
+/// FractionallySizedBox cannot shrink inside a Stack that expands its children.
+class _AcnetBar extends StatelessWidget {
+  const _AcnetBar({required this.fraction});
+
+  final double fraction;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 90,
+      height: 3,
+      child: CustomPaint(
+        painter: _AcnetBarPainter(fraction.clamp(0.0, 1.0)),
+      ),
+    );
+  }
+}
+
+class _AcnetBarPainter extends CustomPainter {
+  const _AcnetBarPainter(this.fraction);
+
+  final double fraction;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = const Color(0xAA2D2D2D);
+    canvas.drawRect(Offset.zero & size, paint);
+    if (fraction <= 0) return;
+    paint.color = const Color(0xFFEBEBEB);
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, size.width * fraction, size.height),
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _AcnetBarPainter oldDelegate) =>
+      oldDelegate.fraction != fraction;
+}
+
+

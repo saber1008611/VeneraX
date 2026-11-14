@@ -740,6 +740,7 @@ class _GalleryModeState extends State<_GalleryMode>
       // A box of the image's (or the half's) shape: `cover` draws the image
       // whole, or crops it to the half the alignment picks.
       child: ComicImage(
+        gaplessPlayback: true,
         image: provider,
         width: childSize.width,
         height: childSize.height,
@@ -779,6 +780,7 @@ class _GalleryModeState extends State<_GalleryMode>
       imageWidgets = [
         Expanded(
           child: ComicImage(
+        gaplessPlayback: true,
             width: double.infinity,
             height: double.infinity,
             image: _createImageProviderFromKey(
@@ -796,6 +798,7 @@ class _GalleryModeState extends State<_GalleryMode>
         ),
         Expanded(
           child: ComicImage(
+        gaplessPlayback: true,
             width: double.infinity,
             height: double.infinity,
             image: _createImageProviderFromKey(
@@ -822,6 +825,7 @@ class _GalleryModeState extends State<_GalleryMode>
         );
         return Expanded(
           child: ComicImage(
+        gaplessPlayback: true,
             image: imageProvider,
             fit: BoxFit.contain,
             onInit: (state) => imageStates.add(state),

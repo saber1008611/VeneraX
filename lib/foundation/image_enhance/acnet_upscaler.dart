@@ -108,6 +108,224 @@ class AcnetUpscaler {
   /// prefetch) only costs one inference.
   final Set<String> _inflight = <String>{};
 
+  /// One page waiting for the worker.
+  ///
+  /// The reader shows the original page immediately and hands the page over;
+  /// ordering mirrors mihon-webdav's enhancer: the page in view jumps the
+  /// queue, everything else waits in absolute page order so a page is enhanced
+  /// exactly once and the queue never gets reordered by scrolling.
+  int _activePage = -1;
+  String? _currentChapter;
+  double _activeProgress = 0;
+  int _sessionProcessed = 0;
+  int _sessionBatch = 0;
+
+  /// Page the worker is upscaling right now (0-based), or -1 when idle. The
+  /// reader draws this at the bottom-left so the user can tell the feature is
+  /// alive even though pages stay blurry until their turn comes.
+  int get activePage => _activePage;
+
+  /// Progress of [activePage] between 0 and 1.
+  double get activeProgress => _activeProgress;
+
+  /// Pages still waiting for the worker.
+  int get queuedCount => _queue.length;
+
+  /// Pages finished since the reader opened; see [sessionBatch].
+  int get sessionProcessed => _sessionProcessed;
+
+  /// Pages requested since the reader opened.
+  int get sessionBatch => _sessionBatch;
+
+  final List<AcnetUpscaleRequest> _queue = <AcnetUpscaleRequest>[];
+
+  /// Page index the reader is showing, 0 when unknown.
+  int _currentPage = 0;
+
+  /// Bumped for each finished page, so the reader can rebuild just that page.
+  final ValueNotifier<int> upgraded = ValueNotifier<int>(0);
+
+  /// Completion counter per page, used as part of the provider key: an enhanced
+  /// page must not reuse the image cache entry of its original version.
+  final Map<String, int> _stamps = <String, int>{};
+
+  int _sequence = 0;
+
+  bool _pumping = false;
+
+  /// Tells the queue which page is on screen; it and the next one go first.
+  void setCurrentPage(int page) {
+    if (page == _currentPage) return;
+    _currentPage = page;
+    var changed = false;
+    for (final request in _queue) {
+      final next = request.page == page || request.page == page + 1 ? 1 : 0;
+      if (request.priority != next) {
+        request.priority = next;
+        changed = true;
+      }
+    }
+    if (changed) unawaited(_pump());
+  }
+
+  /// Queues [bytes] (the encoded original page) for enhancement.
+  ///
+  /// Returns immediately: the caller keeps showing the original, and
+  /// [upgraded] fires when the sharp copy is on disk.
+  void enqueue({
+    required String cacheKey,
+    required int page,
+    required Uint8List bytes,
+    String? chapterEid,
+  }) {
+    if (!isEnabled || bytes.isEmpty) return;
+    if (_currentChapter != null &&
+        chapterEid != null &&
+        chapterEid != _currentChapter) {
+      return;
+    }
+    final key = _keyOf(cacheKey);
+    if (_done.contains(key) || _failed.contains(key) || _inflight.contains(key)) {
+      return;
+    }
+    if (_queue.any((request) => request.key == key)) return;
+    _queue.add(
+      AcnetUpscaleRequest(
+        key: key,
+        cacheKey: cacheKey,
+        page: page,
+        bytes: bytes,
+        priority: page == _currentPage || page == _currentPage + 1 ? 1 : 0,
+        sequence: _sequence++,
+        chapterEid: chapterEid ?? _currentChapter,
+      ),
+    );
+    _sessionBatch++;
+    _bump();
+    unawaited(_pump());
+  }
+
+  /// Starts a fresh status batch (chapter changed) so the bottom-left bar
+  /// measures this chapter instead of the whole session.
+  void resetSession() {
+    _sessionProcessed = 0;
+    _sessionBatch = 0;
+    _bump();
+  }
+
+  /// Chapter (episode id) whose pages are on screen. Requests from another
+  /// chapter are dropped: they belong to a comic the user already left, and
+  /// letting them run made the status line report pages past the end of the
+  /// current chapter.
+  void setCurrentChapter(String? eid) {
+    if (eid == _currentChapter) return;
+    _currentChapter = eid;
+    _queue.removeWhere((request) => request.chapterEid != eid);
+    _sessionProcessed = 0;
+    _sessionBatch = 0;
+    _bump();
+  }
+
+  /// Drops queued work for pages outside [from]..[to] (chapter changed).
+  void dropOutside({required int from, required int to}) {
+    _queue.removeWhere((request) => request.page < from || request.page > to);
+  }
+
+  /// The enhanced PNG for [diskCacheKey], or null when there is none yet.
+  /// Never waits for the worker.
+  Future<Uint8List?> cachedBytes(String diskCacheKey) async {
+    if (!isEnabled) return null;
+    final key = _keyOf(diskCacheKey);
+    try {
+      final file = File('$_cacheDir/$key.png');
+      if (!await file.exists()) {
+        _done.remove(key);
+        return null;
+      }
+      final bytes = await file.readAsBytes();
+      if (!_looksLikeCompletePng(bytes)) {
+        // Left over from an interrupted write: drop it and let the queue
+        // regenerate the page instead of handing the decoder junk.
+        await file.delete();
+        _done.remove(key);
+        return null;
+      }
+      if (!_done.contains(key)) {
+        _done.add(key);
+        _stamps[key] = (_stamps[key] ?? 0) + 1;
+      }
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Cheap sanity check: a PNG starts with the signature and ends with an
+  /// IEND chunk. Anything else is a partial write left by a killed process.
+  static bool _looksLikeCompletePng(Uint8List bytes) {
+    if (bytes.length < 64) return false;
+    const signature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    for (var i = 0; i < signature.length; i++) {
+      if (bytes[i] != signature[i]) return false;
+    }
+    return bytes[bytes.length - 8] == 0x49 &&
+        bytes[bytes.length - 7] == 0x45 &&
+        bytes[bytes.length - 6] == 0x4E &&
+        bytes[bytes.length - 5] == 0x44;
+  }
+
+  /// Version of [diskCacheKey] the reader should ask for; changes once the
+  /// enhanced copy lands so the image cache does not replay the original.
+  int upgradeStamp(String diskCacheKey) => _stamps[_keyOf(diskCacheKey)] ?? 0;
+
+  /// Runs queued pages one at a time, highest priority (lowest page) first.
+  Future<void> _pump() async {
+    if (_pumping) return;
+    _pumping = true;
+    try {
+      while (_queue.isNotEmpty) {
+        if (_paused) {
+          // Yield to the UI but keep the work: dropping it would leave pages
+          // permanently at their original resolution.
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+          continue;
+        }
+        _queue.sort(_compareRequests);
+        final request = _queue.removeAt(0);
+        if (_done.contains(request.key) || _failed.contains(request.key)) {
+          continue;
+        }
+        _activePage = request.page;
+        _activeProgress = 0;
+        _bump();
+        try {
+          await upscalePage(
+            request.bytes,
+            request.cacheKey,
+            page: request.page,
+          );
+        } catch (e, s) {
+          Log.error('AcnetUpscaler', 'Upscale queue error: $e', s);
+        } finally {
+          _activePage = -1;
+          _activeProgress = 0;
+          _sessionProcessed++;
+          _bump();
+        }
+      }
+    } finally {
+      _pumping = false;
+    }
+  }
+
+  static int _compareRequests(AcnetUpscaleRequest a, AcnetUpscaleRequest b) {
+    final byPriority = b.priority.compareTo(a.priority);
+    if (byPriority != 0) return byPriority;
+    final byPage = a.page.compareTo(b.page);
+    if (byPage != 0) return byPage;
+    return a.sequence.compareTo(b.sequence);
+  }
+
   int _writesSinceSweep = 0;
 
   bool _warnedTooLarge = false;
@@ -121,7 +339,13 @@ class AcnetUpscaler {
   ///
   /// The paused page simply shows the original image instead of waiting; its
   /// next load request (after scrolling ends) picks the cache back up.
-  static bool busy = false;
+  static bool get busy => _busy;
+  static bool _busy = false;
+  static set busy(bool value) {
+    if (_busy == value) return;
+    _busy = value;
+    if (!value) instance._flushPendingSwaps();
+  }
 
   /// Pauses requested by foreground work (fetching a chapter list, opening a
   /// comic).
@@ -130,6 +354,17 @@ class AcnetUpscaler {
   /// overlapping foreground tasks that simply wrote `busy = true/false` would
   /// resume inference while the other one still needs the CPU.
   static int _foregroundPauses = 0;
+
+  /// A page finished while the reader was scrolling: swapping it in right away
+  /// would decode and upload a multi-megapixel bitmap mid-fling. Held back
+  /// until the scrolling stops.
+  bool _swapPending = false;
+
+  void _flushPendingSwaps() {
+    if (!_swapPending || _paused) return;
+    _swapPending = false;
+    upgraded.value = upgraded.value + 1;
+  }
 
   static bool get _paused => busy || _foregroundPauses > 0;
 
@@ -210,7 +445,11 @@ class AcnetUpscaler {
   /// reader then shows the original page).
   ///
   /// [cacheKey] identifies the page; the reader passes its disk cache key.
-  Future<Uint8List?> upscalePage(Uint8List bytes, String cacheKey) async {
+  Future<Uint8List?> upscalePage(
+    Uint8List bytes,
+    String cacheKey, {
+    int page = 0,
+  }) async {
     if (!isEnabled || bytes.isEmpty) return null;
     // Never run the model against an active scroll: dropped frames cost more
     // than one page staying at its original resolution.
@@ -260,7 +499,9 @@ class AcnetUpscaler {
       // display that would be 2x the pixels for no visible gain.
       final capWidth = _outputWidthCap;
       if (capWidth > 0 && source.width >= capWidth) {
-        _done.add(key);
+        // Already at least as wide as the display: mark it handled (not done,
+        // so no stamp changes) and never queue it again.
+        _markFailed(key);
         return null;
       }
       final doubleWidth = source.width * 2;
@@ -280,7 +521,9 @@ class AcnetUpscaler {
 
       void report(int done, int total) {
         if (total <= 0) return;
-        _ratio[key] = (done / total).clamp(0.0, 1.0);
+        final ratio = (done / total).clamp(0.0, 1.0);
+        _ratio[key] = ratio;
+        _activeProgress = ratio;
         _bump();
       }
 
@@ -320,6 +563,16 @@ class AcnetUpscaler {
       }
       await _writeCache(cacheFile, png);
       _done.add(key);
+      _stamps[key] = (_stamps[key] ?? 0) + 1;
+      if (_paused) {
+        _swapPending = true;
+      } else if (page == _currentPage) {
+        // Only the page on screen is worth swapping right away. Handing the
+        // reader a new provider for an off-screen page would decode and upload
+        // a multi-megapixel bitmap for something nobody can see; those pages
+        // pick the sharp copy up whenever they are built again.
+        upgraded.value = upgraded.value + 1;
+      }
       _ratio.remove(key);
       _bump();
       Log.info(
@@ -379,7 +632,9 @@ class AcnetUpscaler {
     final view = ui.PlatformDispatcher.instance.implicitView;
     final width = view?.physicalSize.width ?? 0;
     if (width <= 0) return 0;
-    return (width * 1.1).round();
+    // Exactly the physical width: a 10% margin only added pixels the panel can
+    // never show, and every extra pixel costs decode + upload time.
+    return width.round();
   }
 
   Future<_Rgba?> _decode(Uint8List bytes) async {
@@ -428,7 +683,12 @@ class AcnetUpscaler {
   Future<void> _writeCache(File file, Uint8List data) async {
     try {
       await file.parent.create(recursive: true);
-      await file.writeAsBytes(data, flush: false);
+      // Write next to the target and rename: the reader polls this cache
+      // from the image path while the worker is still writing, and a half
+      // written PNG decodes into a blank page.
+      final temp = File('${file.path}.part');
+      await temp.writeAsBytes(data, flush: true);
+      await temp.rename(file.path);
     } catch (e) {
       // A read-only cache directory must not break reading.
       Log.warning('AcnetUpscaler', 'Cache write failed: $e');
@@ -507,4 +767,37 @@ class _Rgba {
   final Uint8List rgba;
   final int width;
   final int height;
+}
+
+/// One page handed to [AcnetUpscaler] for enhancement.
+class AcnetUpscaleRequest {
+  AcnetUpscaleRequest({
+    required this.key,
+    required this.cacheKey,
+    required this.page,
+    required this.bytes,
+    required this.priority,
+    required this.sequence,
+    this.chapterEid,
+  });
+
+  /// Hashed disk cache key, the identity used by the cache and the sets here.
+  final String key;
+
+  /// The reader's disk cache key, needed to write the result back.
+  final String cacheKey;
+
+  /// Absolute page index inside the current chapter.
+  final int page;
+
+  /// Encoded original page.
+  final Uint8List bytes;
+
+  /// Chapter this page belongs to, so a chapter change can drop stale work.
+  final String? chapterEid;
+
+  /// 1 for the page in view (and the one after it), 0 for the rest.
+  int priority;
+
+  final int sequence;
 }

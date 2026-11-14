@@ -1195,6 +1195,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
     Widget imageOf(String key, int page) {
       return ComicImage(
+        gaplessPlayback: true,
         filterQuality: FilterQuality.medium,
         image: _createImageProviderFromKey(
           key,

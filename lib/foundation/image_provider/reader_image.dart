@@ -49,6 +49,7 @@ class ReaderImageProvider
     this.comicTitle = '',
     this.comicCover = '',
     this.chapterTitle = '',
+    this.enhanceStamp = 0,
   });
 
   final String imageKey;
@@ -84,6 +85,12 @@ class ReaderImageProvider
   final String comicCover;
   final String chapterTitle;
 
+  /// Version of this page's super-resolution result (0 before it exists).
+  ///
+  /// Part of [key] on purpose: an enhanced page is a different image than its
+  /// original, so the in-memory cache must not keep serving the blurred one.
+  final int enhanceStamp;
+
   @override
   final bool enableResize;
 
@@ -112,16 +119,23 @@ class ReaderImageProvider
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     final bytes = await _loadRaw(chunkEvents, checkStop);
-    if (!AcnetUpscaler.instance.isEnabled) {
+    final upscaler = AcnetUpscaler.instance;
+    if (!upscaler.isEnabled) {
       return bytes;
     }
-    // Neural 2x upscale of the finished page. Returns null on any problem, in
-    // which case the original page is shown unchanged.
-    final upscaled = await AcnetUpscaler.instance.upscalePage(
-      bytes,
-      diskCacheKey,
+    // Enhancement never gates display (mihon-webdav does the same): show the
+    // original now and let the sharp copy swap in through [enhancedAt] when the
+    // worker finishes. Waiting here is what turned every page into a spinner
+    // and serialised the reader behind a 1.2 s inference.
+    final enhanced = await upscaler.cachedBytes(diskCacheKey);
+    if (enhanced != null) return enhanced;
+    upscaler.enqueue(
+      cacheKey: diskCacheKey,
+      page: page,
+      bytes: bytes,
+      chapterEid: eid,
     );
-    return upscaled ?? bytes;
+    return bytes;
   }
 
   /// Fetches the page, applies translation and the user's custom processing,
@@ -280,7 +294,8 @@ class ReaderImageProvider
   @override
   String get key =>
       "$imageKey@$sourceKey@$cid@$eid@$enableResize"
-      "${translationKey == null ? '' : '@tr:$translated'}";
+      "${translationKey == null ? '' : '@tr:$translated'}"
+      "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}";
 
   /// [key] carries resize/translation state that never reaches the disk entry,
   /// so it cannot double as the eviction key.

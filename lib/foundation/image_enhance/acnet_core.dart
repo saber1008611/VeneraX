@@ -121,7 +121,10 @@ class AcnetCore {
     this.libraryPath,
   }) : _intraOpThreads =
            intraOpThreads ??
-           math.max(1, math.min(8, Platform.numberOfProcessors));
+           // Four threads measured within 1% of eight (the tile loop is
+           // memory-bound), while eight competed with the UI thread for every
+           // core and showed up as dropped frames while scrolling.
+           math.max(1, math.min(4, Platform.numberOfProcessors));
 
   final String modelPath;
 
