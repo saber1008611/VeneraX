@@ -735,10 +735,14 @@ class AcnetUpscaler {
   AcnetTier get tier => AcnetTier.parse(appdata.settings['readerAcnetTier']);
 
   /// Pages after the current one that jump the queue.
-  int get boostWindow => tier.boostWindow;
+  ///
+  /// The tier comes from the native (Vulkan) pipeline, which only exists on
+  /// Android; desktop runs ONNX Runtime at roughly the mid tier's speed, so it
+  /// keeps the fixed window it had before the tiers existed.
+  int get boostWindow => App.isAndroid ? tier.boostWindow : 1;
 
   /// Pages the reader may decode while the view is idle.
-  int get idleWindow => tier.idleWindow;
+  int get idleWindow => App.isAndroid ? tier.idleWindow : 2;
 
   /// Milliseconds one output megapixel costs here; 0 before the benchmark.
   int get benchmarkMsPerMegapixel =>
