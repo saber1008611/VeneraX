@@ -375,7 +375,7 @@ class Appdata with Init, ChangeNotifier {
       final touchedForQuality = settings['touchedSettings'];
       if (touchedForQuality is List &&
           !touchedForQuality.contains('readerAcnetQuality')) {
-        settings['readerAcnetQuality'] = 'lite';
+        settings['readerAcnetQuality'] = 'sharp';
       }
       // Settings are loaded now, so an untouched column count can be corrected
       // to this platform's default (a tablet that stored the phone default).
@@ -617,8 +617,9 @@ class Settings with ChangeNotifier {
     // instead of ONNX Runtime's CPU path; falls back automatically when the
     // native library or the driver refuses it.
     'readerAcnetUseVulkan': true,
+    'readerAcnetDirect': 'progressive',
       // Pixel budget for a super-resolved page: standard/balanced/sharp.
-      'readerAcnetQuality': 'lite',
+      'readerAcnetQuality': 'sharp',
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
     // flashing only helps an e-ink panel, so it must not follow sync to a phone.
     'einkFullRefresh': false,

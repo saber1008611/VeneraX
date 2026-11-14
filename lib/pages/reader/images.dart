@@ -326,13 +326,16 @@ ImageProvider _createImageProviderFromKey(
       translationConfig.mode,
     );
   }
-  final enhanceStamp = AcnetUpscaler.instance.upgradeStamp(
+  final enhanceStamp = AcnetUpscaler.instance.isDirect
+      ? 0
+      : AcnetUpscaler.instance.upgradeStampFor(
     ImageDownloader.imageCacheKey(
       imageKey,
       reader.type.comicSource?.key,
       reader.cid,
       eid,
     ),
+    page,
   );
   return ReaderImageProvider(
     imageKey,

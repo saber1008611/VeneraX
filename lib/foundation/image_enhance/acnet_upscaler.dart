@@ -159,6 +159,10 @@ class AcnetUpscaler {
   void setCurrentPage(int page) {
     if (page == _currentPage) return;
     _currentPage = page;
+    // The user is reading this page right now, so it may show the enhanced
+    // copy. While the view moves the page only becomes current for an instant,
+    // so nothing is admitted until the view settles (see [busy]).
+    if (!busy) _enhancedPages.add(page);
     var changed = false;
     for (final request in _queue) {
       final next = request.page == page || request.page == page + 1 ? 1 : 0;
@@ -207,6 +211,59 @@ class AcnetUpscaler {
     unawaited(_pump());
   }
 
+  /// Pages waiting for the model before they can be shown (direct mode).
+  final Map<String, Completer<AcnetPixels?>> _directWaiters = {};
+
+  /// Enhances one page and waits for the result (direct mode).
+  ///
+  /// Completes with the enhanced pixels, or with null when the page was
+  /// skipped, failed, or the wait timed out — the caller then draws the
+  /// original, so a page is never lost to a stalled model.
+  Future<AcnetPixels?> upscaleAwait({
+    required Uint8List bytes,
+    required String cacheKey,
+    required int page,
+    String? chapterEid,
+  }) {
+    if (!isEnabled || bytes.isEmpty) return Future.value(null);
+    final key = _keyOf(cacheKey);
+    final cached = _pixels[key];
+    if (cached != null) return Future.value(cached);
+    if (_failed.contains(key)) return Future.value(null);
+    // Page already enhanced in an earlier session: the caller reads the file,
+    // waiting for a worker that has nothing to do would only add a timeout.
+    if (_done.contains(key)) return Future.value(null);
+    final existing = _directWaiters[key];
+    if (existing != null) return existing.future;
+    final completer = Completer<AcnetPixels?>();
+    _directWaiters[key] = completer;
+    if (!_queue.any((request) => request.key == key) &&
+        !_inflight.contains(key) &&
+        !_done.contains(key)) {
+      _queue.add(
+        AcnetUpscaleRequest(
+          key: key,
+          cacheKey: cacheKey,
+          page: page,
+          bytes: bytes,
+          priority: page == _currentPage || page == _currentPage + 1 ? 1 : 0,
+          sequence: _sequence++,
+          chapterEid: chapterEid ?? _currentChapter,
+        ),
+      );
+      _sessionBatch++;
+      _bump();
+      unawaited(_pump());
+    }
+    return completer.future.timeout(
+      const Duration(seconds: 8),
+      onTimeout: () {
+        _directWaiters.remove(key);
+        return null;
+      },
+    );
+  }
+
   /// Starts a fresh status batch (chapter changed) so the bottom-left bar
   /// measures this chapter instead of the whole session.
   void resetSession() {
@@ -223,6 +280,9 @@ class AcnetUpscaler {
     if (eid == _currentChapter) return;
     _currentChapter = eid;
     _queue.removeWhere((request) => request.chapterEid != eid);
+    // Page numbers restart with the chapter, so the pages admitted for the
+    // enhanced copy do too.
+    _enhancedPages.clear();
     _sessionProcessed = 0;
     _sessionBatch = 0;
     _bump();
@@ -280,6 +340,26 @@ class AcnetUpscaler {
   /// enhanced copy lands so the image cache does not replay the original.
   int upgradeStamp(String diskCacheKey) => _stamps[_keyOf(diskCacheKey)] ?? 0;
 
+  /// Same as [upgradeStamp], but only pages that were already on screen while
+  /// the view was still may show the enhanced copy.
+  ///
+  /// Every enhanced page is a second, much larger texture than the raw one, and
+  /// uploading it is what drops frames while the view moves. A page that has
+  /// never been "settled on" therefore keeps drawing the raw file - one upload
+  /// per page, the same cost as running without super resolution - and it is
+  /// swapped only once the user stops on it. Pages already swapped stay
+  /// swapped, so turning back a page does not flip them to the raw file again.
+  ///
+  /// Only one page is admitted per settle because swapping several at once
+  /// changes the size of all of them together, which reads as a jump.
+  int upgradeStampFor(String diskCacheKey, int page) {
+    if (!_enhancedPages.contains(page)) return 0;
+    return _stamps[_keyOf(diskCacheKey)] ?? 0;
+  }
+
+  /// Pages that have been allowed to show the enhanced copy in this session.
+  final Set<int> _enhancedPages = {};
+
   /// Runs queued pages one at a time, highest priority (lowest page) first.
   Timer? _interactionTimer;
 
@@ -309,6 +389,7 @@ class AcnetUpscaler {
         _queue.sort(_compareRequests);
         final request = _queue.removeAt(0);
         if (_done.contains(request.key) || _failed.contains(request.key)) {
+          _directWaiters.remove(request.key)?.complete(_pixels[request.key]);
           continue;
         }
         _activePage = request.page;
@@ -327,6 +408,14 @@ class AcnetUpscaler {
           _activeProgress = 0;
           _sessionProcessed++;
           _bump();
+          // A caller in direct mode is waiting on this page. Complete it even
+          // when upscalePage returned early (page already cached, skipped, or
+          // paused): leaving it pending parks the page on a spinner until the
+          // timeout.
+          final waiter = _directWaiters.remove(request.key);
+          if (waiter != null && !waiter.isCompleted) {
+            waiter.complete(_pixels[request.key]);
+          }
         }
       }
     } finally {
@@ -350,6 +439,16 @@ class AcnetUpscaler {
   /// Whether the user turned the feature on.
   bool get isEnabled => appdata.settings['enableReaderAcnetUpscale'] == true;
 
+  /// Shows the page only once the model has finished with it.
+  ///
+  /// The default (progressive) draws the original at once and swaps the sharp
+  /// copy in later; that swap is one extra decode and one extra multi-megabyte
+  /// texture upload per page, which is what shows up as a hitch on a 144 Hz
+  /// panel. In direct mode a page is decoded and uploaded exactly once, the way
+  /// it is with the feature off, at the cost of a spinner until the model is
+  /// done.
+  bool get isDirect => appdata.settings['readerAcnetDirect'] == 'direct';
+
   /// True while the reader is being scrolled/swiped. Model inference is paused
   /// for the duration: a tile loop saturates the big cores and the memory
   /// bus, which costs frames exactly when the UI needs them.
@@ -369,6 +468,9 @@ class AcnetUpscaler {
     _scrollIdleTimer?.cancel();
     _scrollIdleTimer = null;
     busy = false;
+    // The page the reader stopped on was drawn from the raw file while the view
+    // was moving; now that it is still it may pick up the enhanced copy.
+    instance.upgraded.value++;
   }
 
   static void notifyScrollActivity() {
@@ -389,7 +491,12 @@ class AcnetUpscaler {
     // immediately instead of waiting for the page to finish.
     AcnetNcnn.instance?.setUiBusy(value);
     Log.info('AcnetUpscaler', value ? 'paused for scrolling' : 'resumed');
-    if (!value) instance._flushPendingSwaps();
+    if (!value) {
+      // The view has been still for a moment: admit the page the reader is on,
+      // and only that one, so a single page swaps instead of every visible one.
+      instance._enhancedPages.add(instance._currentPage);
+      instance._flushPendingSwaps();
+    }
   }
 
   /// Pauses requested by foreground work (fetching a chapter list, opening a
@@ -719,13 +826,17 @@ class AcnetUpscaler {
       result.outputHeight,
     );
     _rememberPixels(key, pixels);
+    _directWaiters.remove(key)?.complete(pixels);
     // Persisting is off the critical path: the PNG only has to exist before the
     // next app launch, so it is encoded on its own isolate while the reader is
     // already drawing the pixels above.
     unawaited(_writeCachePng(cacheFile, pixels));
     _done.add(key);
     _stamps[key] = (_stamps[key] ?? 0) + 1;
-    if (_paused) {
+    if (isDirect) {
+      // Nothing to swap: the page is drawn from these pixels the moment the
+      // caller receives them.
+    } else if (_paused) {
       _swapPending = true;
     } else if (page == _currentPage) {
       // Only the page on screen is worth swapping right away. Handing the
@@ -790,6 +901,7 @@ class AcnetUpscaler {
   }
 
   void _markFailed(String key) {
+    _directWaiters.remove(key)?.complete(null);
     _failed.add(key);
     _ratio.remove(key);
     _bump();
@@ -812,17 +924,6 @@ class AcnetUpscaler {
     }
   }
 
-  /// Pixels the enhanced page may have.
-  ///
-  /// Measured on the tablet (1840x2944 @144Hz): scrolling a chapter whose
-  /// enhanced pages were already on disk cost 3.6% of frames, while the same
-  /// chapter at original size cost 0.3%. Nearly all of that gap is bytes moved
-  /// per page: a 3.7 MP enhanced page decodes to 14.6 MB of RGBA versus 5.5 MB
-  /// for the 960x1450 source, and every page scrolled into view then pays the
-  /// decode plus a texture upload. Capping at 2.4 MP drops that by a third and
-  /// still resolves noticeably more detail than the source page (1260 px wide
-  /// against the 960 px original, drawn on a 1840 px wide panel).
-  static const int _decodePixelBudget = 2400 * 1000;
 
   /// Pixel budget for the enhanced page, chosen by the reader setting.
   ///
@@ -830,18 +931,14 @@ class AcnetUpscaler {
   /// wide) but every extra pixel is decoded and uploaded again each time the
   /// page scrolls into view, which is what made fast scrolling stutter.
   int get _pixelBudget {
+    // Only real detail levels are offered: capping the output near the source
+    // resolution throws away most of what the model produced, which defeats
+    // the point of the feature.
     switch (appdata.settings['readerAcnetQuality']) {
-      case 'lite':
-        // Barely more pixels than the 960-wide source, so the texture upload
-        // stays close to the raw page - the smoothest setting on a 144 Hz
-        // tablet, at the cost of most of the extra detail.
-        return 1800 * 1000;
       case 'balanced':
         return 3000 * 1000;
-      case 'sharp':
-        return 3700 * 1000; // the 4.2.38 setting: max detail, max jank
       default:
-        return _decodePixelBudget;
+        return 3700 * 1000;
     }
   }
 
