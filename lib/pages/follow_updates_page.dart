@@ -17,7 +17,6 @@ import 'package:venera/utils/translations.dart';
 import '../foundation/global_state.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/log.dart';
-import 'package:venera/pages/tasks_page.dart';
 import 'package:venera/utils/ext.dart';
 
 /// Above this row count the scope is loaded in a background isolate so opening
@@ -213,9 +212,7 @@ class _FollowUpdateProgressBarState extends State<FollowUpdateProgressBar> {
         : "${(task.progress * 100).clamp(0, 100).toStringAsFixed(0)}%";
     final inner = InkWell(
       borderRadius: BorderRadius.circular(8),
-      onTap: () {
-        context.to(() => TasksPage(initialExpandedTaskId: task.id));
-      },
+      onTap: () {},
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         child: Column(

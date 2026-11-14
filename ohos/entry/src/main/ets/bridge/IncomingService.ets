@@ -129,7 +129,7 @@ export class IncomingService implements MethodCallHandler {
     }
     const route = want.parameters?.['venera.notification.route'];
     if (typeof route === 'string' &&
-      (route === 'downloading' || route === 'tasks' || route === 'follow_updates')) {
+      (route === 'downloading' || route === 'follow_updates')) {
       this.notifications.publish(route);
       return;
     }

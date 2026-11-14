@@ -1,11 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/appdata.dart';
-import 'package:venera/pages/categories_page.dart';
-import 'package:venera/pages/comic_details_page/comic_page.dart';
-import 'package:venera/pages/random_comic_draw_dialog.dart';
 import 'package:venera/pages/search_page.dart';
 import 'package:venera/pages/settings/settings_page.dart';
-import 'package:venera/pages/tasks_page.dart';
 import 'package:venera/utils/translations.dart';
 
 import '../components/components.dart';
@@ -51,7 +47,6 @@ class _MainPageState extends State<MainPage> {
     const HomePage(),
     const FavoritesPage(key: PageStorageKey('favorites')),
     const ExplorePage(key: PageStorageKey('explore')),
-    const CategoriesPage(key: PageStorageKey('categories')),
   ];
 
   var index = 0;
@@ -78,11 +73,6 @@ class _MainPageState extends State<MainPage> {
           icon: Icons.explore_outlined,
           activeIcon: Icons.explore,
         ),
-        PaneItemEntry(
-          label: 'Categories'.tl,
-          icon: Icons.category_outlined,
-          activeIcon: Icons.category,
-        ),
       ],
       onPageChanged: (i) {
         setState(() {
@@ -98,29 +88,6 @@ class _MainPageState extends State<MainPage> {
               to(() => const SearchPage(), preventDuplicate: true);
             },
           ),
-        PaneActionEntry(
-          icon: Icons.style_outlined,
-          label: 'Draw a comic'.tl,
-          onTap: () async {
-            final comic = await showRandomComicDrawDialog(context);
-            if (!mounted || comic == null) return;
-            to(
-              () => ComicPage(
-                id: comic.id,
-                sourceKey: comic.sourceKey,
-                cover: comic.cover,
-                title: comic.title,
-              ),
-            );
-          },
-        ),
-        PaneActionEntry(
-          icon: Icons.assignment_outlined,
-          label: "Tasks".tl,
-          onTap: () {
-            to(() => const TasksPage(), preventDuplicate: true);
-          },
-        ),
         PaneActionEntry(
           icon: Icons.settings,
           label: "Settings".tl,

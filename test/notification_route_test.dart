@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/pages/auth_page.dart';
-import 'package:venera/pages/tasks_page.dart';
+import 'package:venera/pages/downloading_page.dart';
 import 'package:venera/utils/handle_notification_route.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -46,10 +46,10 @@ void main() {
     (tester) async {
       final mainNavigatorKey = await _pumpMainPage(tester);
 
-      await openNotificationRoute('tasks');
+      await openNotificationRoute('downloading');
       await tester.pumpAndSettle();
 
-      expect(find.byType(TasksPage), findsOneWidget);
+      expect(find.byType(DownloadingPage), findsOneWidget);
       expect(mainNavigatorKey.currentState!.canPop(), isTrue);
       expect(App.rootNavigatorKey.currentState!.canPop(), isFalse);
     },
@@ -62,11 +62,11 @@ void main() {
     _pushRoot('reader');
     await tester.pumpAndSettle();
 
-    await openNotificationRoute('tasks');
+    await openNotificationRoute('downloading');
     await tester.pumpAndSettle();
 
     expect(find.text('reader'), findsNothing);
-    expect(find.byType(TasksPage), findsOneWidget);
+    expect(find.byType(DownloadingPage), findsOneWidget);
     expect(mainNavigatorKey.currentState!.canPop(), isTrue);
     expect(App.rootNavigatorKey.currentState!.canPop(), isFalse);
   });
@@ -77,7 +77,7 @@ void main() {
     );
 
     var done = false;
-    openNotificationRoute('tasks').then((_) => done = true);
+    openNotificationRoute('downloading').then((_) => done = true);
     // Longer than the old one-shot 200ms wait that dropped the tap.
     await tester.pump(const Duration(seconds: 1));
     expect(done, isFalse);
@@ -86,7 +86,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(done, isTrue);
-    expect(find.byType(TasksPage), findsOneWidget);
+    expect(find.byType(DownloadingPage), findsOneWidget);
   });
 
   testWidgets('a tap behind the lock screen waits for unlock', (tester) async {
@@ -96,7 +96,7 @@ void main() {
     await tester.pumpAndSettle();
 
     var done = false;
-    openNotificationRoute('tasks').then((_) => done = true);
+    openNotificationRoute('downloading').then((_) => done = true);
     await tester.pump(const Duration(seconds: 1));
     expect(done, isFalse);
     expect(find.text('lock'), findsOneWidget);
@@ -106,7 +106,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(done, isTrue);
-    expect(find.byType(TasksPage), findsOneWidget);
+    expect(find.byType(DownloadingPage), findsOneWidget);
   });
 
   testWidgets('only the latest of several waiting taps navigates', (
@@ -115,8 +115,8 @@ void main() {
     final mainNavigatorKey = await _pumpMainPage(tester);
     AuthPage.isActive = true;
 
-    final first = openNotificationRoute('tasks');
-    final second = openNotificationRoute('tasks');
+    final first = openNotificationRoute('downloading');
+    final second = openNotificationRoute('downloading');
     await tester.pump(const Duration(milliseconds: 300));
     AuthPage.isActive = false;
     await tester.pumpAndSettle();

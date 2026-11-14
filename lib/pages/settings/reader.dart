@@ -1300,6 +1300,18 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                 },
               ),
               if (appdata.settings['enableReaderAcnetUpscale'] == true)
+                _SwitchSetting(
+                  title: "使用 GPU 超分（实验）".tl,
+                  subtitle:
+                      "安卓走 NNAPI、Windows 走 DirectML；驱动不支持时自动回落到 CPU 线程路径"
+                          .tl,
+                  settingKey: "readerAcnetUseGpu",
+                  onChanged: () {
+                    setState(() {});
+                    widget.onChanged?.call("readerAcnetUseGpu");
+                  },
+                ),
+              if (appdata.settings['enableReaderAcnetUpscale'] == true)
                 _CallbackSetting(
                   title: "Super-resolution cache".tl,
                   callback: () async {

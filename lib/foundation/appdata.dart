@@ -573,6 +573,11 @@ class Settings with ChangeNotifier {
     // Anime4K v4 ACNet 2x neural upscale of reader pages (see AcnetUpscaler).
     // Costs a few hundred ms of CPU per page the first time it is shown.
     'enableReaderAcnetUpscale': false,
+    // Experimental: run the same model on the GPU through ONNX Runtime's
+    // NNAPI (Android) or DirectML (Windows) execution provider. The CPU thread
+    // path stays the default because a provider that is missing or slower must
+    // never make reading worse.
+    'readerAcnetUseGpu': false,
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
     // flashing only helps an e-ink panel, so it must not follow sync to a phone.
     'einkFullRefresh': false,

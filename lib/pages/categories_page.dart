@@ -16,16 +16,10 @@ class CategoriesPage extends StatefulWidget {
   /// 由「发现」页长按标题时设置，页面重建后选中对应的分类页。
   static String? pendingCategory;
 
-  /// 切到「分类」页并选中 [categoryKey] 那一页。
+  /// 打开「分类」页（独立路由）并选中 [categoryKey] 那一页。
   static void openCategory(BuildContext context, String categoryKey) {
     pendingCategory = categoryKey;
-    final pane = NaviPane.of(context);
-    final index = pane.indexOfPane('Categories'.tl);
-    if (index == null) {
-      pendingCategory = null;
-      return;
-    }
-    pane.updatePage(index);
+    context.to(() => const CategoriesPage());
   }
 
   @override

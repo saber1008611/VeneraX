@@ -5,7 +5,6 @@ import 'package:venera/foundation/log.dart';
 import 'package:venera/pages/auth_page.dart';
 import 'package:venera/pages/downloading_page.dart';
 import 'package:venera/pages/follow_updates_page.dart';
-import 'package:venera/pages/tasks_page.dart';
 
 bool _isHandling = false;
 
@@ -44,7 +43,6 @@ void revealMainNavigator(NavigatorState navigator) {
 
 Widget? _pageFor(String event) => switch (event) {
       'follow_updates' => const FollowUpdatesPage(),
-      'tasks' => const TasksPage(),
       'downloading' => const DownloadingPage(),
       _ => null,
     };

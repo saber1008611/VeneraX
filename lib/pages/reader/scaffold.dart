@@ -18,6 +18,27 @@ class _ReaderScaffold extends StatefulWidget {
 class _ReaderScaffoldState extends State<_ReaderScaffold> {
   bool _isOpen = false;
 
+  /// While the reader content is being scrolled/swiped the super-resolution
+  /// worker stands down: its tile loop competes for the big cores and the
+  /// memory bus exactly when every frame matters. Resumed 250 ms after the
+  /// scroll ends.
+  static const _scrollResumeDelay = Duration(milliseconds: 250);
+  Timer? _scrollResumeTimer;
+
+  bool _onContentScroll(ScrollNotification notification) {
+    if (notification is ScrollStartNotification) {
+      _scrollResumeTimer?.cancel();
+      _scrollResumeTimer = null;
+      AcnetUpscaler.busy = true;
+    } else if (notification is ScrollEndNotification) {
+      _scrollResumeTimer ??= Timer(_scrollResumeDelay, () {
+        _scrollResumeTimer = null;
+        AcnetUpscaler.busy = false;
+      });
+    }
+    return false;
+  }
+
   static const kTopBarHeight = 56.0;
 
   static const kBottomBarHeight = 105.0;
@@ -139,6 +160,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   @override
   void dispose() {
+    _scrollResumeTimer?.cancel();
+    AcnetUpscaler.busy = false;
     ImageTranslationService.instance.removeListener(
       _onTranslationStatusChanged,
     );
@@ -225,7 +248,10 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
             },
             child: AbsorbPointer(
               absorbing: context.reader.isPageAnimating,
-              child: widget.child,
+              child: NotificationListener<ScrollNotification>(
+                onNotification: _onContentScroll,
+                child: widget.child,
+              ),
             ),
           ),
         ),

@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'dart:math' as math;
+import 'package:sliver_tools/sliver_tools.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/global_state.dart';
+import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/pages/categories_page.dart';
 import 'package:venera/pages/comic_source_page.dart';
@@ -20,14 +23,14 @@ class ExplorePage extends StatefulWidget {
 }
 
 class _ExplorePageState extends State<ExplorePage>
-    with TickerProviderStateMixin, AutomaticKeepAliveClientMixin<ExplorePage> {
-  late TabController controller;
-
+    with AutomaticKeepAliveClientMixin<ExplorePage> {
   bool showFB = true;
 
   double location = 0;
 
   late List<String> pages;
+
+  final scrollController = ScrollController();
 
   /// Keeps the explore pages of every source that is enabled in the settings.
   ///
@@ -90,26 +93,21 @@ class _ExplorePageState extends State<ExplorePage>
       List<String>.from(appdata.settings["explore_pages"]),
     );
     if (!pages.isEqualTo(explorePages)) {
-      var oldController = controller;
-      var newController = TabController(
-        length: explorePages.length,
-        vsync: this,
-      );
       setState(() {
         pages = explorePages;
-        controller = newController;
-      });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        oldController.dispose();
       });
     }
   }
 
   void onNaviItemTapped(int index) {
+    // The floating bar keeps pane order 0..paneItems.length-1; explore is the
+    // third pane. Tapping the active pane scrolls the page to the top.
     if (index == 2) {
-      int page = controller.index;
-      String currentPageId = pages[page];
-      GlobalState.find<_SingleExplorePageState>(currentPageId).toTop();
+      scrollController.animateTo(
+        scrollController.position.minScrollExtent,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.ease,
+      );
     }
   }
 
@@ -124,7 +122,6 @@ class _ExplorePageState extends State<ExplorePage>
     pages = filterExplorePages(
       List<String>.from(appdata.settings["explore_pages"]),
     );
-    controller = TabController(length: pages.length, vsync: this);
     appdata.settings.addListener(onSettingsChanged);
     NaviPane.of(context).addNaviItemTapListener(onNaviItemTapped);
     super.initState();
@@ -138,16 +135,19 @@ class _ExplorePageState extends State<ExplorePage>
 
   @override
   void dispose() {
-    controller.dispose();
+    scrollController.dispose();
     appdata.settings.removeListener(onSettingsChanged);
     naviPane?.removeNaviItemTapListener(onNaviItemTapped);
     super.dispose();
   }
 
   void refresh() {
-    int page = controller.index;
-    String currentPageId = pages[page];
-    GlobalState.find<_SingleExplorePageState>(currentPageId).refresh();
+    for (var page in pages) {
+      var state = GlobalState.findOrNull<_ExploreSectionState>(page);
+      if (state != null) {
+        state.refresh();
+      }
+    }
   }
 
   Widget buildFAB() => Material(
@@ -182,19 +182,6 @@ class _ExplorePageState extends State<ExplorePage>
     return page.ts(source.key);
   }
 
-  TabPageSelectorItem buildSelectorItem(String page) {
-    final source = findSource(page);
-    final pageLabel = page.ts(source.key);
-    final categoryTitle = source.categoryData?.title;
-    return TabPageSelectorItem(
-      label: categoryTitle ?? source.name,
-      subtitle: categoryTitle == null && pageLabel != source.name
-          ? pageLabel
-          : null,
-      searchTerms: '${source.key} $page',
-    );
-  }
-
   /// 长按发现页的标题：跳到「分类」页里同名的那一页。
   void openCategoryOf(String page) {
     final source = findSource(page);
@@ -214,21 +201,7 @@ class _ExplorePageState extends State<ExplorePage>
     CategoriesPage.openCategory(context, categoryKey);
   }
 
-  Tab buildTab(String page) {
-    final source = findSource(page);
-    final label = tabLabel(page);
-    final canJump = source.categoryData != null;
-    return Tab(
-      key: Key(page),
-      child: GestureDetector(
-        onLongPress: canJump ? () => openCategoryOf(page) : null,
-        child: Text(label),
-      ),
-    );
-  }
-
-  Widget buildBody(String i) =>
-      Material(child: _SingleExplorePage(i, key: PageStorageKey(i)));
+  Widget buildBody(String i) => _ExploreSection(i, key: PageStorageKey(i));
 
   Widget buildEmpty() {
     var msg = "No Explore Pages".tl;
@@ -258,67 +231,51 @@ class _ExplorePageState extends State<ExplorePage>
       return buildEmpty();
     }
 
-    final selectorItems = pages.map(buildSelectorItem).toList();
-    Widget tabBar = Material(
-      child: AppTabBar(
-        key: PageStorageKey(pages.toString()),
-        tabs: pages.map(buildTab).toList(),
-        controller: controller,
-        trailing: TabPageSelectorButton(
-          controller: controller,
-          items: selectorItems,
-          onManage: addPage,
-        ),
-      ),
-    ).paddingTop(context.padding.top);
-
     return Stack(
       children: [
         Positioned.fill(
-          child: Column(
-            children: [
-              tabBar,
-              Expanded(
-                child: NotificationListener<ScrollNotification>(
-                  onNotification: (notifications) {
-                    if (notifications.metrics.axis == Axis.horizontal) {
-                      if (!showFB) {
-                        setState(() {
-                          showFB = true;
-                        });
-                      }
-                      return true;
-                    }
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notifications) {
+              if (notifications.metrics.axis == Axis.horizontal) {
+                if (!showFB) {
+                  setState(() {
+                    showFB = true;
+                  });
+                }
+                return true;
+              }
 
-                    var current = notifications.metrics.pixels;
-                    var overflow = notifications.metrics.outOfRange;
-                    if (current > location && current != 0 && showFB) {
-                      setState(() {
-                        showFB = false;
-                      });
-                    } else if ((current < location - 50 || current == 0) &&
-                        !showFB) {
-                      setState(() {
-                        showFB = true;
-                      });
-                    }
-                    if ((current > location || current < location - 50) &&
-                        !overflow) {
-                      location = current;
-                    }
-                    return false;
-                  },
-                  child: MediaQuery.removePadding(
-                    context: context,
-                    removeTop: true,
-                    child: TabBarView(
-                      controller: controller,
-                      children: pages.map((e) => buildBody(e)).toList(),
-                    ),
+              var current = notifications.metrics.pixels;
+              var overflow = notifications.metrics.outOfRange;
+              if (current > location && current != 0 && showFB) {
+                setState(() {
+                  showFB = false;
+                });
+              } else if ((current < location - 50 || current == 0) &&
+                  !showFB) {
+                setState(() {
+                  showFB = true;
+                });
+              }
+              if ((current > location || current < location - 50) &&
+                  !overflow) {
+                location = current;
+              }
+              return false;
+            },
+            child: SmoothCustomScrollView(
+              controller: scrollController,
+              scrollbarTopPadding: context.padding.top,
+              slivers: [
+                SliverPadding(padding: EdgeInsets.only(top: context.padding.top)),
+                for (var page in pages) buildBody(page),
+                SliverPadding(
+                  padding: EdgeInsets.only(
+                    bottom: math.max(context.padding.bottom, 16) + 72,
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         Positioned(
@@ -346,6 +303,249 @@ class _ExplorePageState extends State<ExplorePage>
 
   @override
   bool get wantKeepAlive => true;
+}
+
+/// One source's explore page rendered inline as a card section of the
+/// aggregated explore page: a title row plus the first screen of comics in a
+/// grid. Tapping the title (or "View more") opens the full page in its own
+/// route; long-pressing jumps to the matching category page.
+class _ExploreSection extends StatefulWidget {
+  const _ExploreSection(this.title, {super.key});
+
+  final String title;
+
+  @override
+  State<_ExploreSection> createState() => _ExploreSectionState();
+}
+
+class _ExploreSectionState extends AutomaticGlobalState<_ExploreSection> {
+  late final ExplorePageData data;
+  late final ComicSource source;
+
+  Object? _payload;
+  bool _loading = true;
+  String? _message;
+
+  VoidCallback? refreshHandler;
+
+  @override
+  void initState() {
+    super.initState();
+    source = ComicSource.all().firstWhere(
+      (s) => s.explorePages.any((page) => page.title == widget.title),
+    );
+    data = source.explorePages.firstWhere(
+      (page) => page.title == widget.title,
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    refreshHandler = refresh;
+    super.didChangeDependencies();
+  }
+
+  @override
+  void refresh() {
+    setState(() {
+      _loading = true;
+      _message = null;
+      _payload = null;
+    });
+  }
+
+  @override
+  void update() {
+    setState(() {});
+  }
+
+  @override
+  String get key => widget.title;
+
+  Future<void> _load() async {
+    try {
+      if (data.loadMixed != null) {
+        var res = await data.loadMixed!(1);
+        if (res.error) {
+          _message = res.errorMessage;
+        } else {
+          var comics = <Comic>[];
+          var parts = <ExplorePagePart>[];
+          for (var item in res.data) {
+            if (item is ExplorePagePart) {
+              parts.add(item);
+            } else if (item is List<Comic>) {
+              comics.addAll(item);
+            }
+          }
+          _payload = (parts: parts, comics: comics);
+        }
+      } else if (data.loadMultiPart != null) {
+        var res = await data.loadMultiPart!();
+        if (res.error) {
+          _message = res.errorMessage;
+        } else {
+          _payload = (parts: res.data, comics: <Comic>[]);
+        }
+      } else if (data.loadPage != null) {
+        var res = await data.loadPage!(1);
+        if (res.error) {
+          _message = res.errorMessage;
+        } else {
+          _payload = (parts: <ExplorePagePart>[], comics: res.data);
+        }
+      } else {
+        _message = null;
+        _payload = null;
+      }
+    } catch (e, s) {
+      Log.error("Explore", e, s);
+      _message = e.toString();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Iterable<Widget> _buildTitleRow(BuildContext context) sync* {
+    yield SliverToBoxAdapter(
+      child: GestureDetector(
+        onLongPress: source.categoryData != null
+            ? () {
+                final categoryKey = source.categoryData?.key;
+                if (categoryKey == null) return;
+                final configured = List<String>.from(
+                  (appdata.settings['categories'] as List?)
+                          ?.whereType<String>() ??
+                      const [],
+                );
+                if (!configured.contains(categoryKey)) {
+                  configured.add(categoryKey);
+                  appdata.settings['categories'] = configured;
+                  appdata.saveData();
+                }
+                CategoriesPage.openCategory(context, categoryKey);
+              }
+            : null,
+        child: Container(
+          height: 56,
+          padding: const EdgeInsets.only(left: 16, right: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  widget.title,
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(0, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  foregroundColor: context.colorScheme.onSurfaceVariant,
+                ),
+                onPressed: () {
+                  context.to(() => SingleExplorePageView(widget.title));
+                },
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text("View more".tl),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.chevron_right_rounded, size: 18),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Iterable<Widget> _buildContent(BuildContext context) sync* {
+    final record = _payload as ({List<ExplorePagePart> parts, List<Comic> comics})?;
+    if (record == null) {
+      yield const SliverToBoxAdapter(child: SizedBox());
+      return;
+    }
+    for (var part in record.parts) {
+      yield SliverToBoxAdapter(
+        child: Container(
+          height: 48,
+          padding: const EdgeInsets.only(left: 16, right: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  part.title,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (part.viewMore != null)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: context.colorScheme.onSurfaceVariant,
+                  ),
+                  onPressed: () =>
+                      part.viewMore!.jump(App.mainNavigatorKey!.currentContext!),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text("View more".tl),
+                      const SizedBox(width: 4),
+                      const Icon(Icons.chevron_right_rounded, size: 18),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+      yield SliverGridComics(comics: part.comics);
+    }
+    if (record.comics.isNotEmpty) {
+      yield SliverGridComics(comics: record.comics);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      _load();
+      return const SliverToBoxAdapter(
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_message != null) {
+      return SliverToBoxAdapter(
+        child: NetworkError(
+          message: _message!,
+          withAppbar: false,
+          retry: refresh,
+        ),
+      );
+    }
+    return MultiSliver(
+      children: [
+        ..._buildTitleRow(context),
+        ..._buildContent(context),
+        const SliverPadding(padding: EdgeInsets.only(bottom: 16)),
+      ],
+    );
+  }
 }
 
 /// Shows a single explore page in its own route.

@@ -170,7 +170,6 @@ class BackgroundKeepAliveService : Service() {
     /** 点击本类通知时应跳转到的 Flutter 路由；未知 tag 返回 null（回到应用即可）。 */
     private fun routeFor(tag: String): String? = when (tag) {
         TAG_FOLLOW_UPDATE -> ROUTE_FOLLOW_UPDATES
-        TAG_IMPORT, TAG_EXPORT, TAG_COMIC_IMPORT, TAG_SYNC, TAG_PRE_TRANSLATE, TAG_WEBDAV_MIGRATION, TAG_MODEL_DOWNLOAD -> ROUTE_TASKS
         else -> null
     }
 
@@ -231,10 +230,9 @@ class BackgroundKeepAliveService : Service() {
         const val TAG_MODEL_DOWNLOAD = "model_download"
         const val TAG_WEBDAV_MIGRATION = "webdav_migration"
 
-        // 点击通知时携带给 MainActivity 的 Flutter 路由。追更单独落到追更列表页，
-        // 其余各类后台任务统一落到任务页。
+        // 点击通知时携带给 MainActivity 的 Flutter 路由。追更落到追更列表页；
+        // 任务页已移除，其余后台任务通知点击后只回到应用。
         private const val ROUTE_FOLLOW_UPDATES = "follow_updates"
-        private const val ROUTE_TASKS = "tasks"
 
         private fun notificationId(tag: String): Int = when (tag) {
             TAG_FOLLOW_UPDATE -> BASE_NOTE_ID + 1

@@ -17,11 +17,17 @@ import 'package:ffi/ffi.dart';
 /// indices below were extracted from onnxruntime_c_api.h and are valid for
 /// every 1.x release.
 class OrtRuntime {
-  OrtRuntime._(this._api);
+  OrtRuntime._(this._api, this._lib);
 
   static OrtRuntime? _instance;
 
+  /// Runtimes loaded from an explicit path, e.g. a GPU build of the library
+  /// that ships next to the app instead of the CPU-only one in the bundle.
+  static final Map<String, OrtRuntime> _byPath = {};
+
   final Pointer<Pointer<Void>> _api;
+
+  final DynamicLibrary _lib;
 
   static const _ortApiVersion = 16;
 
@@ -29,11 +35,18 @@ class OrtRuntime {
   static const typeFloat32 = 1;
   static const typeInt64 = 7;
 
-  static OrtRuntime open() {
+  static OrtRuntime open({String? libraryPath}) {
+    if (libraryPath != null && libraryPath.isNotEmpty) {
+      return _byPath.putIfAbsent(libraryPath, () => _load(libraryPath));
+    }
     if (_instance != null) {
       return _instance!;
     }
-    var lib = _openLibrary();
+    return _instance = _load(null);
+  }
+
+  static OrtRuntime _load(String? libraryPath) {
+    var lib = _openLibrary(libraryPath);
     // const OrtApiBase* OrtGetApiBase(); OrtApiBase = { GetApi, GetVersionString }
     var getApiBase = lib
         .lookupFunction<
@@ -50,11 +63,57 @@ class OrtRuntime {
     if (api == nullptr) {
       throw Exception('ONNX Runtime API version $_ortApiVersion unavailable');
     }
-    return _instance = OrtRuntime._(api);
+    return OrtRuntime._(api, lib);
   }
 
-  static DynamicLibrary _openLibrary() {
+  /// Appends a GPU execution provider to [options].
+  ///
+  /// Returns false when the loaded runtime was not built with that provider,
+  /// so the caller can fall back to the CPU path instead of failing the page.
+  bool appendExecutionProvider(
+    Pointer<Void> options,
+    String provider, {
+    void Function(String message)? onError,
+  }) {
+    try {
+      // Both appenders return OrtStatus*: null means success.
+      Pointer<Void> status;
+      switch (provider) {
+        case 'nnapi':
+          var append = _lib
+              .lookupFunction<
+                Pointer<Void> Function(Pointer<Void>, Uint32),
+                Pointer<Void> Function(Pointer<Void>, int)
+              >('OrtSessionOptionsAppendExecutionProvider_Nnapi');
+          status = append(options, 0);
+          break;
+        case 'dml':
+          var append = _lib
+              .lookupFunction<
+                Pointer<Void> Function(Pointer<Void>, Int32),
+                Pointer<Void> Function(Pointer<Void>, int)
+              >('OrtSessionOptionsAppendExecutionProvider_DML');
+          // Device id 0 is the default DirectML adapter.
+          status = append(options, 0);
+          break;
+        default:
+          return false;
+      }
+      if (status == nullptr) return true;
+      onError?.call(_getErrorMessage(status).toDartString());
+      _releaseStatus(status);
+      return false;
+    } catch (e) {
+      onError?.call('$e');
+      return false;
+    }
+  }
+
+  static DynamicLibrary _openLibrary(String? libraryPath) {
     var candidates = <String Function()>[];
+    if (libraryPath != null && libraryPath.isNotEmpty) {
+      candidates.add(() => libraryPath);
+    }
     if (Platform.isWindows) {
       candidates.add(() => 'onnxruntime.dll');
     } else if (Platform.isAndroid || Platform.operatingSystem == 'ohos') {
@@ -70,18 +129,36 @@ class OrtRuntime {
     Object? lastError;
     // An explicit path wins, which is what lets a plain `dart run` script use
     // the runtime next to a built app (Windows' own System32 carries an
-    // unrelated onnxruntime.dll that the loader would otherwise pick).
+    // unrelated onnxruntime.dll that the loader would otherwise pick). The
+    // environment override only applies when no path was requested, so a GPU
+    // build given by path is not silently replaced by the bundled one.
     var override = Platform.environment['ORT_LIBRARY'];
-    if (override != null && override.isNotEmpty) {
+    if (libraryPath == null &&
+        override != null &&
+        override.isNotEmpty) {
       candidates.insert(0, () => override);
     }
-    // On iOS/macOS the runtime may be statically linked into the process.
-    try {
-      var process = DynamicLibrary.process();
-      if (process.providesSymbol('OrtGetApiBase')) {
-        return process;
+    // A path given by the caller is loaded first and, if it works, wins: the
+    // process may already carry a different runtime (the plugin's CPU build),
+    // and DynamicLibrary.process() would silently answer with that one — which
+    // is exactly how a GPU build "loses" its providers.
+    var triedPath = libraryPath != null && libraryPath.isNotEmpty;
+    if (triedPath) {
+      try {
+        return DynamicLibrary.open(libraryPath);
+      } catch (e) {
+        lastError = e;
       }
-    } catch (_) {}
+    }
+    if (!triedPath) {
+      // On iOS/macOS the runtime may be statically linked into the process.
+      try {
+        var process = DynamicLibrary.process();
+        if (process.providesSymbol('OrtGetApiBase')) {
+          return process;
+        }
+      } catch (_) {}
+    }
     for (var candidate in candidates) {
       try {
         return DynamicLibrary.open(candidate());
@@ -251,8 +328,13 @@ class OrtFfiSession {
   final List<String> inputNames;
   final List<String> outputNames;
 
-  static OrtFfiSession open(String modelPath, {int? intraOpThreads}) {
-    var rt = OrtRuntime.open();
+  static OrtFfiSession open(
+    String modelPath, {
+    int? intraOpThreads,
+    String? libraryPath,
+    String? executionProvider,
+  }) {
+    var rt = OrtRuntime.open(libraryPath: libraryPath);
     var optionsOut = calloc<Pointer<Void>>();
     var sessionOut = calloc<Pointer<Void>>();
     Pointer<Void>? options;
@@ -269,6 +351,25 @@ class OrtFfiSession {
             >()
             .asFunction<Pointer<Void> Function(Pointer<Void>, int)>();
         rt._check(setThreads(options, intraOpThreads));
+      }
+      if (executionProvider != null) {
+        // A GPU provider the library was not built with is not fatal: the
+        // session simply keeps running on the CPU instead.
+        var appended = rt.appendExecutionProvider(
+          options,
+          executionProvider,
+          onError: (message) {
+            // ignore: avoid_print
+            print('Acnet: $executionProvider provider rejected: $message');
+          },
+        );
+        if (!appended) {
+          // ignore: avoid_print
+          print(
+            'Acnet: execution provider "$executionProvider" unavailable, '
+            'falling back to CPU',
+          );
+        }
       }
 
       // ORTCHAR_T is wchar_t (UTF-16) on Windows and char (UTF-8) elsewhere.

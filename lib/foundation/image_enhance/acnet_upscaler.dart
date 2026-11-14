@@ -4,11 +4,15 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_enhance/acnet_core.dart';
 import 'package:venera/foundation/log.dart';
+
+/// Where one reader page sits in the super-resolution pipeline.
+enum AcnetUpscaleState { idle, running, done, failed }
 
 /// Anime4K v4 ACNet super-resolution for reader pages.
 ///
@@ -23,6 +27,60 @@ class AcnetUpscaler {
   AcnetUpscaler._();
 
   static final AcnetUpscaler instance = AcnetUpscaler._();
+
+  /// Bumped whenever any page's upscale state changes, so the reader's
+  /// indicator can rebuild itself without polling.
+  final ValueNotifier<int> revision = ValueNotifier<int>(0);
+
+  /// Pages already upscaled (this session, or found in the cache).
+  final Set<String> _done = <String>{};
+
+  /// Pages the worker gave up on, so the indicator stops offering progress.
+  final Set<String> _failed = <String>{};
+
+  /// Pages being inferred right now, value is 0..1.
+  final Map<String, double> _ratio = <String, double>{};
+
+  static String _keyOf(String diskCacheKey) =>
+      md5.convert(utf8.encode(diskCacheKey)).toString();
+
+  /// State of the page identified by [diskCacheKey] (the reader's disk key).
+  AcnetUpscaleState stateOf(String diskCacheKey) {
+    final key = _keyOf(diskCacheKey);
+    if (_done.contains(key)) return AcnetUpscaleState.done;
+    if (_ratio.containsKey(key)) return AcnetUpscaleState.running;
+    if (_failed.contains(key)) return AcnetUpscaleState.failed;
+    return AcnetUpscaleState.idle;
+  }
+
+  /// Hosted fraction for [stateOf]; 0 when the page has not started.
+  double progressOf(String diskCacheKey) {
+    final key = _keyOf(diskCacheKey);
+    if (_done.contains(key)) return 1;
+    return _ratio[key] ?? 0;
+  }
+
+  /// Marks a page done when an earlier session already upscaled it, so the
+  /// indicator shows the finished circle before the page is rendered again.
+  Future<void> prime(String diskCacheKey) async {
+    if (!isEnabled) return;
+    final key = _keyOf(diskCacheKey);
+    if (_done.contains(key) || _failed.contains(key) || _ratio.containsKey(key)) {
+      return;
+    }
+    try {
+      if (await File('$_cacheDir/$key.png').exists()) {
+        _done.add(key);
+        _bump();
+      }
+    } catch (_) {
+      // A missing/unreadable cache dir just means "not upscaled yet".
+    }
+  }
+
+  void _bump() {
+    revision.value = revision.value + 1;
+  }
 
   /// Asset path of the bundled model.
   static const String assetPath = 'assets/models/anime4k_acnet.onnx';
@@ -52,6 +110,14 @@ class AcnetUpscaler {
 
   /// Whether the user turned the feature on.
   bool get isEnabled => appdata.settings['enableReaderAcnetUpscale'] == true;
+
+  /// True while the reader is being scrolled/swiped. Model inference is paused
+  /// for the duration: a tile loop saturates the big cores and the memory
+  /// bus, which costs frames exactly when the UI needs them.
+  ///
+  /// The paused page simply shows the original image instead of waiting; its
+  /// next load request (after scrolling ends) picks the cache back up.
+  static bool busy = false;
 
   static String get _modelFile => '${App.dataPath}/models/$_fileName';
 
@@ -120,14 +186,22 @@ class AcnetUpscaler {
   /// [cacheKey] identifies the page; the reader passes its disk cache key.
   Future<Uint8List?> upscalePage(Uint8List bytes, String cacheKey) async {
     if (!isEnabled || bytes.isEmpty) return null;
+    // Never run the model against an active scroll: dropped frames cost more
+    // than one page staying at its original resolution.
+    if (busy) return null;
     final modelPath = await ensureModel();
     if (modelPath == null) return null;
 
-    final key = md5.convert(utf8.encode(cacheKey)).toString();
+    final key = _keyOf(cacheKey);
     final cacheFile = File('$_cacheDir/$key.png');
     try {
       if (await cacheFile.exists()) {
-        return await cacheFile.readAsBytes();
+        final bytes = await cacheFile.readAsBytes();
+        if (!_done.contains(key)) {
+          _done.add(key);
+          _bump();
+        }
+        return bytes;
       }
     } catch (_) {
       // A corrupt cache entry is simply regenerated below.
@@ -137,7 +211,10 @@ class AcnetUpscaler {
     final started = DateTime.now();
     try {
       final source = await _decode(bytes);
-      if (source == null) return null;
+      if (source == null) {
+        _markFailed(key);
+        return null;
+      }
       final pixels = source.width * source.height;
       if (pixels > _maxPixels) {
         if (!_warnedTooLarge) {
@@ -148,19 +225,29 @@ class AcnetUpscaler {
             '(saw ${source.width}x${source.height}).',
           );
         }
+        _markFailed(key);
         return null;
       }
+      final useGpu = appdata.settings['readerAcnetUseGpu'] == true;
       final job = AcnetJob(
         modelPath: modelPath,
         rgba: source.rgba,
         width: source.width,
         height: source.height,
+        executionProvider: useGpu ? AcnetGpu.provider : null,
+        libraryPath: useGpu ? AcnetGpu.libraryPath : null,
       );
+
+      void report(int done, int total) {
+        if (total <= 0) return;
+        _ratio[key] = (done / total).clamp(0.0, 1.0);
+        _bump();
+      }
 
       late Uint8List png;
       try {
         final worker = await _ensureWorker();
-        png = await worker.upscalePng(job);
+        png = await worker.upscalePng(job, onProgress: report);
       } on AcnetException catch (e) {
         // A worker that died (or refused the model) is replaced once, so one
         // bad page cannot disable the feature for the rest of the session.
@@ -168,13 +255,17 @@ class AcnetUpscaler {
         _dropWorker();
         try {
           final worker = await _ensureWorker();
-          png = await worker.upscalePng(job);
+          png = await worker.upscalePng(job, onProgress: report);
         } on AcnetException catch (e2) {
           Log.error('AcnetUpscaler', e2.message);
+          _markFailed(key);
           return null;
         }
       }
       await _writeCache(cacheFile, png);
+      _done.add(key);
+      _ratio.remove(key);
+      _bump();
       Log.info(
         'AcnetUpscaler',
         'Upscaled ${source.width}x${source.height} -> '
@@ -185,10 +276,17 @@ class AcnetUpscaler {
       return png;
     } catch (e, s) {
       Log.error('AcnetUpscaler', 'Upscale failed: $e', s);
+      _markFailed(key);
       return null;
     } finally {
       _inflight.remove(key);
     }
+  }
+
+  void _markFailed(String key) {
+    _failed.add(key);
+    _ratio.remove(key);
+    _bump();
   }
 
   /// Decodes [bytes] into straight RGBA pixels.
