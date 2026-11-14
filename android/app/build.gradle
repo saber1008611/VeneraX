@@ -147,6 +147,10 @@ flutter {
 }
 
 dependencies {
+    // Embeddable OpenList core (Go): the cloud-drive engine behind Baidu,
+    // Quark, 115, 123, OneDrive and Google Drive accounts. Same RPC ABI as the
+    // desktop dynamic library, so the Dart side is shared.
+    implementation files('libs/openlistcore.aar')
     implementation "androidx.activity:activity-ktx:1.10.1"
     implementation 'androidx.documentfile:documentfile:1.0.1'
     // 提供 NotificationCompat 与 ContextCompat.startForegroundService，供后台下载前台服务使用。

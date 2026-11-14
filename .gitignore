@@ -68,3 +68,6 @@ app_chapters_raw.json
 
 # Icon generation scratch dir (scripts, source images, build log)
 .icon_work/
+
+# Embedded OpenList core: fetched by .github/scripts/fetch_openlist_core.py
+/android/app/libs/openlistcore.aar

@@ -1978,7 +1978,9 @@
     "Unable to start authorization": "无法启动授权",
     "Unable to read login cookies": "无法读取登录 Cookie",
     "Root directory": "根目录",
-    "Cloud comic library is not available": "云盘漫画库不可用"
+    "Cloud comic library is not available": "云盘漫画库不可用",
+    "Cards per row": "每行显示数量",
+    "How many comic cards each row shows": "网格每一行放几个漫画卡片"
   },
   "zh_TW": {
     "Adaptive reading mode": "自適應閱讀模式",
@@ -3898,6 +3900,8 @@
     "Show folder list": "展開資料夾列表",
     "Hide folder list": "收合資料夾列表",
     "Shift pages by one": "錯開一頁",
-    "Undo page shift": "取消錯開"
+    "Undo page shift": "取消錯開",
+    "Cards per row": "每行顯示數量",
+    "How many comic cards each row shows": "網格每一行放幾個漫畫卡片"
   }
 }

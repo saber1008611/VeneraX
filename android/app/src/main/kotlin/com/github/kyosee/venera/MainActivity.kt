@@ -30,8 +30,10 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugins.GeneratedPluginRegistrant
+import openlistcore.Openlistcore
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterFragmentActivity() {
@@ -128,8 +130,32 @@ class MainActivity : FlutterFragmentActivity() {
         launcher.launch(input)
     }
 
+    /// OpenList calls block for as long as the drive request takes (login,
+    /// directory listing), so they run off the UI thread and answer on it.
+    private val openListExecutor = Executors.newCachedThreadPool()
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         GeneratedPluginRegistrant.registerWith(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/openlist")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "invoke") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val request = call.arguments as? String
+                if (request == null) {
+                    result.error("invalid_request", "request is required", null)
+                    return@setMethodCallHandler
+                }
+                openListExecutor.execute {
+                    try {
+                        val response = Openlistcore.invoke(request)
+                        runOnUiThread { result.success(response) }
+                    } catch (error: Exception) {
+                        runOnUiThread { result.error("openlist", error.message, null) }
+                    }
+                }
+            }
         ReadingWidgets.register(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

@@ -721,6 +721,14 @@ class _SliderSettingState extends State<_SliderSetting> {
                   );
                 } else {
                   appdata.settings[widget.settingsIndex] = stored;
+                  // Remember that the user chose this value: defaults that
+                  // differ per platform (cards per row) must not overwrite it.
+                  final touched =
+                      List<String>.from(appdata.settings['touchedSettings'] ?? []);
+                  if (!touched.contains(widget.settingsIndex)) {
+                    touched.add(widget.settingsIndex);
+                    appdata.settings['touchedSettings'] = touched;
+                  }
                 }
               });
               widget.onChanged?.call();

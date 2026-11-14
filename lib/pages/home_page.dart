@@ -1455,6 +1455,8 @@ class _RemoteLibrariesState extends State<_RemoteLibraries> {
           title: '${library.name} · ${_folderName(root)}',
           root: root,
         ),
+        // Keep the shell's floating bar (and its page chip) visible here.
+        keepsShellBar: true,
       ),
       child: SizedBox(
         height: 52,

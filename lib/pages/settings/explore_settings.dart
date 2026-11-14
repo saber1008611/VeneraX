@@ -36,6 +36,15 @@ class _ExploreSettingsState extends State<ExploreSettings> {
               min: 0.5,
               max: 1.5,
             ),
+            if (!App.isDesktop)
+              _SliderSetting(
+                title: "Cards per row".tl,
+                description: "How many comic cards each row shows".tl,
+                settingsIndex: "comicGridColumns",
+                interval: 1,
+                min: 2,
+                max: 10,
+              ),
             SelectSetting(
               title: "Display mode of comic list".tl,
               settingKey: "comicListDisplayMode",

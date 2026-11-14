@@ -57,6 +57,21 @@ class _App {
 
   bool get isMobile => !kIsWeb && (isAndroid || isIOS || isOhos);
 
+  /// Tablet-sized mobile device: shortest screen side of at least 600dp, the
+  /// Material breakpoint. Used for defaults that differ between a phone and a
+  /// tablet (cards per row).
+  bool get isTablet {
+    if (!isMobile) return false;
+    try {
+      final view = PlatformDispatcher.instance.implicitView;
+      if (view == null) return false;
+      final size = view.physicalSize / view.devicePixelRatio;
+      return size.shortestSide >= 600;
+    } catch (_) {
+      return false;
+    }
+  }
+
   // Whether the app has been initialized.
   // If current Isolate is main Isolate, this value is always true.
   bool isInitialized = false;

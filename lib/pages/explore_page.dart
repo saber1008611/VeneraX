@@ -170,8 +170,9 @@ class _ExplorePageState extends State<ExplorePage>
     _updateFloatingContent();
   }
 
-  /// Hand the page chip (left) and the filter button (right) to the shell's
-  /// floating row.
+  /// Hand the filter button (right) to the shell's floating row. The page chip
+  /// is drawn by [ComicList] itself at the bar row's left side, so it needs no
+  /// handshake here.
   void _updateFloatingContent() {
     final pane = naviPane;
     if (pane == null || pages.isEmpty) return;
@@ -180,7 +181,6 @@ class _ExplorePageState extends State<ExplorePage>
     final state = _tabKeys[page]?.currentState;
     pane.takeFloatingContent(
       owner: this,
-      leading: ComicPageChip(pagination: _paginationOf(page)),
       trailing: (state?.supportsFilters ?? false)
           ? _buildFilterButton(page)
           : null,
@@ -523,6 +523,25 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final content = _buildContent();
+    // The page chip lives on the same row as the shell's floating bar, parked
+    // just left of it. It is stacked here (not inside ComicList) so every list
+    // variant — plain, multi-part and mixed — gets one.
+    final pagination = widget.pagination;
+    if (pagination == null) return content;
+    return Stack(
+      children: [
+        Positioned.fill(child: content),
+        Positioned(
+          right: NaviPane.floatingBarInset(context),
+          bottom: NaviPane.floatingBarBottom(context, 40),
+          child: ComicPageChip(pagination: pagination),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildContent() {
     if (data.loadMultiPart != null) {
       return _MultiPartExplorePage(
         key: PageStorageKey("comic_list::${widget.title}"),

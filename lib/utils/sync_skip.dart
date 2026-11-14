@@ -47,6 +47,7 @@ const syncSkipCategories = <SyncSkipCategory>[
       "theme_mode",
       "comicDisplayMode",
       "comicTileScale",
+      "comicGridColumns",
       "initialPage",
       "homeSections",
       "imageFavoritesTabs",

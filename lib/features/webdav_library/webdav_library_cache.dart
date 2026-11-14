@@ -197,7 +197,10 @@ class WebDavLibraryCache {
                 FROM webdav_library_root_membership
                 WHERE config_key = ?${rootList == null ? '' : ' AND root_path IN (${List.filled(rootList.length, '?').join(', ')})'};
                 '''
-              : 'SELECT COUNT(*) AS count FROM webdav_library_comics WHERE config_key = ?;',
+              : '''
+                SELECT COUNT(*) AS count FROM webdav_library_comics
+                WHERE config_key = ? AND snapshot_json IS NOT NULL;
+                ''',
           [configKey, ...?rootList],
         ).single['count']
         as int;
@@ -220,6 +223,7 @@ class WebDavLibraryCache {
           FROM webdav_library_comics c
           ${hasRoots ? 'INNER JOIN webdav_library_root_membership m ON m.config_key = c.config_key AND m.comic_id = c.id' : ''}
           WHERE c.config_key = ?
+          AND c.snapshot_json IS NOT NULL
           ${rootList == null ? '' : 'AND m.root_path IN (${List.filled(rootList.length, '?').join(', ')})'}
           ORDER BY c.sort_index
           LIMIT ? OFFSET ?;
@@ -311,6 +315,28 @@ class WebDavLibraryCache {
       db.execute('ROLLBACK;');
       rethrow;
     }
+  }
+
+  /// Removes provisional directory rows left over from a first scan.
+  ///
+  /// The first pass inserts one row per remote directory so the list has
+  /// something to show while it is being inspected. A directory whose books
+  /// turned out to be archives (or a work with volumes) is registered under a
+  /// different id, so those provisional rows stay behind with no snapshot and
+  /// open with "No images found". A finished scan prunes them: no snapshot and
+  /// no root membership pointing at them.
+  void prunePlaceholders(String configKey) {
+    _database.execute(
+      '''
+      DELETE FROM webdav_library_comics
+      WHERE config_key = ?
+        AND snapshot_json IS NULL
+        AND id NOT IN (
+          SELECT comic_id FROM webdav_library_root_membership WHERE config_key = ?
+        );
+      ''',
+      [configKey, configKey],
+    );
   }
 
   /// Replaces only one recognition directory's membership.  Cached comic rows

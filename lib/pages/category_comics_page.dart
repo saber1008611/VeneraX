@@ -36,33 +36,10 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
   void Function()? _enterSelection;
   bool _selecting = false;
 
-  /// Page chip state (same handling as the explore page: seamless scrolling,
-  /// no Back/Next bar).
+  /// Page chip state: the list scrolls continuously and draws its own chip
+  /// (bottom left, on the shell bar's row), so only the pagination object is
+  /// needed here.
   final ComicListPagination _pagination = ComicListPagination();
-
-  /// The shell's bar is kept visible on this pushed route so the chip sits on
-  /// the bar's row, exactly like the explore pane.
-  NaviPaneState? _naviPane;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _naviPane = NaviPane.maybeOf(context);
-    _registerChip();
-  }
-
-  void _registerChip() {
-    _naviPane?.takeFloatingContent(
-      owner: this,
-      leading: ComicPageChip(pagination: _pagination),
-    );
-  }
-
-  @override
-  void dispose() {
-    _naviPane?.clearFloatingContent(this);
-    super.dispose();
-  }
 
   void findData() {
     for (final source in ComicSource.all()) {
@@ -156,22 +133,35 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
         },
       );
     } else {
-      body = ComicList(
-        key: Key(widget.category + optionsValue.toString()),
-        enableSelection: true,
-        forceContinuous: true,
-        showPageSelector: false,
-        pagination: _pagination,
-        selectionHandlerCallback: (fn) => _enterSelection = fn,
-        onSelectionStateChanged: (s) => setState(() => _selecting = s),
-        errorLeading: buildOptions().paddingTop(topPadding),
-        leadingSliver: buildOptions().paddingTop(topPadding).toSliver(),
-        scrollbarTopPadding: topPadding,
-        loadPage: (i) =>
-            data.load(widget.category, widget.param, optionsValue, i),
-        trailingSliver: SliverToBoxAdapter(
-          child: SizedBox(height: 16 + MediaQuery.of(context).padding.bottom),
-        ),
+      body = Stack(
+        children: [
+          Positioned.fill(
+            child: ComicList(
+              key: Key(widget.category + optionsValue.toString()),
+              enableSelection: true,
+              forceContinuous: true,
+              showPageSelector: false,
+              pagination: _pagination,
+              selectionHandlerCallback: (fn) => _enterSelection = fn,
+              onSelectionStateChanged: (s) => setState(() => _selecting = s),
+              errorLeading: buildOptions().paddingTop(topPadding),
+              leadingSliver: buildOptions().paddingTop(topPadding).toSliver(),
+              scrollbarTopPadding: topPadding,
+              loadPage: (i) =>
+                  data.load(widget.category, widget.param, optionsValue, i),
+              trailingSliver: SliverToBoxAdapter(
+                child: SizedBox(
+                  height: 16 + MediaQuery.of(context).padding.bottom,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            right: NaviPane.floatingBarInset(context),
+            bottom: NaviPane.floatingBarBottom(context, 40),
+            child: ComicPageChip(pagination: _pagination),
+          ),
+        ],
       );
     }
 

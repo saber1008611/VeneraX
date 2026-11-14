@@ -743,6 +743,9 @@ class ComicListState extends State<ComicList> {
         child: child,
       );
     }
+    // The compact page chip is drawn by the hosting page (it needs to stay on
+    // top of every list variant — ComicList, multi-part lists, mixed pages),
+    // so nothing is overlaid here.
     return child;
   }
 
@@ -927,6 +930,9 @@ class ComicListState extends State<ComicList> {
             )
           else if (_maxPage == null || _data.length < _maxPage!)
             const SliverListLoadingIndicator(),
+          // Room for the page chip drawn over the list's bottom left corner.
+          if (!widget.showPageSelector)
+            const SliverToBoxAdapter(child: SizedBox(height: 48)),
           if (widget.trailingSliver != null) widget.trailingSliver!,
         ],
       ),

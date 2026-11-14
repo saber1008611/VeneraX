@@ -1730,6 +1730,12 @@ class WebDavLibrarySource {
           ),
       ];
       _replaceRootAwareIndex(config, remoteDirectories);
+      // The first scan inserts a provisional row per directory; drop the ones
+      // the finished scan replaced with a work/archive entry so the cloud list
+      // does not show empty entries that open with "No images found".
+      if (config.remoteLibrary != null) {
+        _cache.prunePlaceholders(configKey);
+      }
       contentVersion.value++;
 
       _throwIfSynchronizationObsolete(run);
@@ -3882,10 +3888,11 @@ class WebDavLibrarySource {
       entries,
     ).any((entry) => !isNamedComicCover(entry.name));
 
-    // 目录里只有 mobi/azw3/rar/7z 这类本应用读不了的格式时，不要把它当成一部
-    // 漫画登记（打开才会报 "No images found"），只记一条日志后跳过。
+    // 目录里只有 rar/7z/tar/txt 这类当前读不了的格式时，不要把它当成一部漫画
+    // 登记（打开才会报 "No images found"），只记一条日志后跳过。mobi/azw3 不在
+    // 这里：它们已经能按卷/单本读出来。
     void logUnsupportedFormats(String id, List<WebDavLibraryEntry> entries) {
-      const unsupported = {'mobi', 'azw3', 'azw', 'rar', '7z', 'tar', 'txt'};
+      const unsupported = {'rar', '7z', 'tar', 'txt'};
       final skipped = [
         for (final entry in entries)
           if (!entry.isDirectory &&

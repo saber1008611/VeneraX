@@ -80,6 +80,14 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
 
   final double scale = (appdata.settings['comicTileScale'] as num).toDouble();
 
+  /// Cards per row on phones and tablets (from the setting, 2-10). Null on
+  /// desktop: there the grid keeps the original behaviour and derives the
+  /// count from the window width and the tile size slider.
+  final int? columns = App.isDesktop
+      ? null
+      : ((appdata.settings['comicGridColumns'] as num?)?.toInt() ?? 3)
+          .clamp(2, 10);
+
   @override
   SliverGridLayout getLayout(SliverConstraints constraints) {
     return getBriefModeLayout(constraints, scale);
@@ -89,14 +97,22 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
     SliverConstraints constraints,
     double scale,
   ) {
-    final maxCrossAxisExtent = 192.0 * scale;
-    const childAspectRatio = 0.64;
+    // The tile size slider stretches the card instead of the column count:
+    // smaller cards are shorter, bigger cards taller.
+    final childAspectRatio = 0.64 / scale;
     const crossAxisSpacing = 0.0;
-    int crossAxisCount =
-        (constraints.crossAxisExtent / (maxCrossAxisExtent + crossAxisSpacing))
-            .ceil();
-    // Ensure a minimum count of 1, can be zero and result in an infinite extent
-    // below when the window size is 0.
+    // Mobile uses the configured count; a desktop window keeps the adaptive
+    // layout (192dp base tile scaled by the slider).
+    int crossAxisCount = columns ??
+        (constraints.crossAxisExtent / (192.0 * scale)).ceil();
+    // Never ask for more columns than the window can give a pixel each; a
+    // zero-width viewport would otherwise produce an infinite extent below.
+    if (constraints.crossAxisExtent > 0) {
+      crossAxisCount = math.min(
+        crossAxisCount,
+        math.max(1, constraints.crossAxisExtent ~/ 24),
+      );
+    }
     crossAxisCount = math.max(1, crossAxisCount);
     final double usableCrossAxisExtent = math.max(
       0.0,
@@ -117,7 +133,7 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
   @override
   bool shouldRelayout(covariant SliverGridDelegate oldDelegate) {
     if (oldDelegate is! SliverGridDelegateWithComics) return true;
-    if (oldDelegate.scale != scale) {
+    if (oldDelegate.scale != scale || oldDelegate.columns != columns) {
       return true;
     }
     return false;

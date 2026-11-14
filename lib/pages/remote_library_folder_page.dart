@@ -4,7 +4,6 @@ import 'package:venera/features/webdav_library/webdav_library_source.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/context.dart';
 import 'package:venera/foundation/res.dart';
-import 'package:venera/utils/ext.dart';
 import 'package:venera/utils/translations.dart';
 
 /// 云盘漫画库里某个文件夹下的漫画列表。
@@ -34,6 +33,10 @@ class RemoteLibraryFolderPage extends StatefulWidget {
 }
 
 class _RemoteLibraryFolderPageState extends State<RemoteLibraryFolderPage> {
+  /// The list scrolls continuously and draws its own page chip, parked on the
+  /// same row as the shell bar just left of it.
+  final ComicListPagination _pagination = ComicListPagination();
+
   Future<Res<List<Comic>>> _loadPage(int page) async {
     final engine = WebDavLibraryEngines.find(widget.sourceKey);
     if (engine == null) {
@@ -64,7 +67,27 @@ class _RemoteLibraryFolderPageState extends State<RemoteLibraryFolderPage> {
           ),
         ),
       ),
-      body: ComicList(loadPage: _loadPage),
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: ComicList(
+              loadPage: _loadPage,
+              forceContinuous: true,
+              showPageSelector: false,
+              pagination: _pagination,
+              // Room for the floating bar so the last row is not covered.
+              trailingSliver: SliverToBoxAdapter(
+                child: SizedBox(height: 16 + context.padding.bottom),
+              ),
+            ),
+          ),
+          Positioned(
+            right: NaviPane.floatingBarInset(context),
+            bottom: NaviPane.floatingBarBottom(context, 40),
+            child: ComicPageChip(pagination: _pagination),
+          ),
+        ],
+      ),
     );
   }
 }

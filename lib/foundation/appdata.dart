@@ -322,8 +322,20 @@ class Appdata with Init, ChangeNotifier {
     }
   }
 
+  /// Cards per row default: three on a phone, five on a tablet. Only when the
+  /// user never moved the slider, so an explicit choice survives upgrades.
+  /// Desktop keeps the adaptive grid that scales with the window instead.
+  void _applyGridColumnDefault() {
+    final touched = settings['touchedSettings'];
+    if (!App.isMobile || touched is! List) return;
+    if (touched.contains('comicGridColumns')) return;
+    settings['comicGridColumns'] = App.isTablet ? 5 : 3;
+  }
+
   @override
   Future<void> doInit() async {
+    // Fresh install: no settings file yet, so the defaults apply here.
+    _applyGridColumnDefault();
     var dataPath = App.dataPath;
     var file = File(FilePath.join(dataPath, 'appdata.json'));
     if (!await file.exists()) {
@@ -350,6 +362,16 @@ class Appdata with Init, ChangeNotifier {
       // Only the grid (brief) card exists now; older builds could persist the
       // removed wide-row mode, so force the one card layout on load.
       settings['comicDisplayMode'] = 'brief';
+      // Comic lists scroll continuously by default now (seamless endless
+      // scroll without the page selector bar); an explicit choice survives.
+      final touchedForList = settings['touchedSettings'];
+      if (touchedForList is List &&
+          !touchedForList.contains('comicListDisplayMode')) {
+        settings['comicListDisplayMode'] = 'continuous';
+      }
+      // Settings are loaded now, so an untouched column count can be corrected
+      // to this platform's default (a tablet that stored the phone default).
+      _applyGridColumnDefault();
       searchHistory = List.from(json['searchHistory']);
     } catch (e) {
       Log.error("Appdata", "Failed to load appdata", e);
@@ -393,6 +415,7 @@ class Settings with ChangeNotifier {
   final _data = <String, dynamic>{
     'comicDisplayMode': 'brief', // grid cards only (kept for sync compat)
     'comicTileScale': 1.00, // 0.75-1.25
+    'comicGridColumns': 3, // 2-10, cards per row (mobile only)
     'color': 'system', // red, pink, purple, green, orange, blue
     'theme_mode': 'system', // light, dark, system
     'newFavoriteAddTo': 'end', // start, end
@@ -524,7 +547,7 @@ class Settings with ChangeNotifier {
     'followUpdatesCheckOnStart': true,
     'followUpdatesFixedTime': '',
     'initialPage': '0',
-    'comicListDisplayMode': 'paging', // paging, continuous
+    'comicListDisplayMode': 'continuous', // paging, continuous
     'showPageNumberInReader': true,
     'showSingleImageOnFirstPage': false,
     'enableDoubleTapToZoom': true,

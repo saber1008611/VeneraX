@@ -48,6 +48,24 @@ class NaviPane extends StatefulWidget {
     return context.findAncestorStateOfType<NaviPaneState>();
   }
 
+  /// Right inset a page-level control (the page chip) should use so it sits
+  /// right next to the floating bar instead of the screen edge. Falls back to
+  /// the plain margin when the shell bar is not shown.
+  static double floatingBarInset(BuildContext context) {
+    final barWidth = maybeOf(context)?.floatingBarWidth;
+    if (barWidth == null) return 16;
+    return 16 + barWidth + 8;
+  }
+
+  /// Bottom inset for a page-level control of [height] so it is vertically
+  /// centered on the floating bar.
+  static double floatingBarBottom(BuildContext context, double height) {
+    final padding = MediaQuery.paddingOf(context).bottom;
+    final barWidth = maybeOf(context)?.floatingBarWidth;
+    if (barWidth == null) return 16 + padding;
+    return 16 + padding + (_kFloatingBarHeight - height) / 2;
+  }
+
   @override
   State<NaviPane> createState() => NaviPaneState();
 }
@@ -258,6 +276,11 @@ class NaviPaneState extends State<NaviPane>
     final top = routes.last;
     return top is AppPageRoute && top.keepsShellBar;
   }
+
+  /// Width of the floating bar, or null while the bar is hidden. Pages use it
+  /// to park their page chip right next to the bar.
+  double? get floatingBarWidth =>
+      _shouldShowFloatingBar ? widget.paneItems.length * 53.0 + 4 : null;
 
   Widget buildMainView() {
     return HeroControllerScope(
