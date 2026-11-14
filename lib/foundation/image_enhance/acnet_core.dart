@@ -394,6 +394,7 @@ class AcnetWorker {
   Future<Uint8List> upscalePng(
     AcnetJob job, {
     void Function(int done, int total)? onProgress,
+    int? maxOutputWidth,
   }) {
     if (_closed) {
       return Future.error(AcnetException('Worker is closed'));
@@ -402,7 +403,7 @@ class AcnetWorker {
     final completer = Completer<Uint8List>();
     _pending[id] = completer;
     if (onProgress != null) _progress[id] = onProgress;
-    _toWorker.send(_WorkRequest(id, job));
+    _toWorker.send(_WorkRequest(id, job, maxOutputWidth));
     return completer.future;
   }
 
@@ -424,10 +425,16 @@ class AcnetWorker {
 }
 
 class _WorkRequest {
-  const _WorkRequest(this.id, this.job);
+  const _WorkRequest(this.id, this.job, this.maxOutputWidth);
 
   final int id;
   final AcnetJob job;
+
+  /// When set, the result is downscaled in the worker so its width does not
+  /// exceed this many pixels. The model always produces 2x, which wastes
+  /// texture memory and raster bandwidth on pages that are already larger than
+  /// the display.
+  final int? maxOutputWidth;
 }
 
 class _WorkProgress {
@@ -481,7 +488,17 @@ void _acnetWorkerMain(SendPort replyTo) {
         },
       );
       if (result is AcnetResult) {
-        final png = encodePngRgba(result.rgba, result.width, result.height);
+        var rgba = result.rgba;
+        var width = result.width;
+        var height = result.height;
+        final maxWidth = message.maxOutputWidth;
+        if (maxWidth != null && maxWidth > 0 && width > maxWidth) {
+          final outH = (height * (maxWidth / width)).round();
+          rgba = _downscaleRgba(rgba, width, height, maxWidth, outH);
+          width = maxWidth;
+          height = outH;
+        }
+        final png = encodePngRgba(rgba, width, height);
         replyTo.send(_WorkReply(message.id, png, null));
       } else if (result is AcnetFailure) {
         replyTo.send(_WorkReply(message.id, null, result.message));
@@ -527,6 +544,46 @@ Uint8List encodePngRgba(Uint8List rgba, int width, int height) {
   _writeChunk(out, 'IDAT', idat);
   _writeChunk(out, 'IEND', Uint8List(0));
   return out.takeBytes();
+}
+
+/// Bilinear downscale of straight RGBA pixels.
+///
+/// Runs in the worker isolate: the reader draws these pages at display size, so
+/// carrying the full 2x bitmap into the image cache only costs texture memory
+/// and raster bandwidth.
+Uint8List _downscaleRgba(
+  Uint8List src,
+  int w,
+  int h,
+  int outW,
+  int outH,
+) {
+  final out = Uint8List(outW * outH * 4);
+  final xRatio = w / outW;
+  final yRatio = h / outH;
+  for (var y = 0; y < outH; y++) {
+    final sy = (y + 0.5) * yRatio - 0.5;
+    final y0 = sy < 0 ? 0 : sy.floor();
+    final y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    final fy = sy - y0;
+    for (var x = 0; x < outW; x++) {
+      final sx = (x + 0.5) * xRatio - 0.5;
+      final x0 = sx < 0 ? 0 : sx.floor();
+      final x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+      final fx = sx - x0;
+      final p00 = (y0 * w + x0) * 4;
+      final p01 = (y0 * w + x1) * 4;
+      final p10 = (y1 * w + x0) * 4;
+      final p11 = (y1 * w + x1) * 4;
+      final dst = (y * outW + x) * 4;
+      for (var c = 0; c < 4; c++) {
+        final top = src[p00 + c] * (1 - fx) + src[p01 + c] * fx;
+        final bottom = src[p10 + c] * (1 - fx) + src[p11 + c] * fx;
+        out[dst + c] = (top * (1 - fy) + bottom * fy).round().clamp(0, 255);
+      }
+    }
+  }
+  return out;
 }
 
 void _writeChunk(BytesBuilder out, String type, List<int> data) {

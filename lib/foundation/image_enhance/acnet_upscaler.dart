@@ -256,6 +256,19 @@ class AcnetUpscaler {
       }
       final useGpu =
           !_gpuDisabled && appdata.settings['readerAcnetUseGpu'] == true;
+      // Never build a bitmap bigger than the screen can show: on a phone-sized
+      // display that would be 2x the pixels for no visible gain.
+      final capWidth = _outputWidthCap;
+      if (capWidth > 0 && source.width >= capWidth) {
+        _done.add(key);
+        return null;
+      }
+      final doubleWidth = source.width * 2;
+      final maxOutputWidth =
+          capWidth > 0 && doubleWidth > capWidth ? capWidth : null;
+      final outWidth = maxOutputWidth ?? doubleWidth;
+      final outHeight =
+          (source.height * outWidth / source.width).round();
       final job = AcnetJob(
         modelPath: modelPath,
         rgba: source.rgba,
@@ -274,7 +287,7 @@ class AcnetUpscaler {
       final gpuProvider = job.executionProvider;
       late Uint8List png;
       try {
-        png = await _runJob(job, report);
+        png = await _runJob(job, report, maxOutputWidth: maxOutputWidth);
       } on AcnetException catch (e) {
         if (gpuProvider == null) {
           Log.error('AcnetUpscaler', e.message);
@@ -298,7 +311,7 @@ class AcnetUpscaler {
           height: source.height,
         );
         try {
-          png = await _runJob(cpuJob, report);
+          png = await _runJob(cpuJob, report, maxOutputWidth: maxOutputWidth);
         } on AcnetException catch (e2) {
           Log.error('AcnetUpscaler', e2.message);
           _markFailed(key);
@@ -312,7 +325,7 @@ class AcnetUpscaler {
       Log.info(
         'AcnetUpscaler',
         'Upscaled ${source.width}x${source.height} -> '
-        '${source.width * 2}x${source.height * 2} in '
+        '${outWidth}x$outHeight in '
         '${DateTime.now().difference(started).inMilliseconds} ms '
         '(${png.lengthInBytes ~/ 1024} KB)',
       );
@@ -336,20 +349,39 @@ class AcnetUpscaler {
   /// a single bad page cannot disable the feature for the rest of the session.
   Future<Uint8List> _runJob(
     AcnetJob job,
-    void Function(int done, int total) report,
-  ) async {
+    void Function(int done, int total) report, {
+    int? maxOutputWidth,
+  }) async {
     try {
       final worker = await _ensureWorker();
-      return await worker.upscalePng(job, onProgress: report);
+      return await worker.upscalePng(
+        job,
+        onProgress: report,
+        maxOutputWidth: maxOutputWidth,
+      );
     } on AcnetException catch (e) {
       Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
       _dropWorker();
       final worker = await _ensureWorker();
-      return worker.upscalePng(job, onProgress: report);
+      return worker.upscalePng(
+        job,
+        onProgress: report,
+        maxOutputWidth: maxOutputWidth,
+      );
     }
   }
 
-  /// Decodes [bytes] into straight RGBA pixels.
+  /// Width in image pixels beyond which upscaling stops paying off: the reader
+  /// draws pages at most one display wide, so anything larger is carried around
+  /// as texture memory and raster bandwidth only — the thing that makes flinging
+  /// through a chapter stutter.
+  int get _outputWidthCap {
+    final view = ui.PlatformDispatcher.instance.implicitView;
+    final width = view?.physicalSize.width ?? 0;
+    if (width <= 0) return 0;
+    return (width * 1.1).round();
+  }
+
   Future<_Rgba?> _decode(Uint8List bytes) async {
     ui.Codec? codec;
     ui.Image? image;
