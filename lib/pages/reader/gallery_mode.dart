@@ -654,9 +654,17 @@ class _GalleryModeState extends State<_GalleryMode>
         },
       ),
     );
-    return NotificationListener<ScrollEndNotification>(
-      onNotification: _onPagerSettled,
-      child: gallery,
+    // Swipes and page animations have to park the model too: a fling sends no
+    // further events, so the shared helper re-arms its own idle timer.
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        AcnetUpscaler.notifyScrollActivity();
+        return false;
+      },
+      child: NotificationListener<ScrollEndNotification>(
+        onNotification: _onPagerSettled,
+        child: gallery,
+      ),
     );
   }
 

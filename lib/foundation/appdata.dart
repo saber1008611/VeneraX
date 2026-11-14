@@ -369,6 +369,14 @@ class Appdata with Init, ChangeNotifier {
           !touchedForList.contains('comicListDisplayMode')) {
         settings['comicListDisplayMode'] = 'continuous';
       }
+      // Smooth is the default preset now: even the 2.4 MP output costs enough
+      // texture upload to stutter on a 144 Hz tablet, and the extra detail is
+      // barely visible while scrolling. An explicit choice survives.
+      final touchedForQuality = settings['touchedSettings'];
+      if (touchedForQuality is List &&
+          !touchedForQuality.contains('readerAcnetQuality')) {
+        settings['readerAcnetQuality'] = 'lite';
+      }
       // Settings are loaded now, so an untouched column count can be corrected
       // to this platform's default (a tablet that stored the phone default).
       _applyGridColumnDefault();
@@ -605,6 +613,12 @@ class Settings with ChangeNotifier {
     // path stays the default because a provider that is missing or slower must
     // never make reading worse.
     'readerAcnetUseGpu': false,
+    // ncnn + Vulkan upscaling (Android). Same ACNet model on the phone GPU
+    // instead of ONNX Runtime's CPU path; falls back automatically when the
+    // native library or the driver refuses it.
+    'readerAcnetUseVulkan': true,
+      // Pixel budget for a super-resolved page: standard/balanced/sharp.
+      'readerAcnetQuality': 'lite',
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
     // flashing only helps an e-ink panel, so it must not follow sync to a phone.
     'einkFullRefresh': false,

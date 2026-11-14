@@ -116,6 +116,60 @@ class ReaderImageProvider
     }
   }
 
+  /// Draws the enhanced page straight from the pixels the model produced.
+  ///
+  /// Everything else goes through [BaseImageProvider]: bytes on disk, a PNG
+  /// decode, then the texture upload. For an enhanced page those bytes exist
+  /// only because we encoded them a moment ago, so during the session the
+  /// pixels are served from memory instead — one fewer decode per page, on the
+  /// thread that also has to keep the scroll smooth.
+  @override
+  ImageStreamCompleter loadImage(
+    image_provider.ReaderImageProvider key,
+    ImageDecoderCallback decode,
+  ) {
+    final upscaler = AcnetUpscaler.instance;
+    if (upscaler.isEnabled) {
+      final pixels = upscaler.peekPixels(diskCacheKey);
+      if (pixels != null) {
+        return OneFrameImageStreamCompleter(
+          _imageFromPixels(pixels),
+          informationCollector: () sync* {
+            yield DiagnosticsProperty<ImageProvider>(
+              'Image provider: $this (enhanced, $key)',
+              this,
+              style: DiagnosticsTreeStyle.errorProperty,
+            );
+          },
+        );
+      }
+    }
+    return super.loadImage(key, decode);
+  }
+
+  static Future<ImageInfo> _imageFromPixels(AcnetPixels pixels) async {
+    final buffer = await ui.ImmutableBuffer.fromUint8List(pixels.rgba);
+    final descriptor = ui.ImageDescriptor.raw(
+      buffer,
+      width: pixels.width,
+      height: pixels.height,
+      rowBytes: pixels.width * 4,
+      pixelFormat: ui.PixelFormat.rgba8888,
+    );
+    try {
+      final codec = await descriptor.instantiateCodec();
+      try {
+        final frame = await codec.getNextFrame();
+        return ImageInfo(image: frame.image, scale: 1.0);
+      } finally {
+        codec.dispose();
+      }
+    } finally {
+      descriptor.dispose();
+      buffer.dispose();
+    }
+  }
+
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     final bytes = await _loadRaw(chunkEvents, checkStop);
@@ -150,22 +204,30 @@ class ReaderImageProvider
         throw "Error: File not found.";
       }
     } else {
-      await for (var event in ImageDownloader.loadComicImage(
-        imageKey,
-        sourceKey,
-        cid,
-        eid,
-      )) {
-        checkStop();
-        chunkEvents.add(
-          ImageChunkEvent(
-            cumulativeBytesLoaded: event.currentBytes,
-            expectedTotalBytes: event.totalBytes,
-          ),
-        );
-        if (event.imageBytes != null) {
-          imageBytes = event.imageBytes;
-          break;
+      // Leaving the reader cancels every in-flight download, which ends the
+      // stream without bytes and without an error. Retrying once turns that
+      // race into a normal load instead of a broken-page tile.
+      for (var attempt = 0; attempt < 2 && imageBytes == null; attempt++) {
+        await for (var event in ImageDownloader.loadComicImage(
+          imageKey,
+          sourceKey,
+          cid,
+          eid,
+        )) {
+          checkStop();
+          chunkEvents.add(
+            ImageChunkEvent(
+              cumulativeBytesLoaded: event.currentBytes,
+              expectedTotalBytes: event.totalBytes,
+            ),
+          );
+          if (event.imageBytes != null) {
+            imageBytes = event.imageBytes;
+            break;
+          }
+        }
+        if (imageBytes == null) {
+          await Future.delayed(const Duration(milliseconds: 120));
         }
       }
     }

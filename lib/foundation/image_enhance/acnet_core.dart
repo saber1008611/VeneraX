@@ -4,7 +4,10 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:image/image.dart' as img;
+import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
 import 'package:venera/foundation/image_translation/ort_ffi.dart';
+import 'package:venera/foundation/log.dart';
 
 /// Pure-Dart ACNet super-resolution core: no `dart:ui`, no Flutter bindings,
 /// so it runs inside a background isolate (and can be exercised from a plain
@@ -38,6 +41,12 @@ class AcnetJob {
     this.pad = acnetPad,
     this.executionProvider,
     this.libraryPath,
+    this.ncnnParamPath,
+    this.ncnnBinPath,
+    this.encodedSource,
+    this.capWidth = 0,
+    this.pixelBudget = 0,
+    this.maxSourcePixels = 0,
   });
 
   final String modelPath;
@@ -52,6 +61,46 @@ class AcnetJob {
 
   /// Runtime library to load instead of the bundled one (Windows DirectML).
   final String? libraryPath;
+
+  /// When both are set, the page runs through ncnn + Vulkan instead of ONNX
+  /// Runtime. Android only: the library ships with the APK.
+  final String? ncnnParamPath;
+  final String? ncnnBinPath;
+
+  /// The page as it arrived from the network (PNG/JPEG/...). When set, the
+  /// worker decodes it: doing that on the main isolate cost ~30 ms of PNG
+  /// decode per page, which showed up as a hitch for every page while the
+  /// queue was draining.
+  final Uint8List? encodedSource;
+
+  /// Pages at least this wide are left alone: the reader never draws them
+  /// wider than the panel.
+  final int capWidth;
+
+  /// Pixel budget for the 2x output; wider results are scaled back inside the
+  /// worker so no work goes into pixels the decoder would throw away.
+  final int pixelBudget;
+
+  /// Pages above this many source pixels are left alone (`0` disables).
+  final int maxSourcePixels;
+
+  /// Same job with decoded pixels attached (the worker fills these in after
+  /// decoding [encodedSource]).
+  AcnetJob withSource(Uint8List rgba, int width, int height) => AcnetJob(
+    modelPath: modelPath,
+    rgba: rgba,
+    width: width,
+    height: height,
+    tile: tile,
+    pad: pad,
+    executionProvider: executionProvider,
+    libraryPath: libraryPath,
+    ncnnParamPath: ncnnParamPath,
+    ncnnBinPath: ncnnBinPath,
+    capWidth: capWidth,
+    pixelBudget: pixelBudget,
+    maxSourcePixels: maxSourcePixels,
+  );
 }
 
 /// Where the GPU build of the runtime lives, and which provider suits the
@@ -349,7 +398,8 @@ class AcnetWorker {
   final SendPort _toWorker;
   final ReceivePort _fromWorker;
   final StreamSubscription<Object?> _subscription;
-  final Map<int, Completer<Uint8List>> _pending = <int, Completer<Uint8List>>{};
+  final Map<int, Completer<AcnetUpscaleResult>> _pending =
+      <int, Completer<AcnetUpscaleResult>>{};
 
   /// Progress hooks for requests that asked for them, keyed by request id.
   final Map<int, void Function(int done, int total)> _progress =
@@ -377,7 +427,16 @@ class AcnetWorker {
         if (message.error != null) {
           completer.completeError(AcnetException(message.error!));
         } else {
-          completer.complete(message.png!);
+          completer.complete(
+            AcnetUpscaleResult(
+              rgba: message.rgba,
+              sourceWidth: message.sourceWidth,
+              sourceHeight: message.sourceHeight,
+              outputWidth: message.outputWidth,
+              outputHeight: message.outputHeight,
+              skipped: message.rgba == null,
+            ),
+          );
         }
       }
     });
@@ -391,23 +450,35 @@ class AcnetWorker {
     return worker;
   }
 
-  /// Upscales [job] and returns PNG bytes.
+  /// Upscales [job] and returns the finished pixels as raw RGBA.
+  ///
+  /// Encoding a PNG here used to cost ~300 ms per page on top of the model, and
+  /// the only consumer that needs bytes is the disk cache, which now encodes on
+  /// its own isolate. The reader takes the pixels directly.
   ///
   /// [onProgress] receives (finished tiles, total tiles) while the model runs.
-  Future<Uint8List> upscalePng(
+  Future<AcnetUpscaleResult> upscale(
     AcnetJob job, {
     void Function(int done, int total)? onProgress,
-    int? maxOutputWidth,
   }) {
     if (_closed) {
       return Future.error(AcnetException('Worker is closed'));
     }
     final id = _nextId++;
-    final completer = Completer<Uint8List>();
+    final completer = Completer<AcnetUpscaleResult>();
     _pending[id] = completer;
     if (onProgress != null) _progress[id] = onProgress;
-    _toWorker.send(_WorkRequest(id, job, maxOutputWidth));
+    _toWorker.send(_WorkRequest(id, job));
     return completer.future;
+  }
+
+  /// Initialises the native pipeline ahead of the first page. The first GPU use
+  /// costs a one-off device setup (and shader compilation) that would otherwise
+  /// stall whichever page happens to be drawn when it lands, so the reader asks
+  /// for it while the chapter list is still loading.
+  void warmup({required String paramPath, required String binPath}) {
+    if (_closed) return;
+    _toWorker.send(_WorkWarmup(paramPath, binPath));
   }
 
   void close() {
@@ -428,16 +499,10 @@ class AcnetWorker {
 }
 
 class _WorkRequest {
-  const _WorkRequest(this.id, this.job, this.maxOutputWidth);
+  const _WorkRequest(this.id, this.job);
 
   final int id;
   final AcnetJob job;
-
-  /// When set, the result is downscaled in the worker so its width does not
-  /// exceed this many pixels. The model always produces 2x, which wastes
-  /// texture memory and raster bandwidth on pages that are already larger than
-  /// the display.
-  final int? maxOutputWidth;
 }
 
 class _WorkProgress {
@@ -449,18 +514,83 @@ class _WorkProgress {
 }
 
 class _WorkReply {
-  const _WorkReply(this.id, this.png, this.error);
+  const _WorkReply(
+    this.id, {
+    this.rgba,
+    this.error,
+    this.sourceWidth = 0,
+    this.sourceHeight = 0,
+    this.outputWidth = 0,
+    this.outputHeight = 0,
+  });
+
+  factory _WorkReply.done(
+    int id,
+    Uint8List rgba,
+    int sourceWidth,
+    int sourceHeight,
+    int outputWidth,
+    int outputHeight,
+  ) => _WorkReply(
+    id,
+    rgba: rgba,
+    sourceWidth: sourceWidth,
+    sourceHeight: sourceHeight,
+    outputWidth: outputWidth,
+    outputHeight: outputHeight,
+  );
+
+  factory _WorkReply.failed(int id, String error) =>
+      _WorkReply(id, error: error);
+
+  /// The page needs no work (already large enough, or over the pixel limit).
+  factory _WorkReply.skipped(int id, int sourceWidth, int sourceHeight) =>
+      _WorkReply(
+        id,
+        sourceWidth: sourceWidth,
+        sourceHeight: sourceHeight,
+      );
 
   final int id;
-  final Uint8List? png;
+  final Uint8List? rgba;
   final String? error;
+  final int sourceWidth;
+  final int sourceHeight;
+  final int outputWidth;
+  final int outputHeight;
 }
 
 class _WorkClose {
   const _WorkClose();
 }
 
+class _WorkWarmup {
+  const _WorkWarmup(this.paramPath, this.binPath);
+
+  final String paramPath;
+  final String binPath;
+}
+
+/// Blocks the worker while the reader is scrolling.
+///
+/// The native Vulkan pass yields per tile by itself, but decoding and PNG
+/// encoding are pure Dart and used to keep a core busy during exactly the
+/// frames the user is watching — the difference between "smooth when the queue
+/// is idle" and "smooth while it runs".
+void _waitWhileUiBusy() {
+  final ncnn = AcnetNcnn.instance;
+  if (ncnn == null) return;
+  var waited = 0;
+  while (ncnn.uiBusy) {
+    sleep(const Duration(milliseconds: 8));
+    waited += 8;
+    // Never let a stuck flag park a page forever.
+    if (waited > 30000) return;
+  }
+}
+
 void _acnetWorkerMain(SendPort replyTo) {
+  var ncnnReported = false;
   final inbox = ReceivePort();
   replyTo.send(inbox.sendPort);
   AcnetCore? core;
@@ -470,48 +600,174 @@ void _acnetWorkerMain(SendPort replyTo) {
       inbox.close();
       return;
     }
+    if (message is _WorkWarmup) {
+      AcnetNcnn.instance?.ensureLoaded(
+        paramPath: message.paramPath,
+        binPath: message.binPath,
+      );
+      return;
+    }
     if (message is! _WorkRequest) return;
+    final job = message.job;
+    var rgba = job.rgba;
+    var width = job.width;
+    var height = job.height;
     try {
+      // Decoding happens here rather than on the main isolate: a 960x1450 page
+      // costs tens of milliseconds to decode and convert, and every one of them
+      // landed on the UI thread between two model runs.
+      if (job.encodedSource != null) {
+        _waitWhileUiBusy();
+        final decoded = img.decodeImage(job.encodedSource!);
+        if (decoded == null) {
+          replyTo.send(
+            _WorkReply.failed(message.id, 'Unsupported page image format'),
+          );
+          return;
+        }
+        width = decoded.width;
+        height = decoded.height;
+        rgba = decoded.getBytes(order: img.ChannelOrder.rgba);
+      }
+      if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+        replyTo.send(_WorkReply.failed(message.id, 'Page pixels are unusable'));
+        return;
+      }
+      final sourcePixels = width * height;
+      if (job.maxSourcePixels > 0 && sourcePixels > job.maxSourcePixels) {
+        replyTo.send(_WorkReply.skipped(message.id, width, height));
+        return;
+      }
+      final capWidth = job.capWidth;
+      if (capWidth > 0 && width >= capWidth) {
+        replyTo.send(_WorkReply.skipped(message.id, width, height));
+        return;
+      }
+      final doubleWidth = width * 2;
+      final doubleHeight = height * 2;
+      var outputCap = capWidth;
+      final doublePixels = doubleWidth * doubleHeight;
+      if (job.pixelBudget > 0 && doublePixels > job.pixelBudget) {
+        final ratio = math.sqrt(job.pixelBudget / doublePixels);
+        final budgeted = (doubleWidth * ratio).round();
+        if (outputCap <= 0 || budgeted < outputCap) outputCap = budgeted;
+      }
+      final maxOutputWidth = outputCap > 0 && doubleWidth > outputCap
+          ? outputCap
+          : null;
+      final scaledJob = job.withSource(rgba, width, height);
+
+      final ncnn = job.ncnnParamPath == null ? null : AcnetNcnn.instance;
+      if (ncnn != null &&
+          ncnn.ensureLoaded(
+            paramPath: job.ncnnParamPath!,
+            binPath: job.ncnnBinPath!,
+          )) {
+        // Logged from the worker isolate: the file sink is created per isolate,
+        // so the line still reaches logs.txt.
+        if (!ncnnReported) {
+          ncnnReported = true;
+          Log.info(
+            'AcnetNcnn',
+            'worker using ncnn (fused=${ncnn.usesGpuPipeline}, tilesize=${ncnn.tilesize})',
+          );
+        }
+        try {
+          _waitWhileUiBusy();
+          final result = ncnn.upscale(
+            rgba,
+            width,
+            height,
+            maxOutputWidth: maxOutputWidth,
+            onProgress: (done, total) {
+              if (total > 0) replyTo.send(_WorkProgress(message.id, done, total));
+            },
+          );
+          replyTo.send(
+            _WorkReply.done(
+              message.id,
+              result.rgba,
+              width,
+              height,
+              result.width,
+              result.height,
+            ),
+          );
+        } on AcnetException catch (e) {
+          replyTo.send(_WorkReply.failed(message.id, e.message));
+        }
+        return;
+      }
+
       if (core == null ||
-          core!.modelPath != message.job.modelPath ||
-          core!.executionProvider != message.job.executionProvider ||
-          core!.libraryPath != message.job.libraryPath) {
+          core!.modelPath != job.modelPath ||
+          core!.executionProvider != job.executionProvider ||
+          core!.libraryPath != job.libraryPath) {
         core?.close();
         core = AcnetCore(
-          message.job.modelPath,
-          executionProvider: message.job.executionProvider,
-          libraryPath: message.job.libraryPath,
+          job.modelPath,
+          executionProvider: job.executionProvider,
+          libraryPath: job.libraryPath,
         );
       }
       final active = core!;
       final result = active.upscale(
-        message.job,
+        scaledJob,
         onProgress: (done, total) {
-          replyTo.send(_WorkProgress(message.id, done, total));
+          if (total > 0) replyTo.send(_WorkProgress(message.id, done, total));
         },
       );
       if (result is AcnetResult) {
-        var rgba = result.rgba;
-        var width = result.width;
-        var height = result.height;
-        final maxWidth = message.maxOutputWidth;
-        if (maxWidth != null && maxWidth > 0 && width > maxWidth) {
-          final outH = (height * (maxWidth / width)).round();
-          rgba = _downscaleRgba(rgba, width, height, maxWidth, outH);
-          width = maxWidth;
-          height = outH;
+        var outRgba = result.rgba;
+        var outWidth = result.width;
+        var outHeight = result.height;
+        if (maxOutputWidth != null && outWidth > maxOutputWidth) {
+          final outH = (outHeight * (maxOutputWidth / outWidth)).round();
+          outRgba = _downscaleRgba(outRgba, outWidth, outHeight, maxOutputWidth, outH);
+          outWidth = maxOutputWidth;
+          outHeight = outH;
         }
-        final png = encodePngRgba(rgba, width, height);
-        replyTo.send(_WorkReply(message.id, png, null));
+        replyTo.send(
+          _WorkReply.done(
+            message.id,
+            outRgba,
+            width,
+            height,
+            outWidth,
+            outHeight,
+          ),
+        );
       } else if (result is AcnetFailure) {
-        replyTo.send(_WorkReply(message.id, null, result.message));
+        replyTo.send(_WorkReply.failed(message.id, result.message));
       } else {
-        replyTo.send(_WorkReply(message.id, null, 'Unknown failure'));
+        replyTo.send(_WorkReply.failed(message.id, 'Unknown failure'));
       }
-    } catch (e, s) {
-      replyTo.send(_WorkReply(message.id, null, 'Worker error: $e\n$s'));
+    } catch (e, st) {
+      replyTo.send(_WorkReply.failed(message.id, 'Worker error: $e\n$st'));
     }
   });
+}
+
+/// One finished worker request.
+class AcnetUpscaleResult {
+  const AcnetUpscaleResult({
+    required this.rgba,
+    required this.sourceWidth,
+    required this.sourceHeight,
+    required this.outputWidth,
+    required this.outputHeight,
+    required this.skipped,
+  });
+
+  /// Finished page pixels, straight RGBA (no PNG round trip).
+  final Uint8List? rgba;
+  final int sourceWidth;
+  final int sourceHeight;
+  final int outputWidth;
+  final int outputHeight;
+
+  /// True when the page was left alone (no [rgba]).
+  final bool skipped;
 }
 
 /// Encodes straight RGBA pixels as an 8-bit RGBA PNG.

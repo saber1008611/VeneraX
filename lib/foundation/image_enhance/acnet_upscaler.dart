@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -9,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_enhance/acnet_core.dart';
+import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
 import 'package:venera/foundation/log.dart';
 
 /// Where one reader page sits in the super-resolution pipeline.
@@ -279,9 +281,23 @@ class AcnetUpscaler {
   int upgradeStamp(String diskCacheKey) => _stamps[_keyOf(diskCacheKey)] ?? 0;
 
   /// Runs queued pages one at a time, highest priority (lowest page) first.
+  Timer? _interactionTimer;
+
+  void _startInteractionHeartbeat() {
+    _interactionTimer ??= Timer.periodic(const Duration(milliseconds: 400), (_) {
+      AcnetNcnn.instance?.touch();
+    });
+  }
+
+  void _stopInteractionHeartbeat() {
+    _interactionTimer?.cancel();
+    _interactionTimer = null;
+  }
+
   Future<void> _pump() async {
     if (_pumping) return;
     _pumping = true;
+    _startInteractionHeartbeat();
     try {
       while (_queue.isNotEmpty) {
         if (_paused) {
@@ -314,6 +330,7 @@ class AcnetUpscaler {
         }
       }
     } finally {
+      _stopInteractionHeartbeat();
       _pumping = false;
     }
   }
@@ -340,10 +357,38 @@ class AcnetUpscaler {
   /// The paused page simply shows the original image instead of waiting; its
   /// next load request (after scrolling ends) picks the cache back up.
   static bool get busy => _busy;
+
+  static Timer? _scrollIdleTimer;
+
+  /// Call on every scroll tick. Parks the model until the view has been still
+  /// for a moment: a fling sends no events of its own after the finger lifts,
+  /// so every tick re-arms the timer instead of waiting for a scroll-end event
+  /// that a fling never delivers.
+  /// Leaves the scroll gate immediately (reader closed while scrolling).
+  static void resumeAfterScroll() {
+    _scrollIdleTimer?.cancel();
+    _scrollIdleTimer = null;
+    busy = false;
+  }
+
+  static void notifyScrollActivity() {
+    AcnetNcnn.instance?.touch();
+    _scrollIdleTimer?.cancel();
+    busy = true;
+    _scrollIdleTimer = Timer(const Duration(milliseconds: 600), () {
+      _scrollIdleTimer = null;
+      busy = false;
+    });
+  }
   static bool _busy = false;
   static set busy(bool value) {
     if (_busy == value) return;
     _busy = value;
+    // The native Vulkan pass runs on the worker isolate, but its pause flag is
+    // process-wide memory, so flipping it here stops the GPU between tiles
+    // immediately instead of waiting for the page to finish.
+    AcnetNcnn.instance?.setUiBusy(value);
+    Log.info('AcnetUpscaler', value ? 'paused for scrolling' : 'resumed');
     if (!value) instance._flushPendingSwaps();
   }
 
@@ -382,6 +427,17 @@ class AcnetUpscaler {
 
   static String get _modelFile => '${App.dataPath}/models/$_fileName';
 
+  static const String _ncnnParamName = 'anime4k_acnet.param';
+  static const String _ncnnBinName = 'anime4k_acnet.bin';
+  static const String _ncnnParamAsset = 'assets/models/anime4k_acnet.param';
+  static const String _ncnnBinAsset = 'assets/models/anime4k_acnet.bin';
+
+  /// Set once the native Vulkan path has failed on this device so the session
+  /// stops paying for the attempt on every page.
+  bool _ncnnDisabled = false;
+  String? _ncnnParamPath;
+  String? _ncnnBinPath;
+
   static String get _cacheDir => '${App.cachePath}/acnet_upscale';
 
   /// Copies the bundled model out of the asset bundle on first use.
@@ -399,6 +455,10 @@ class AcnetUpscaler {
   Future<String?> _extractModel() async {
     final target = File(_modelFile);
     try {
+      // The ncnn pair lives next to the ONNX model and is used before either
+      // of them is read, so it must be extracted even when the ONNX file is
+      // already on disk from an earlier version.
+      await _extractNcnnModel();
       if (await target.exists() && await target.length() > 1024) {
         return _modelPath = target.path;
       }
@@ -424,6 +484,59 @@ class AcnetUpscaler {
     }
   }
 
+  /// Copies the ncnn param/bin pair next to the ONNX model. A failure is not
+  /// fatal: the caller simply keeps using ONNX Runtime.
+  Future<void> _extractNcnnModel() async {
+    if (AcnetNcnn.instance == null) return;
+    try {
+      final param = File('${App.dataPath}/models/$_ncnnParamName');
+      final bin = File('${App.dataPath}/models/$_ncnnBinName');
+      await _writeAsset(_ncnnParamAsset, param);
+      await _writeAsset(_ncnnBinAsset, bin);
+      _ncnnParamPath = param.path;
+      _ncnnBinPath = bin.path;
+      Log.info(
+        'AcnetUpscaler',
+        'ncnn model ready (vulkan ${AcnetNcnn.instance?.usesGpuPipeline == true ? 'fused' : 'no gpu'})',
+      );
+    } catch (e, st) {
+      Log.warning('AcnetUpscaler', 'Failed to extract ncnn model: $e\n$st');
+      _ncnnParamPath = null;
+      _ncnnBinPath = null;
+    }
+  }
+
+  Future<void> _writeAsset(String asset, File target) async {
+    if (await target.exists() && await target.length() > 256) return;
+    final data = await rootBundle.load(asset);
+    final bytes = data.buffer.asUint8List(
+      data.offsetInBytes,
+      data.lengthInBytes,
+    );
+    await target.parent.create(recursive: true);
+    final tmp = File('${target.path}.tmp');
+    await tmp.writeAsBytes(bytes, flush: true);
+    if (await target.exists()) await target.delete();
+    await tmp.rename(target.path);
+  }
+
+  /// True when this page should run on the native Vulkan pipeline.
+  bool get _useNcnn =>
+      !_ncnnDisabled &&
+      _ncnnParamPath != null &&
+      _ncnnBinPath != null &&
+      appdata.settings['readerAcnetUseVulkan'] != false;
+
+  /// Prepares the native Vulkan pipeline during idle time (see
+  /// [AcnetWorker.warmup]). Does nothing when the ONNX Runtime path is active.
+  Future<void> warmup() async {
+    final param = _ncnnParamPath;
+    final bin = _ncnnBinPath;
+    if (!_useNcnn || param == null || bin == null) return;
+    final worker = await _ensureWorker();
+    worker.warmup(paramPath: param, binPath: bin);
+  }
+
   Future<AcnetWorker> _ensureWorker() {
     final existing = _worker;
     if (existing != null) return Future.value(existing);
@@ -440,12 +553,16 @@ class AcnetUpscaler {
     _worker = null;
   }
 
-  /// Upscales one page and returns PNG bytes of the 2x image, or `null` when
-  /// the feature is off, the page is unsuitable, or anything goes wrong (the
-  /// reader then shows the original page).
+  /// Upscales one page and returns its pixels, or `null` when the feature is
+  /// off, the page is unsuitable, or anything goes wrong (the reader then shows
+  /// the original page).
+  ///
+  /// The pixels are kept in memory for the reader to draw directly: encoding a
+  /// PNG and decoding it again on the way to the GPU cost ~340 ms per page and
+  /// put a multi-megapixel decode in the middle of a scroll.
   ///
   /// [cacheKey] identifies the page; the reader passes its disk cache key.
-  Future<Uint8List?> upscalePage(
+  Future<AcnetPixels?> upscalePage(
     Uint8List bytes,
     String cacheKey, {
     int page = 0,
@@ -458,15 +575,19 @@ class AcnetUpscaler {
     if (modelPath == null) return null;
 
     final key = _keyOf(cacheKey);
+    // Already enhanced (or already given up on) this session: the reader has
+    // the pixels or the original, running the model again would only burn CPU.
+    if (_done.contains(key) || _failed.contains(key)) return null;
     final cacheFile = File('$_cacheDir/$key.png');
     try {
       if (await cacheFile.exists()) {
-        final bytes = await cacheFile.readAsBytes();
         if (!_done.contains(key)) {
           _done.add(key);
           _bump();
         }
-        return bytes;
+        // Already upscaled in an earlier session: the reader decodes the file
+        // itself, decoding it here just to hand it back would be wasted work.
+        return null;
       }
     } catch (_) {
       // A corrupt cache entry is simply regenerated below.
@@ -475,68 +596,99 @@ class AcnetUpscaler {
     if (!_inflight.add(key)) return null;
     final started = DateTime.now();
     try {
-      final source = await _decode(bytes);
-      if (source == null) {
-        _markFailed(key);
-        return null;
-      }
-      final pixels = source.width * source.height;
-      if (pixels > _maxPixels) {
-        if (!_warnedTooLarge) {
+    // Decoding stays here: `dart:ui` does it natively in ~25 ms, while a
+    // pure-Dart decoder in the worker measured 100 ms+ per page on desktop and
+    // more on a tablet, and that CPU competed with the frames being drawn.
+    // (The worker keeps an `encodedSource` path, but it is not used by default.)
+    final source = await _decode(bytes);
+    if (source == null) {
+      _markFailed(key);
+      return null;
+    }
+    final useGpu =
+        !_gpuDisabled && appdata.settings['readerAcnetUseGpu'] == true;
+    final usedNcnn = _useNcnn;
+    AcnetJob buildJob({
+      String? executionProvider,
+      String? libraryPath,
+      String? ncnnParam,
+      String? ncnnBin,
+    }) => AcnetJob(
+          modelPath: modelPath,
+          rgba: source.rgba,
+          width: source.width,
+          height: source.height,
+          executionProvider: executionProvider,
+          libraryPath: libraryPath,
+          ncnnParamPath: ncnnParam,
+          ncnnBinPath: ncnnBin,
+          capWidth: _outputWidthCap,
+          pixelBudget: _pixelBudget,
+          maxSourcePixels: _maxPixels,
+        );
+
+    final job = buildJob(
+      executionProvider: useGpu ? AcnetGpu.provider : null,
+      libraryPath: useGpu ? AcnetGpu.libraryPath : null,
+      ncnnParam: usedNcnn ? _ncnnParamPath : null,
+      ncnnBin: usedNcnn ? _ncnnBinPath : null,
+    );
+
+    void report(int done, int total) {
+      if (total <= 0) return;
+      final ratio = (done / total).clamp(0.0, 1.0);
+      _ratio[key] = ratio;
+      _activeProgress = ratio;
+      _bump();
+    }
+
+    final gpuProvider = job.executionProvider;
+    late AcnetUpscaleResult result;
+    try {
+      result = await _runJob(job, report);
+      if (result.skipped) {
+        if (!_warnedTooLarge &&
+            result.sourceWidth * result.sourceHeight > _maxPixels) {
           _warnedTooLarge = true;
           Log.warning(
             'AcnetUpscaler',
             'Pages above $_maxPixels pixels are left as-is '
-            '(saw ${source.width}x${source.height}).',
+            '(saw ${result.sourceWidth}x${result.sourceHeight}).',
           );
         }
         _markFailed(key);
         return null;
       }
-      final useGpu =
-          !_gpuDisabled && appdata.settings['readerAcnetUseGpu'] == true;
-      // Never build a bitmap bigger than the screen can show: on a phone-sized
-      // display that would be 2x the pixels for no visible gain.
-      final capWidth = _outputWidthCap;
-      if (capWidth > 0 && source.width >= capWidth) {
-        // Already at least as wide as the display: mark it handled (not done,
-        // so no stamp changes) and never queue it again.
-        _markFailed(key);
-        return null;
-      }
-      final doubleWidth = source.width * 2;
-      final maxOutputWidth =
-          capWidth > 0 && doubleWidth > capWidth ? capWidth : null;
-      final outWidth = maxOutputWidth ?? doubleWidth;
-      final outHeight =
-          (source.height * outWidth / source.width).round();
-      final job = AcnetJob(
-        modelPath: modelPath,
-        rgba: source.rgba,
-        width: source.width,
-        height: source.height,
-        executionProvider: useGpu ? AcnetGpu.provider : null,
-        libraryPath: useGpu ? AcnetGpu.libraryPath : null,
-      );
-
-      void report(int done, int total) {
-        if (total <= 0) return;
-        final ratio = (done / total).clamp(0.0, 1.0);
-        _ratio[key] = ratio;
-        _activeProgress = ratio;
-        _bump();
-      }
-
-      final gpuProvider = job.executionProvider;
-      late Uint8List png;
-      try {
-        png = await _runJob(job, report, maxOutputWidth: maxOutputWidth);
-      } on AcnetException catch (e) {
-        if (gpuProvider == null) {
-          Log.error('AcnetUpscaler', e.message);
+    } on AcnetException catch (e) {
+      if (usedNcnn) {
+        // The Vulkan pipeline is the fast path but some drivers reject the
+        // model outright; drop to ONNX Runtime for the rest of the session
+        // instead of failing every page.
+        Log.warning(
+          'AcnetUpscaler',
+          'ncnn/Vulkan failed (${e.message}); falling back to ONNX Runtime.',
+        );
+        _ncnnDisabled = true;
+        final ortJob = buildJob(
+          executionProvider: useGpu ? AcnetGpu.provider : null,
+          libraryPath: useGpu ? AcnetGpu.libraryPath : null,
+        );
+        try {
+          result = await _runJob(ortJob, report);
+          if (result.skipped) {
+            _markFailed(key);
+            return null;
+          }
+        } on AcnetException catch (e2) {
+          Log.error('AcnetUpscaler', e2.message);
           _markFailed(key);
           return null;
         }
+      } else if (gpuProvider == null) {
+        Log.error('AcnetUpscaler', e.message);
+        _markFailed(key);
+        return null;
+      } else {
         // Some drivers (Mali/Immortalis in particular) accept the GPU provider
         // but then fail every inference. Retry this page on the CPU session and
         // keep the feature on the CPU for the rest of the session.
@@ -547,42 +699,51 @@ class AcnetUpscaler {
         );
         _gpuDisabled = true;
         _dropWorker();
-        final cpuJob = AcnetJob(
-          modelPath: modelPath,
-          rgba: source.rgba,
-          width: source.width,
-          height: source.height,
-        );
+        final cpuJob = buildJob();
         try {
-          png = await _runJob(cpuJob, report, maxOutputWidth: maxOutputWidth);
+          result = await _runJob(cpuJob, report);
+          if (result.skipped) {
+            _markFailed(key);
+            return null;
+          }
         } on AcnetException catch (e2) {
           Log.error('AcnetUpscaler', e2.message);
           _markFailed(key);
           return null;
         }
       }
-      await _writeCache(cacheFile, png);
-      _done.add(key);
-      _stamps[key] = (_stamps[key] ?? 0) + 1;
-      if (_paused) {
-        _swapPending = true;
-      } else if (page == _currentPage) {
-        // Only the page on screen is worth swapping right away. Handing the
-        // reader a new provider for an off-screen page would decode and upload
-        // a multi-megapixel bitmap for something nobody can see; those pages
-        // pick the sharp copy up whenever they are built again.
-        upgraded.value = upgraded.value + 1;
-      }
-      _ratio.remove(key);
-      _bump();
-      Log.info(
-        'AcnetUpscaler',
-        'Upscaled ${source.width}x${source.height} -> '
-        '${outWidth}x$outHeight in '
-        '${DateTime.now().difference(started).inMilliseconds} ms '
-        '(${png.lengthInBytes ~/ 1024} KB)',
-      );
-      return png;
+    }
+    final pixels = AcnetPixels(
+      result.rgba!,
+      result.outputWidth,
+      result.outputHeight,
+    );
+    _rememberPixels(key, pixels);
+    // Persisting is off the critical path: the PNG only has to exist before the
+    // next app launch, so it is encoded on its own isolate while the reader is
+    // already drawing the pixels above.
+    unawaited(_writeCachePng(cacheFile, pixels));
+    _done.add(key);
+    _stamps[key] = (_stamps[key] ?? 0) + 1;
+    if (_paused) {
+      _swapPending = true;
+    } else if (page == _currentPage) {
+      // Only the page on screen is worth swapping right away. Handing the
+      // reader a new provider for an off-screen page would decode and upload
+      // a multi-megapixel bitmap for something nobody can see; those pages
+      // pick the sharp copy up whenever they are built again.
+      upgraded.value = upgraded.value + 1;
+    }
+    _ratio.remove(key);
+    _bump();
+    Log.info(
+      'AcnetUpscaler',
+      'Upscaled ${result.sourceWidth}x${result.sourceHeight} -> '
+      '${result.outputWidth}x${result.outputHeight} in '
+      '${DateTime.now().difference(started).inMilliseconds} ms '
+      '(${pixels.rgba.lengthInBytes ~/ 1024} KB)',
+    );
+    return pixels;
     } catch (e, s) {
       Log.error('AcnetUpscaler', 'Upscale failed: $e', s);
       _markFailed(key);
@@ -590,6 +751,42 @@ class AcnetUpscaler {
     } finally {
       _inflight.remove(key);
     }
+  }
+
+  Future<void> _writeCachePng(File file, AcnetPixels pixels) async {
+    try {
+      final rgba = pixels.rgba;
+      final width = pixels.width;
+      final height = pixels.height;
+      final png = await Isolate.run(
+        () => encodePngRgba(rgba, width, height),
+        debugName: 'acnet-png-encode',
+      );
+      await _writeCache(file, png);
+    } catch (e) {
+      Log.warning('AcnetUpscaler', 'Could not persist enhanced page: $e');
+    }
+  }
+
+  /// Enhanced pages kept in memory so the reader can draw them without a PNG
+  /// round trip.
+  final Map<String, AcnetPixels> _pixels = <String, AcnetPixels>{};
+  final List<String> _pixelOrder = <String>[];
+  static const int _pixelCacheSize = 6;
+
+  /// Pixels of an enhanced page, if it is still in memory.
+  AcnetPixels? peekPixels(String diskCacheKey) =>
+      _pixels[_keyOf(diskCacheKey)];
+
+  void _rememberPixels(String key, AcnetPixels pixels) {
+    if (_pixels.containsKey(key)) {
+      _pixelOrder.remove(key);
+    } else if (_pixelOrder.length >= _pixelCacheSize) {
+      final evicted = _pixelOrder.removeAt(0);
+      _pixels.remove(evicted);
+    }
+    _pixels[key] = pixels;
+    _pixelOrder.add(key);
   }
 
   void _markFailed(String key) {
@@ -600,27 +797,51 @@ class AcnetUpscaler {
 
   /// Runs one job on the shared worker, replacing the worker once if it died so
   /// a single bad page cannot disable the feature for the rest of the session.
-  Future<Uint8List> _runJob(
+  Future<AcnetUpscaleResult> _runJob(
     AcnetJob job,
-    void Function(int done, int total) report, {
-    int? maxOutputWidth,
-  }) async {
+    void Function(int done, int total) report,
+  ) async {
     try {
       final worker = await _ensureWorker();
-      return await worker.upscalePng(
-        job,
-        onProgress: report,
-        maxOutputWidth: maxOutputWidth,
-      );
+      return await worker.upscale(job, onProgress: report);
     } on AcnetException catch (e) {
       Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
       _dropWorker();
       final worker = await _ensureWorker();
-      return worker.upscalePng(
-        job,
-        onProgress: report,
-        maxOutputWidth: maxOutputWidth,
-      );
+      return worker.upscale(job, onProgress: report);
+    }
+  }
+
+  /// Pixels the enhanced page may have.
+  ///
+  /// Measured on the tablet (1840x2944 @144Hz): scrolling a chapter whose
+  /// enhanced pages were already on disk cost 3.6% of frames, while the same
+  /// chapter at original size cost 0.3%. Nearly all of that gap is bytes moved
+  /// per page: a 3.7 MP enhanced page decodes to 14.6 MB of RGBA versus 5.5 MB
+  /// for the 960x1450 source, and every page scrolled into view then pays the
+  /// decode plus a texture upload. Capping at 2.4 MP drops that by a third and
+  /// still resolves noticeably more detail than the source page (1260 px wide
+  /// against the 960 px original, drawn on a 1840 px wide panel).
+  static const int _decodePixelBudget = 2400 * 1000;
+
+  /// Pixel budget for the enhanced page, chosen by the reader setting.
+  ///
+  /// Everything above 2.4 MP is texture the panel can barely show (it is 1840 px
+  /// wide) but every extra pixel is decoded and uploaded again each time the
+  /// page scrolls into view, which is what made fast scrolling stutter.
+  int get _pixelBudget {
+    switch (appdata.settings['readerAcnetQuality']) {
+      case 'lite':
+        // Barely more pixels than the 960-wide source, so the texture upload
+        // stays close to the raw page - the smoothest setting on a 144 Hz
+        // tablet, at the cost of most of the extra detail.
+        return 1800 * 1000;
+      case 'balanced':
+        return 3000 * 1000;
+      case 'sharp':
+        return 3700 * 1000; // the 4.2.38 setting: max detail, max jank
+      default:
+        return _decodePixelBudget;
     }
   }
 
@@ -800,4 +1021,15 @@ class AcnetUpscaleRequest {
   int priority;
 
   final int sequence;
+}
+
+/// One enhanced page, straight from the model.
+class AcnetPixels {
+  const AcnetPixels(this.rgba, this.width, this.height);
+
+  final Uint8List rgba;
+  final int width;
+  final int height;
+
+  int get pixelCount => width * height;
 }

@@ -1266,6 +1266,36 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   widget.onChanged?.call("enableReaderAcnetUpscale");
                 },
               ),
+              if (appdata.settings['enableReaderAcnetUpscale'] == true &&
+                  App.isAndroid)
+                _SwitchSetting(
+                  title: "使用 Vulkan 超分".tl,
+                  subtitle:
+                      "在手机 GPU 上跑同一个模型，CPU 完全不参与像素处理；驱动不支持时自动回落到上面的方式"
+                          .tl,
+                  settingKey: "readerAcnetUseVulkan",
+                  onChanged: () {
+                    setState(() {});
+                    widget.onChanged?.call("readerAcnetUseVulkan");
+                  },
+                ),
+              if (appdata.settings['enableReaderAcnetUpscale'] == true)
+                SelectSetting(
+                  title: "超分画质".tl,
+                  settingKey: "readerAcnetQuality",
+                  optionTranslation: {
+                    "lite": "极速（约 1.8 MP）".tl,
+                    "standard": "流畅（约 2.4 MP）".tl,
+                    "balanced": "平衡（约 3.0 MP）".tl,
+                    "sharp": "清晰（约 3.7 MP）".tl,
+                  },
+                  help:
+                      "决定超分后那页有多少像素。像素越多越锐利，但滚动时每页要多解码、多上传一份纹理，划动就容易掉帧：实测平板 144Hz 上 2.4 MP 掉帧 1.3%、3.7 MP 掉帧 4.7%。"
+                          .tl,
+                  onChanged: () {
+                    widget.onChanged?.call("readerAcnetQuality");
+                  },
+                ),
               if (appdata.settings['enableReaderAcnetUpscale'] == true)
                 _SwitchSetting(
                   title: "使用 GPU 超分（实验）".tl,

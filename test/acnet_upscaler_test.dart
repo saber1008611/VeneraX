@@ -67,19 +67,25 @@ void main() {
 
     appdata.settings['enableReaderAcnetUpscale'] = true;
     final upscaled = await AcnetUpscaler.instance.upscalePage(pageBytes, 'k1');
-    expect(upscaled, isNotNull, reason: 'upscaling returned no bytes');
+    expect(upscaled, isNotNull, reason: 'upscaling returned no pixels');
+    expect(upscaled!.width, w * 2);
+    expect(upscaled.height, h * 2);
+    expect(upscaled.rgba.length, w * 2 * h * 2 * 4);
 
-    final codec = await ui.instantiateImageCodec(upscaled!);
-    final frame = await codec.getNextFrame();
-    expect(frame.image.width, w * 2);
-    expect(frame.image.height, h * 2);
-    frame.image.dispose();
-    codec.dispose();
+    // The pixels stay in memory for the reader to draw directly (no PNG round
+    // trip), and the page counts as done so it is never queued again.
+    final inMemory = AcnetUpscaler.instance.peekPixels('k1');
+    expect(inMemory, isNotNull);
+    expect(AcnetUpscaler.instance.upgradeStamp('k1'), greaterThan(0));
 
-    // Second call is served from the cache, so it returns the same bytes.
-    final cached = await AcnetUpscaler.instance.upscalePage(pageBytes, 'k1');
-    expect(cached, isNotNull);
-    expect(cached!.length, upscaled.length);
+    // A second request is a no-op: the page is already enhanced.
+    expect(await AcnetUpscaler.instance.upscalePage(pageBytes, 'k1'), isNull);
+
+    // Persisting to disk happens on its own isolate so it never delays drawing.
+    for (var i = 0; i < 100; i++) {
+      if (await AcnetUpscaler.instance.cacheSize() > 0) break;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
     expect(await AcnetUpscaler.instance.cacheSize(), greaterThan(0));
 
     await AcnetUpscaler.instance.clearCache();

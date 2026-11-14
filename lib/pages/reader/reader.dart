@@ -331,6 +331,48 @@ class _ReaderState extends State<Reader>
   bool _appIsForeground = true;
   bool _readingStatisticsChanged = false;
 
+  // TEMPORARY: frame timing probe. Logs one line per ~90 frames so the real
+  // jank can be read from logs.txt instead of guessing from a manual
+  // `dumpsys gfxinfo` snapshot that may not cover the reported session.
+  final List<FrameTiming> _frameTimings = [];
+  int _loggedJanky = 0;
+
+  void _reportFrameTimings(List<FrameTiming> timings) {
+    _frameTimings.addAll(timings);
+    if (_frameTimings.length < 90) return;
+    final total = <int>[];
+    final build = <int>[];
+    final raster = <int>[];
+    var janky = 0;
+    var missed = 0;
+    for (final t in _frameTimings) {
+      final ms = t.totalSpan.inMicroseconds / 1000;
+      total.add(ms.round());
+      if (ms > 16) janky++;
+      // Same criterion as the platform's "Janky frames (legacy)" counter: the
+      // frame took longer than one refresh interval, so it missed its vsync.
+      // 1000/144 = 6.94 ms on the tablet.
+      if (ms > 1000 / 144) missed++;
+      build.add((t.buildDuration.inMicroseconds / 1000).round());
+      raster.add((t.rasterDuration.inMicroseconds / 1000).round());
+    }
+    total.sort();
+    build.sort();
+    raster.sort();
+    int p(List<int> v, double f) =>
+        v[(v.length * f).clamp(0, v.length - 1).toInt()];
+    _loggedJanky += janky;
+    Log.info(
+      'ReaderFrames',
+      'frames=${total.length} janky=$janky missed=$missed '
+      'totalJanky=$_loggedJanky '
+      'p50=${p(total, 0.5)} p90=${p(total, 0.9)} p99=${p(total, 0.99)} '
+      'build90=${p(build, 0.9)} raster90=${p(raster, 0.9)} '
+      'paused=${AcnetUpscaler.busy}',
+    );
+    _frameTimings.clear();
+  }
+
   @override
   void initState() {
     WidgetsBinding.instance.addObserver(this);
@@ -338,6 +380,13 @@ class _ReaderState extends State<Reader>
     // copy through the provider key (see ReaderImageProvider.enhanceStamp).
     AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);
     AcnetUpscaler.instance.resetSession();
+    SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
+    // The first native-GPU page costs a one-off device setup, so ask for it
+    // while the chapter list is still arriving rather than letting it stall
+    // whichever page happens to be on screen.
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (mounted) AcnetUpscaler.instance.warmup();
+    });
     _appIsForeground =
         WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -447,7 +496,17 @@ class _ReaderState extends State<Reader>
     int maxImageCacheSize;
     var availableRAM = await MemoryInfo.getFreePhysicalMemorySize();
     if (availableRAM == null) return;
-    if (availableRAM < 1 << 30) {
+    if (AcnetUpscaler.instance.isEnabled) {
+      // Super resolution roughly triples the pixels of every page, and the
+      // enhanced page is a different image (different cache key) than the raw
+      // one. With the default budget the cache only holds ~20 enhanced pages,
+      // so scrolling back over a few pages re-decodes and re-uploads 15 MB
+      // bitmaps while the frame is being rasterized - that shows up as jank
+      // exactly when scrolling. Give the cache room to keep a chapter's worth
+      // of enhanced pages decoded.
+      final budget = (availableRAM * 0.22).round();
+      maxImageCacheSize = budget.clamp(300 << 20, 640 << 20);
+    } else if (availableRAM < 1 << 30) {
       maxImageCacheSize = 100 << 20;
     } else if (availableRAM < 2 << 30) {
       maxImageCacheSize = 200 << 20;
@@ -470,6 +529,7 @@ class _ReaderState extends State<Reader>
 
   @override
   void dispose() {
+    SchedulerBinding.instance.removeTimingsCallback(_reportFrameTimings);
     AcnetUpscaler.instance.upgraded.removeListener(_onPageEnhanced);
     _stopReadingTimer();
     App.rootRouteObserver.unsubscribe(this);

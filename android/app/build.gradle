@@ -25,6 +25,18 @@ if (flutterVersionName == null) {
     flutterVersionName = "1.0"
 }
 
+// ncnn Android Vulkan SDK for the Anime4K ACNet upscaler. Keep the SDK itself
+// out of the repository (it is ~50 MB); publish the path through
+// android/local.properties as ncnn.sdk.dir=... or the NCNN_SDK_DIR env var.
+def ncnnSdkDir = localProperties.getProperty("ncnn.sdk.dir")
+if (ncnnSdkDir == null || ncnnSdkDir.trim().isEmpty()) {
+    ncnnSdkDir = System.getenv("NCNN_SDK_DIR")
+}
+if (ncnnSdkDir == null || ncnnSdkDir.trim().isEmpty()) {
+    ncnnSdkDir = "G:/code/venera/_deps_plus/ncnn-20260113-android-vulkan"
+}
+ncnnSdkDir = ncnnSdkDir.replace('\\', '/')
+
 def keystorePropertiesFile = rootProject.file("key.properties")
 def keystoreProperties = new Properties()
 if (!keystorePropertiesFile.exists()) {
@@ -62,6 +74,13 @@ android {
         }
     }
 
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -93,6 +112,12 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutterVersionCode.toInteger()
         versionName = flutterVersionName
+        externalNativeBuild {
+            cmake {
+                arguments "-DNCNN_SDK_DIR=" + ncnnSdkDir
+                cppFlags "-fexceptions -frtti"
+            }
+        }
     }
 
     buildTypes {
