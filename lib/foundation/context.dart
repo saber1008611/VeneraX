@@ -14,9 +14,12 @@ extension Navigation on BuildContext {
     return Navigator.of(this).canPop();
   }
 
-  Future<T?> to<T>(Widget Function() builder,) {
+  Future<T?> to<T>(
+    Widget Function() builder, {
+    bool keepsShellBar = false,
+  }) {
     return Navigator.of(this).push<T>(AppPageRoute(
-        builder: (context) => builder()));
+        builder: (context) => builder(), keepsShellBar: keepsShellBar));
   }
 
   Future<void> toReplacement<T>(Widget Function() builder) {

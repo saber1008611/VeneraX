@@ -1,8 +1,8 @@
-name: venera
+﻿name: venera
 description: "A comic app."
 publish_to: 'none'
 
-version: 4.1.6+273
+version: 4.2.8+285
 
 environment:
   sdk: '>=3.12.0 <4.0.0'
@@ -181,8 +181,8 @@ flutter_to_arch:
     - webkit2gtk-4.1
     - libayatana-appindicator
 
-# 鏈湴鏋勫缓鐢細git 渚濊禆鎸?pin 鐨?commit 鐢?codeload zip 棰勫彇鍒?_deps_plus锛?
-# 閬垮厤 pub 鐩存帴 git clone锛堢綉缁滀笉绋虫椂浼?early EOF锛夈€?
+# 閺堫剙婀撮弸鍕紦閻㈩煉绱癵it 娓氭繆绂嗛幐?pin 閻?commit 閻?codeload zip 妫板嫬褰囬崚?_deps_plus閿?
+# 闁灝鍘?pub 閻╁瓨甯?git clone閿涘牏缍夌紒婊€绗夌粙铏娴?early EOF閿涘鈧?
 dependency_overrides:
   flutter_qjs:
     path: G:/code/venera/_deps_plus/flutter_qjs

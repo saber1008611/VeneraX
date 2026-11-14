@@ -75,6 +75,8 @@ void main() {
         this['jmTemp'] = null;
         this['jmTemp2'] = null;
         this['jmTemp3'] = null;
+        this['jmLegacyCover'] = null;
+        this['jmHealthyCover'] = null;
       """);
       await Future<void>.delayed(const Duration(milliseconds: 100));
       JsEngine().dispose();
@@ -193,6 +195,37 @@ void main() {
     // 本机到 public.komiic.com（Cloudflare）会被重置，官方线路 komiic.cc 上
     // 同一个子域是可用的，所以封面要跟着线路走。
     expect(comic['cover'], 'https://public.komiic.cc/comics/a/cover.webp');
+  });
+
+  test('jm repairs cover keys recorded before the imageUrl fix', () {
+    _mount('jm.js', 'JM', 'jmLegacyCover');
+
+    // 旧版本把静态字段写成 this.imageUrl，历史记录里因此存下了
+    // "undefined/media/albums/<id>_3x4.jpg"。这种 key 请求不出去，每次刷新
+    // 日志都会刷一行「缩略图地址无法直接请求」。钩子应当就地修好它。
+    final config = JsEngine().runCode("""
+      this['jmLegacyCover'].comic.onThumbnailLoad(
+        'undefined/media/albums/356488_3x4.jpg', '356488')
+    """);
+
+    expect(config, isA<Map>());
+    final url = config['url'] as String;
+    expect(url, startsWith('https://'));
+    expect(url, contains('/media/albums/356488_3x4.jpg'));
+    expect(url, isNot(contains('undefined')));
+  });
+
+  test('jm leaves healthy cover keys untouched', () {
+    _mount('jm.js', 'JM', 'jmHealthyCover');
+
+    const healthy = 'https://cdn-msp.jmapinodeudzn.net/media/albums/1_3x4.jpg';
+    final config = JsEngine().runCode(
+      "this['jmHealthyCover'].comic.onThumbnailLoad('$healthy', '1')",
+    );
+
+    expect(config, isA<Map>());
+    // 没有需要修复的内容时不要额外覆盖 url，否则会把线路改写逻辑架空。
+    expect(config['url'], anyOf(isNull, healthy));
   });
 
   test('every filtered source exposes exactly one explore page', () {

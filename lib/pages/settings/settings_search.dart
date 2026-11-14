@@ -45,7 +45,6 @@ class _SettingsSearchEntry {
     'Bottom edge tap' ||
     'Left edge tap' ||
     'Right edge tap' => 'Page turn mode',
-    'Image width (% of screen height)' => 'Limit image width',
     'Show Comments at Chapter End' => 'Show Chapter Comments',
     'Sharpen strength' ||
     'Clarity' ||
@@ -120,8 +119,6 @@ class _SettingsSearchEntry {
         return 'Favorites settings';
       }
       if (const [
-        'Limit image width',
-        'Image width (% of screen height)',
         'Custom Image Processing',
         'Image enhancement',
         'Sharpen strength',
@@ -390,8 +387,6 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   ),
   _SettingsSearchEntry("Also collect chapter cover when collecting image", 1),
   _SettingsSearchEntry("Quick collect image", 1),
-  _SettingsSearchEntry("Limit image width", 1),
-  _SettingsSearchEntry('Image width (% of screen height)', 1),
   _SettingsSearchEntry(
     "Custom Image Processing",
     1,

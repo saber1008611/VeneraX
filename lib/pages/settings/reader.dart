@@ -780,15 +780,12 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                       : null,
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
-              if ((_effectiveSetting('readerMode') as String?)?.startsWith(
-                    'continuous',
-                  ) ??
-                  false)
+              if ((_effectiveSetting('readerMode') as String?) != null)
                 _SliderSetting(
-                  title: "合并双页的图片大小".tl,
+                  title: "图片缩放".tl,
                   description:
-                      "只影响「合并双页」：100% 正好填满一栏；调小后两页并排的一条会变窄居中，"
-                              "调大后整条按比例放大（超出屏幕的部分会被裁掉）。"
+                      "所有阅读模式下图片的显示大小：100% 正好填满屏幕；调小后图片居中留边，"
+                              "调大后按比例放大（超出屏幕的部分会被裁掉）。"
                           .tl,
                   settingsIndex: "mergeDoublePageSize",
                   interval: 5,
@@ -1194,36 +1191,6 @@ class _ReaderSettingsState extends State<ReaderSettings> {
             icon: Icons.auto_fix_high,
             subtitle: 'Image size, clarity and custom processing',
             children: [
-              _SwitchSetting(
-                title: 'Limit image width'.tl,
-                subtitle: 'When using Continuous(Top to Bottom) mode'.tl,
-                settingKey: 'limitImageWidth',
-                onChanged: () {
-                  setState(() {});
-                  widget.onChanged?.call('limitImageWidth');
-                },
-                comicId: isEnabledSpecificSettings ? widget.comicId : null,
-                comicSource: isEnabledSpecificSettings
-                    ? widget.comicSource
-                    : null,
-                useDeviceSettings: useDeviceSpecificSettings,
-              ),
-              if (_effectiveSetting('limitImageWidth') == true)
-                _SliderSetting(
-                  title: "Image width (% of screen height)".tl,
-                  settingsIndex: 'imageWidthPercent',
-                  interval: 5,
-                  min: 40,
-                  max: 150,
-                  onChanged: () {
-                    widget.onChanged?.call('imageWidthPercent');
-                  },
-                  comicId: isEnabledSpecificSettings ? widget.comicId : null,
-                  comicSource: isEnabledSpecificSettings
-                      ? widget.comicSource
-                      : null,
-                  useDeviceSettings: useDeviceSpecificSettings,
-                ),
               _CallbackSetting(
                 title: "Custom Image Processing".tl,
                 callback: () => context.to(() => _CustomImageProcessing()),

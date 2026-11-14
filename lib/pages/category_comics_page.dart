@@ -36,6 +36,34 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
   void Function()? _enterSelection;
   bool _selecting = false;
 
+  /// Page chip state (same handling as the explore page: seamless scrolling,
+  /// no Back/Next bar).
+  final ComicListPagination _pagination = ComicListPagination();
+
+  /// The shell's bar is kept visible on this pushed route so the chip sits on
+  /// the bar's row, exactly like the explore pane.
+  NaviPaneState? _naviPane;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _naviPane = NaviPane.maybeOf(context);
+    _registerChip();
+  }
+
+  void _registerChip() {
+    _naviPane?.takeFloatingContent(
+      owner: this,
+      leading: ComicPageChip(pagination: _pagination),
+    );
+  }
+
+  @override
+  void dispose() {
+    _naviPane?.clearFloatingContent(this);
+    super.dispose();
+  }
+
   void findData() {
     for (final source in ComicSource.all()) {
       if (source.categoryData?.key == widget.categoryKey) {
@@ -131,6 +159,9 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
       body = ComicList(
         key: Key(widget.category + optionsValue.toString()),
         enableSelection: true,
+        forceContinuous: true,
+        showPageSelector: false,
+        pagination: _pagination,
         selectionHandlerCallback: (fn) => _enterSelection = fn,
         onSelectionStateChanged: (s) => setState(() => _selecting = s),
         errorLeading: buildOptions().paddingTop(topPadding),
@@ -138,6 +169,9 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
         scrollbarTopPadding: topPadding,
         loadPage: (i) =>
             data.load(widget.category, widget.param, optionsValue, i),
+        trailingSliver: SliverToBoxAdapter(
+          child: SizedBox(height: 16 + MediaQuery.of(context).padding.bottom),
+        ),
       );
     }
 

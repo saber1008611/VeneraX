@@ -40,13 +40,19 @@ class _MainPageState extends State<MainPage> {
     _navigatorKey = GlobalKey();
     App.mainNavigatorKey = _navigatorKey;
     index = int.tryParse(appdata.settings['initialPage'].toString()) ?? 0;
+    if (index >= 5) index = 0;
     super.initState();
   }
 
+  /// Search and settings are pane pages (MHW-shell style): switching panes
+  /// never pushes a route, so the quick nav bar always stays consistent and
+  /// there is no "page hidden under a pushed route" problem to work around.
   final _pages = [
     const HomePage(),
     const FavoritesPage(key: PageStorageKey('favorites')),
     const ExplorePage(key: PageStorageKey('explore')),
+    const SearchPage(key: PageStorageKey('search')),
+    const SettingsPage(key: PageStorageKey('settings')),
   ];
 
   var index = 0;
@@ -73,29 +79,24 @@ class _MainPageState extends State<MainPage> {
           icon: Icons.explore_outlined,
           activeIcon: Icons.explore,
         ),
+        PaneItemEntry(
+          label: 'Search'.tl,
+          // search_outlined is too thin to read at 35px; use the filled glyph
+          // for both states so the icon is always clearly visible.
+          icon: Icons.search,
+          activeIcon: Icons.search,
+        ),
+        PaneItemEntry(
+          label: 'Settings'.tl,
+          icon: Icons.settings_outlined,
+          activeIcon: Icons.settings,
+        ),
       ],
       onPageChanged: (i) {
         setState(() {
           index = i;
         });
       },
-      paneActions: [
-        if (index != 0)
-          PaneActionEntry(
-            icon: Icons.search,
-            label: "Search".tl,
-            onTap: () {
-              to(() => const SearchPage(), preventDuplicate: true);
-            },
-          ),
-        PaneActionEntry(
-          icon: Icons.settings,
-          label: "Settings".tl,
-          onTap: () {
-            to(() => const SettingsPage(), preventDuplicate: true);
-          },
-        ),
-      ],
       pageBuilder: (index) {
         return _pages[index];
       },

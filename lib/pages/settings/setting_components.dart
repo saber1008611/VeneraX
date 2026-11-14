@@ -446,6 +446,7 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
                 );
               } else {
                 appdata.settings[widget.settingKey] = value;
+                _markSettingTouched(widget.settingKey);
               }
             });
             appdata.saveData();
@@ -454,6 +455,17 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
         });
       },
     );
+  }
+
+  /// Records that the user explicitly chose this setting. Settings with a
+  /// touched marker keep their value across default changes (e.g. the mobile
+  /// comicDisplayMode default), while untouched installs adopt the new default.
+  void _markSettingTouched(String key) {
+    var touched = List<String>.from(appdata.settings['touchedSettings'] ?? []);
+    if (!touched.contains(key)) {
+      touched.add(key);
+      appdata.settings['touchedSettings'] = touched;
+    }
   }
 }
 

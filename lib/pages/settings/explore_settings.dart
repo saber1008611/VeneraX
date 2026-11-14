@@ -29,14 +29,6 @@ class _ExploreSettingsState extends State<ExploreSettings> {
           title: 'Browsing',
           common: true,
           children: [
-            SelectSetting(
-              title: "Display mode of comic tile".tl,
-              settingKey: "comicDisplayMode",
-              optionTranslation: {
-                "detailed": "Detailed".tl,
-                "brief": "Brief".tl,
-              },
-            ),
             _SliderSetting(
               title: "Size of comic tile".tl,
               settingsIndex: "comicTileScale",

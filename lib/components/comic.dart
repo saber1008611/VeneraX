@@ -180,18 +180,6 @@ class ComicTile extends StatelessWidget {
   static final _chapterProgressLoads =
       <String, Future<ComicChapterProgressInfo>>{};
 
-  /// Badge text for the tile. A collection gets its own label instead of a
-  /// source name (its members may come from several sources), so it is
-  /// recognisable in a list without opening it. An explicit [badge] from the
-  /// host still wins.
-  String? get _effectiveBadge {
-    if (badge != null) return badge;
-    if (ComicCollectionStore.isCollectionSourceKey(comic.sourceKey)) {
-      return 'Collection'.tl;
-    }
-    return null;
-  }
-
   bool get _isCollection =>
       ComicCollectionStore.isCollectionSourceKey(comic.sourceKey);
 
@@ -452,8 +440,6 @@ class ComicTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    var type = appdata.settings['comicDisplayMode'];
-
     final comicType = ComicType.fromKey(comic.sourceKey);
     var isFavorite = appdata.settings['showFavoriteStatusOnTile']
         ? LocalFavoritesManager().isExist(comic.id, comicType)
@@ -462,7 +448,7 @@ class ComicTile extends StatelessWidget {
         ? ReadLaterManager().isExist(comic.id, comicType)
         : false;
     final showHistoryOnTile = appdata.settings['showHistoryStatusOnTile'];
-    final history = showHistoryOnTile || type == 'detailed'
+    final history = showHistoryOnTile
         ? HistoryManager().find(comic.id, comicType)
         : null;
     final tileHistory = showHistoryOnTile ? history : null;
@@ -474,9 +460,9 @@ class ComicTile extends StatelessWidget {
       tileHistory!.page = 1;
     }
 
-    Widget child = type == 'detailed'
-        ? _buildDetailedMode(context, history, tileHistory, chapterProgress)
-        : _buildBriefMode(context, tileHistory, chapterProgress);
+    // Only the grid (brief) card exists: the wide horizontal row layout and its
+    // setting were removed.
+    Widget child = _buildBriefMode(context, tileHistory, chapterProgress);
 
     if (!isFavorite && !isReadLater && tileHistory == null) {
       return child;
@@ -486,7 +472,7 @@ class ComicTile extends StatelessWidget {
       children: [
         Positioned.fill(child: child),
         Positioned(
-          left: type == 'detailed' ? 16 : 6,
+          left: 6,
           top: 8,
           child: Container(
             height: 24,
@@ -537,15 +523,6 @@ class ComicTile extends StatelessWidget {
     );
   }
 
-  Widget _menuButton(BuildContext context) {
-    return IconButton(
-      tooltip: 'Actions'.tl,
-      icon: const Icon(Icons.more_horiz),
-      iconSize: 20,
-      onPressed: () => onLongPress(context),
-      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-    );
-  }
 
   Widget _buildEpisodeBadge(
     BuildContext context,
@@ -696,130 +673,6 @@ class ComicTile extends StatelessWidget {
       fit: BoxFit.cover,
       width: double.infinity,
       height: double.infinity,
-    );
-  }
-
-  Widget _buildDetailedMode(
-    BuildContext context,
-    History? history,
-    History? tileHistory,
-    ComicChapterProgressInfo chapterProgress,
-  ) {
-    return LayoutBuilder(
-      builder: (context, constrains) {
-        final height = math.max(0.0, constrains.maxHeight - 28);
-        final coverWidth = height * 0.68;
-        final displayInfo = const ComicStateRepository().displayInfoFor(
-          comic,
-          badge: _effectiveBadge,
-        );
-
-        Widget image = Container(
-          width: coverWidth,
-          height: double.infinity,
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.secondaryContainer,
-            borderRadius: BorderRadius.circular(8),
-            boxShadow: [
-              BoxShadow(
-                color: context.colorScheme.outlineVariant,
-                blurRadius: 1,
-                offset: const Offset(0, 1),
-              ),
-            ],
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Stack(
-            children: [
-              Positioned.fill(child: buildImage(context)),
-              Positioned(
-                left: 2,
-                bottom: 2,
-                child: _buildEpisodeBadge(
-                  context,
-                  tileHistory == null
-                      ? const ComicChapterProgressInfo()
-                      : chapterProgress,
-                  coverWidth - 4,
-                  tileHistory,
-                ),
-              ),
-              // Top-RIGHT: the tile's outer Stack overlays the favourite /
-              // read-later / history badges at the top-left, which would cover
-              // this marker on exactly the collections most likely to be
-              // favourited.
-              if (_isCollection)
-                Positioned(
-                  right: 3,
-                  top: 3,
-                  child: _buildCollectionMarker(context),
-                )
-              else if (_showCollectionStatus)
-                Positioned(
-                  right: 3,
-                  top: 3,
-                  child: _buildCollectionStatusMarker(),
-                ),
-            ],
-          ),
-        );
-
-        if (heroID != null) {
-          image = Hero(tag: "cover$heroID", child: image);
-        }
-
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Material(
-            color: Colors.transparent,
-            borderRadius: BorderRadius.circular(8),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: _onTap,
-              onLongPress: enableLongPressed
-                  ? () => _onLongPressed(context)
-                  : null,
-              onSecondaryTapDown: (detail) => onSecondaryTap(detail, context),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 8, 14, 8),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    image,
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: ComicDescription(
-                        title: displayInfo.title.replaceAll("\n", ""),
-                        titleTrailing: App.isMobile && enableContextMenu
-                            ? _menuButton(context)
-                            : null,
-                        subtitle: displayInfo.author ?? '',
-                        description: displayInfo.description ?? '',
-                        badge: displayInfo.sourceName ?? comic.language,
-                        tags: displayInfo.tags,
-                        maxLines: 2,
-                        enableTranslate:
-                            ComicSource.find(
-                              comic.sourceKey,
-                            )?.enableTagsTranslate ??
-                            false,
-                        rating: displayInfo.rating,
-                        updateText: displayInfo.updateTime,
-                        statusText: displayInfo.status,
-                        progressText: chapterProgress.currentTitle,
-                        pagesText: _showPageCount
-                            ? displayInfo.pagesText
-                            : null,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 

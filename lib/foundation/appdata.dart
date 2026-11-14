@@ -347,6 +347,9 @@ class Appdata with Init, ChangeNotifier {
             ? 'balanced'
             : 'custom';
       }
+      // Only the grid (brief) card exists now; older builds could persist the
+      // removed wide-row mode, so force the one card layout on load.
+      settings['comicDisplayMode'] = 'brief';
       searchHistory = List.from(json['searchHistory']);
     } catch (e) {
       Log.error("Appdata", "Failed to load appdata", e);
@@ -388,7 +391,7 @@ class Settings with ChangeNotifier {
   Settings._create();
 
   final _data = <String, dynamic>{
-    'comicDisplayMode': 'detailed', // detailed, brief
+    'comicDisplayMode': 'brief', // grid cards only (kept for sync compat)
     'comicTileScale': 1.00, // 0.75-1.25
     'color': 'system', // red, pink, purple, green, orange, blue
     'theme_mode': 'system', // light, dark, system
@@ -504,6 +507,7 @@ class Settings with ChangeNotifier {
     'comicSourceLibraries': [],
     'comicSourceProvenance': <String, dynamic>{},
     'comicSourceLibrariesMigrated': false,
+    'touchedSettings': <String>[],
     'preloadImageCount': 4,
     'followUpdatesFolder': null,
     // Follow-updates scope: either every favorite folder, or the folders listed
@@ -804,4 +808,5 @@ async function processImage(image, cid, eid, page, sourceKey) {
 }
 ''';
 
-const _defaultSourceListUrl = "";
+const _defaultSourceListUrl =
+    "https://gh-proxy.com/https://raw.githubusercontent.com/saber1008611/venera-configs/main/index.json";

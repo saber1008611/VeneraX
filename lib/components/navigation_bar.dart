@@ -1,10 +1,11 @@
 part of 'components.dart';
 
-/// A floating pill on the bottom right with quick access to the panes and a
-/// few actions. Replaces the previous side pane / bottom bar layout.
-const _kFloatingBarHeight = 48.0;
-const _kFloatingBarIconSize = 24.0;
-const _kFloatingBarPadding = 8.0;
+/// A floating quick-nav bar on the bottom right with quick access to the
+/// panes. Replaces the previous side pane / bottom bar layout. Hidden while
+/// a route is pushed over the main view (reader etc). Search and settings
+/// are pane pages too, so the bar never needs to survive over a route.
+const _kFloatingBarHeight = 55.0;
+const _kFloatingBarIconSize = 35.0;
 
 class PaneItemEntry {
   const PaneItemEntry({
@@ -18,22 +19,9 @@ class PaneItemEntry {
   final IconData activeIcon;
 }
 
-class PaneActionEntry {
-  const PaneActionEntry({
-    required this.label,
-    required this.icon,
-    required this.onTap,
-  });
-
-  final String label;
-  final IconData icon;
-  final void Function() onTap;
-}
-
 class NaviPane extends StatefulWidget {
   const NaviPane({
     required this.paneItems,
-    required this.paneActions,
     required this.pageBuilder,
     required this.initialPage,
     required this.onPageChanged,
@@ -43,7 +31,7 @@ class NaviPane extends StatefulWidget {
   });
 
   final List<PaneItemEntry> paneItems;
-  final List<PaneActionEntry> paneActions;
+
   final PageBuilder pageBuilder;
   final int initialPage;
   final void Function(int index) onPageChanged;
@@ -52,6 +40,12 @@ class NaviPane extends StatefulWidget {
 
   static NaviPaneState of(BuildContext context) {
     return context.findAncestorStateOfType<NaviPaneState>()!;
+  }
+
+  /// Null when the context is not inside the shell (e.g. a page pushed on the
+  /// root navigator).
+  static NaviPaneState? maybeOf(BuildContext context) {
+    return context.findAncestorStateOfType<NaviPaneState>();
   }
 
   @override
@@ -96,6 +90,86 @@ class NaviPaneState extends State<NaviPane>
 
   int get currentPage => _currentPage;
 
+  /// Extra controls the current pane renders with the floating bar: [leading]
+  /// sits on the bar's own row to its left (the explore page's "3/120" page
+  /// chip), [trailing] is an action above the bar (the explore filter button),
+  /// in the slot the old refresh button used.
+  /// Owners that put controls on the floating bar, oldest first. The last one
+  /// wins: a pushed list page (the category page) registers later and takes
+  /// the row over from the pane beneath it, and the pane's own controls come
+  /// back once that page clears them.
+  final List<_FloatingEntry> _floatingEntries = [];
+
+  _FloatingEntry? get _floatingTop =>
+      _floatingEntries.isEmpty ? null : _floatingEntries.last;
+
+  Widget? get floatingLeading => _floatingTop?.leading;
+
+  Widget? get floatingTrailing => _floatingTop?.trailing;
+
+  /// Update the content of an [owner] that already registered.
+  void setFloatingContent({
+    required Object owner,
+    Widget? leading,
+    Widget? trailing,
+  }) {
+    final entry = _entryOf(owner);
+    if (entry == null) return;
+    if (identical(entry.leading, leading) &&
+        identical(entry.trailing, trailing)) {
+      return;
+    }
+    entry.leading = leading;
+    entry.trailing = trailing;
+    _scheduleFloatingUpdate();
+  }
+
+  /// Register [owner] (appended last, so it wins over earlier owners) and set
+  /// its content.
+  void takeFloatingContent({
+    required Object owner,
+    Widget? leading,
+    Widget? trailing,
+  }) {
+    final entry = _entryOf(owner);
+    if (entry == null) {
+      _floatingEntries.add(
+        _FloatingEntry(owner: owner, leading: leading, trailing: trailing),
+      );
+    } else {
+      if (identical(entry.leading, leading) &&
+          identical(entry.trailing, trailing)) {
+        return;
+      }
+      entry.leading = leading;
+      entry.trailing = trailing;
+    }
+    _scheduleFloatingUpdate();
+  }
+
+  void clearFloatingContent(Object owner) {
+    final length = _floatingEntries.length;
+    _floatingEntries.removeWhere((e) => identical(e.owner, owner));
+    if (_floatingEntries.length == length) return;
+    _scheduleFloatingUpdate();
+  }
+
+  _FloatingEntry? _entryOf(Object owner) {
+    for (final entry in _floatingEntries) {
+      if (identical(entry.owner, owner)) return entry;
+    }
+    return null;
+  }
+
+  /// Pane content is rebuilt inside its route's build, so a direct setState
+  /// from there would throw; defer one frame instead.
+  void _scheduleFloatingUpdate() {
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
   set currentPage(int value) {
     _currentPage = value;
     updateWidget();
@@ -104,6 +178,12 @@ class NaviPaneState extends State<NaviPane>
   /// Jump to a pane with the given [index] if it differs from the current one,
   /// otherwise scroll the page to the top.
   void updatePage(int index) {
+    // The bar can be visible over a pushed page (category list). A pane tap has
+    // to return to the shell first: otherwise the pane switches underneath an
+    // opaque route and the tap looks like it did nothing.
+    if (_navigatorStackLength > 1) {
+      widget.navigatorKey.currentState?.popUntil((route) => route.isFirst);
+    }
     if (index == _currentPage) {
       _notifyNaviItemTapListeners(index);
       return;
@@ -112,7 +192,9 @@ class NaviPaneState extends State<NaviPane>
       _currentPage = index;
       widget.onPageChanged(index);
     });
-    updateWidget();
+    // The page lives inside the Navigator's route; the route must rebuild for
+    // the switch animation to run (NaviPane's setState alone doesn't reach it).
+    _mainViewUpdateHandler?.call();
   }
 
   /// Finds the pane whose label is [label], for jumping between panes.
@@ -129,6 +211,9 @@ class NaviPaneState extends State<NaviPane>
       l();
     }
   }
+
+  /// Set by [_NaviMainView] so pane switches can rebuild the route content.
+  void Function()? _mainViewUpdateHandler;
 
   late AnimationController controller;
 
@@ -159,6 +244,20 @@ class NaviPaneState extends State<NaviPane>
       (!App.isDesktop && _currentPage != 0);
 
   var _navigatorStackLength = 1;
+
+  /// The bar belongs to the main view: it hides while a route is stacked
+  /// above (reader, comic page, ...), except for the few list pages pushed with
+  /// [AppPageRoute.keepsShellBar] (the category list), which keep it so their
+  /// page chip has a home.
+  bool get _shouldShowFloatingBar =>
+      _navigatorStackLength <= 1 || _topRouteKeepsShellBar;
+
+  bool get _topRouteKeepsShellBar {
+    final routes = widget.observer.routes;
+    if (routes.isEmpty) return false;
+    final top = routes.last;
+    return top is AppPageRoute && top.keepsShellBar;
+  }
 
   Widget buildMainView() {
     return HeroControllerScope(
@@ -206,6 +305,10 @@ class NaviPaneState extends State<NaviPane>
     return widget.pageBuilder(_currentPage);
   }
 
+  /// Icons sit on a plain strip; the selected pane shows the pill highlight
+  /// behind its icon. The press/selected state is drawn by one container
+  /// (highlight + icon color together), no IconButton is layered on top —
+  /// a tap layer above the highlight was why the highlight could get hidden.
   Widget _buildFloatingItem({
     required IconData icon,
     required String tooltip,
@@ -215,51 +318,37 @@ class NaviPaneState extends State<NaviPane>
     var colorScheme = context.colorScheme;
     return Tooltip(
       message: tooltip,
-      child: SizedBox(
-        width: _kFloatingBarIconSize + 16,
-        height: _kFloatingBarHeight - _kFloatingBarPadding,
-        child: Material(
-          color: active
-              ? colorScheme.primaryContainer
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(12),
-            onTap: onTap,
-            child: Icon(
-              active ? icon : icon,
-              size: _kFloatingBarIconSize,
+      child: _PressableItem(
+        width: _kFloatingBarIconSize + 18,
+        height: _kFloatingBarHeight,
+        onTap: onTap,
+        builder: (context, pressed) {
+          final highlighted = active || pressed;
+          return AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            width: _kFloatingBarIconSize + 18,
+            height: _kFloatingBarIconSize + 14,
+            decoration: BoxDecoration(
               color: active
-                  ? colorScheme.onPrimaryContainer
-                  : colorScheme.secondary,
+                  ? colorScheme.secondaryContainer
+                  : pressed
+                  ? colorScheme.secondaryContainer.toOpacity(0.45)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(12),
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFloatingAction(IconData icon, String label,
-      VoidCallback onTap) {
-    var colorScheme = context.colorScheme;
-    return Tooltip(
-      message: label,
-      child: SizedBox(
-        width: _kFloatingBarIconSize + 16,
-        height: _kFloatingBarHeight - _kFloatingBarPadding,
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(12),
-            onTap: onTap,
             child: Icon(
               icon,
               size: _kFloatingBarIconSize,
-              color: colorScheme.secondary,
+              // `secondary` is a muted tone; thin outlined glyphs (search,
+              // settings) become near-invisible on it. onSurfaceVariant is
+              // dark enough to read at rest while staying below the active
+              // color in emphasis.
+              color: highlighted
+                  ? colorScheme.onSecondaryContainer
+                  : colorScheme.onSurfaceVariant,
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -277,28 +366,44 @@ class NaviPaneState extends State<NaviPane>
         ),
       );
     }
-    for (var action in widget.paneActions) {
-      items.add(
-        _buildFloatingAction(
-          action.icon,
-          action.label,
-          action.onTap,
-        ),
-      );
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      decoration: BoxDecoration(
+        color: context.colorScheme.surfaceContainerHigh.toOpacity(0.9),
+        borderRadius: BorderRadius.circular(_kFloatingBarHeight / 2),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: items,
+      ),
+    );
+  }
+
+  /// Bottom right stack: a pane action (e.g. the explore filter button) sits
+  /// above the nav bar, exactly where the old refresh button used to be, and
+  /// the page chip stays on the bar's row to its left. Only the parts a pane
+  /// registered are present.
+  Widget buildFloatingStack() {
+    final rowChildren = <Widget>[];
+    if (floatingLeading != null) {
+      rowChildren.add(floatingLeading!);
+      rowChildren.add(const SizedBox(width: 8));
     }
-    return Material(
-      elevation: 8,
-      borderRadius: BorderRadius.circular(
-        _kFloatingBarHeight / 2,
-      ),
-      color: context.colorScheme.surface,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: Row(
+    rowChildren.add(buildFloatingBar());
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        if (floatingTrailing != null) ...[
+          floatingTrailing!,
+          const SizedBox(height: 8),
+        ],
+        Row(
           mainAxisSize: MainAxisSize.min,
-          children: items,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: rowChildren,
         ),
-      ),
+      ],
     );
   }
 
@@ -309,10 +414,35 @@ class NaviPaneState extends State<NaviPane>
         Positioned.fill(
           child: buildMainView(),
         ),
+        // The bar belongs to the main view and hides while a route is stacked
+        // above (reader, comic page, ...). Search and settings are pane pages,
+        // so the bar never needs to survive over a pushed route.
+        // Structure: refresh/secondary action buttons on top, nav bar below.
         Positioned(
           right: 16,
           bottom: math.max(context.padding.bottom, 16),
-          child: buildFloatingBar(),
+          child: Align(
+            alignment: Alignment.bottomRight,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 150),
+              transitionBuilder: (widget, animation) {
+                var tween = Tween<Offset>(
+                  begin: const Offset(0, 1),
+                  end: const Offset(0, 0),
+                );
+                return SlideTransition(
+                  position: tween.animate(animation),
+                  child: widget,
+                );
+              },
+              child: _shouldShowFloatingBar
+                  ? KeyedSubtree(
+                      key: const ValueKey('floating-bar'),
+                      child: buildFloatingStack(),
+                    )
+                  : const SizedBox(key: ValueKey('floating-bar-hidden')),
+            ),
+          ),
         ),
       ],
     );
@@ -324,6 +454,60 @@ class NaviPaneState extends State<NaviPane>
       );
     }
     return content;
+  }
+}
+
+/// A self-drawn tap target: tracks the press state and hands it to [builder],
+/// which paints the pressed/selected visuals itself. No IconButton/InkWell is
+/// layered above the visuals, so nothing can cover the highlight.
+/// One page's controls on the floating bar (see [NaviPaneState.takeFloatingContent]).
+class _FloatingEntry {
+  _FloatingEntry({required this.owner, this.leading, this.trailing});
+
+  final Object owner;
+  Widget? leading;
+  Widget? trailing;
+}
+
+class _PressableItem extends StatefulWidget {
+  const _PressableItem({
+    required this.width,
+    required this.height,
+    required this.onTap,
+    required this.builder,
+  });
+
+  final double width;
+  final double height;
+  final void Function() onTap;
+  final Widget Function(BuildContext context, bool pressed) builder;
+
+  @override
+  State<_PressableItem> createState() => _PressableItemState();
+}
+
+class _PressableItemState extends State<_PressableItem> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTap: widget.onTap,
+        child: SizedBox(
+          width: widget.width,
+          height: widget.height,
+          child: Center(
+            child: widget.builder(context, _pressed),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -392,7 +576,9 @@ class NaviObserver extends NavigatorObserver implements Listenable {
 class _NaviMainView extends StatefulWidget {
   const _NaviMainView({required this.state});
 
-  final NaviPaneState state;  @override
+  final NaviPaneState state;
+
+  @override
   State<_NaviMainView> createState() => _NaviMainViewState();
 }
 
@@ -400,6 +586,9 @@ class _NaviMainViewState extends State<_NaviMainView> {
   @override
   void initState() {
     widget.state.widget.observer.addListener(onRebuild);
+    widget.state._mainViewUpdateHandler = () {
+      setState(() {});
+    };
     super.initState();
   }
 

@@ -1,5 +1,120 @@
 part of 'components.dart';
 
+/// Live pagination state of a [ComicList].
+///
+/// Hosts that render their own page indicator (the explore and category pages
+/// put a "3/120" chip in the floating row instead of the old Back/Next bar)
+/// read [page]/[maxPage] from here and call [jumpToPage] on tap.
+class ComicListPagination extends ChangeNotifier {
+  int _page = 1;
+  int? _maxPage;
+
+  int get page => _page;
+  int? get maxPage => _maxPage;
+
+  void Function(int page)? _jump;
+
+  bool get canJump => _jump != null;
+
+  void jumpToPage(int page) => _jump?.call(page);
+
+  void _sync({required int page, required int? maxPage}) {
+    if (_page == page && _maxPage == maxPage) return;
+    _page = page;
+    _maxPage = maxPage;
+    notifyListeners();
+  }
+}
+
+/// Page jump dialog shared by the chip in the floating row and the old
+/// Back/Next bar.
+void showJumpToPageDialog(BuildContext context, ComicListPagination pagination) {
+  String value = '';
+  showDialog(
+    context: App.rootContext,
+    builder: (context) {
+      return ContentDialog(
+        title: "Jump to page".tl,
+        content: TextField(
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(labelText: "Page".tl),
+          inputFormatters: <TextInputFormatter>[
+            FilteringTextInputFormatter.digitsOnly,
+          ],
+          onChanged: (v) {
+            value = v;
+          },
+        ).paddingHorizontal(16),
+        actions: [
+          Button.filled(
+            onPressed: () {
+              Navigator.of(context).pop();
+              var page = int.tryParse(value);
+              if (page == null) {
+                context.showMessage(message: "Invalid page".tl);
+              } else {
+                var maxPage = pagination.maxPage;
+                if (page > 0 && (maxPage == null || page <= maxPage)) {
+                  pagination.jumpToPage(page);
+                } else {
+                  context.showMessage(message: "Invalid page".tl);
+                }
+              }
+            },
+            child: Text("Jump".tl),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+/// Compact "3/120" page chip for the shell's floating row. Tapping it opens
+/// the jump-to-page dialog. Renders nothing until a [ComicList] binds itself,
+/// so pages without pagination (multi-part explore pages) show no chip.
+class ComicPageChip extends StatelessWidget {
+  const ComicPageChip({required this.pagination, super.key});
+
+  final ComicListPagination pagination;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: pagination,
+      builder: (context, _) {
+        if (!pagination.canJump) return const SizedBox.shrink();
+        final colorScheme = context.colorScheme;
+        return Tooltip(
+          message: "Jump to page".tl,
+          child: Material(
+            color: colorScheme.surfaceContainerHigh.toOpacity(0.9),
+            borderRadius: BorderRadius.circular(20),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => showJumpToPageDialog(context, pagination),
+              child: SizedBox(
+                height: 40,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Center(
+                    child: Text(
+                      '${pagination.page}/${pagination.maxPage ?? '?'}',
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class ComicList extends StatefulWidget {
   const ComicList({
     super.key,
@@ -17,6 +132,9 @@ class ComicList extends StatefulWidget {
     this.enableSelection = false,
     this.scrollbar = true,
     this.scrollbarTopPadding = 0,
+    this.pagination,
+    this.showPageSelector = true,
+    this.forceContinuous = false,
   });
 
   final Future<Res<List<Comic>>> Function(int page)? loadPage;
@@ -62,6 +180,19 @@ class ComicList extends StatefulWidget {
   /// pinned [Appbar] when [Scaffold.extendBodyBehindAppBar] is used).
   final double scrollbarTopPadding;
 
+  /// Optional live pagination handle. When set, the host owns the page
+  /// indicator and can jump pages through it.
+  final ComicListPagination? pagination;
+
+  /// Whether to draw the Back / Page x / Next bars. Explore and category pages
+  /// turn this off and use a compact chip in the floating row instead.
+  final bool showPageSelector;
+
+  /// Loads every page by appending as the user scrolls, ignoring the global
+  /// `comicListDisplayMode` setting (explore and category pages always scroll
+  /// seamlessly into the next page).
+  final bool forceContinuous;
+
   @override
   State<ComicList> createState() => ComicListState();
 }
@@ -73,6 +204,10 @@ class ComicListState extends State<ComicList> {
 
   int _page = 1;
 
+  /// First page of the strip in continuous mode. A page jump restarts the
+  /// strip here so tapping "page 60" doesn't have to fetch the 59 before it.
+  int _startPage = 1;
+
   String? _error;
 
   final Map<int, bool> _loading = {};
@@ -80,6 +215,10 @@ class ComicListState extends State<ComicList> {
   String? _nextUrl;
 
   late bool enablePageStorage = widget.enablePageStorage;
+
+  bool get _continuous =>
+      widget.forceContinuous ||
+      appdata.settings['comicListDisplayMode'] != 'paging';
 
   // ---- Multi-select (only active when widget.enableSelection) ----
   bool _selecting = false;
@@ -89,8 +228,7 @@ class ComicListState extends State<ComicList> {
   /// page in continuous mode. "Select all" is necessarily limited to these —
   /// results on not-yet-loaded pages can't be selected without fetching them.
   List<Comic> get _loadedComics {
-    final mode = appdata.settings['comicListDisplayMode'];
-    if (mode == 'paging') return _data[_page] ?? const [];
+    if (!_continuous) return _data[_page] ?? const [];
     return _data.values.expand((e) => e).toList();
   }
 
@@ -332,6 +470,7 @@ class ComicListState extends State<ComicList> {
     'maxPage': _maxPage,
     'data': _data,
     'page': _page,
+    'startPage': _startPage,
     'error': _error,
     'loading': _loading,
     'nextUrl': _nextUrl,
@@ -345,10 +484,12 @@ class ComicListState extends State<ComicList> {
     _data.clear();
     _data.addAll(state['data']);
     _page = state['page'];
+    _startPage = state['startPage'] ?? state['page'] ?? 1;
     _error = state['error'];
     _loading.clear();
     _loading.addAll(state['loading']);
     _nextUrl = state['nextUrl'];
+    _publishPagination();
   }
 
   void storeState() {
@@ -360,12 +501,77 @@ class ComicListState extends State<ComicList> {
   void refresh() {
     _data.clear();
     _page = 1;
+    _startPage = 1;
     _maxPage = null;
     _error = null;
     _nextUrl = null;
     _loading.clear();
+    _publishPagination();
     storeState();
     setState(() {});
+  }
+
+  /// Push the current page / max page into the host's [ComicListPagination].
+  void _publishPagination() {
+    (widget.pagination ?? _ownPagination)?._sync(
+      page: _page,
+      maxPage: _maxPage,
+    );
+  }
+
+  /// Handle used by the built-in jump dialog when the host supplied none.
+  ComicListPagination get _paginationHandle {
+    final own = _ownPagination ??= ComicListPagination();
+    own._jump = (page) {
+      if (mounted) jumpToPage(page);
+    };
+    return widget.pagination ?? own;
+  }
+
+  /// Host-side page jump (chip in the floating row).
+  void jumpToPage(int page) {
+    if (!mounted) return;
+    setState(() {
+      _error = null;
+      _data.clear();
+      if (widget.loadPage != null) {
+        _startPage = page;
+        _page = page;
+      } else {
+        // Next-token sources can only be walked forward from the start.
+        _startPage = 1;
+        _page = 1;
+        _nextUrl = null;
+        _maxPage = null;
+      }
+    });
+    _publishPagination();
+    storeState();
+    _loadPage(page);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _bindPagination();
+  }
+
+  void _bindPagination() {
+    final handle = _paginationHandle;
+    handle._jump = (page) {
+      if (!mounted) return;
+      jumpToPage(page);
+    };
+    // A restored list already knows its page count.
+    handle._sync(page: _page, maxPage: _maxPage);
+  }
+
+  @override
+  void didUpdateWidget(covariant ComicList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.pagination, widget.pagination)) {
+      _bindPagination();
+    }
   }
 
   @override
@@ -397,6 +603,7 @@ class ComicListState extends State<ComicList> {
                     _error = null;
                     _page--;
                   });
+                  _publishPagination();
                 }
               : null,
           child: Text("Back".tl),
@@ -408,51 +615,7 @@ class ComicListState extends State<ComicList> {
               borderRadius: BorderRadius.circular(8),
               child: InkWell(
                 borderRadius: BorderRadius.circular(8),
-                onTap: () {
-                  String value = '';
-                  showDialog(
-                    context: App.rootContext,
-                    builder: (context) {
-                      return ContentDialog(
-                        title: "Jump to page".tl,
-                        content: TextField(
-                          keyboardType: TextInputType.number,
-                          decoration: InputDecoration(labelText: "Page".tl),
-                          inputFormatters: <TextInputFormatter>[
-                            FilteringTextInputFormatter.digitsOnly,
-                          ],
-                          onChanged: (v) {
-                            value = v;
-                          },
-                        ).paddingHorizontal(16),
-                        actions: [
-                          Button.filled(
-                            onPressed: () {
-                              Navigator.of(context).pop();
-                              var page = int.tryParse(value);
-                              if (page == null) {
-                                context.showMessage(message: "Invalid page".tl);
-                              } else {
-                                if (page > 0 &&
-                                    (_maxPage == null || page <= _maxPage!)) {
-                                  setState(() {
-                                    _error = null;
-                                    _page = page;
-                                  });
-                                } else {
-                                  context.showMessage(
-                                    message: "Invalid page".tl,
-                                  );
-                                }
-                              }
-                            },
-                            child: Text("Jump".tl),
-                          ),
-                        ],
-                      );
-                    },
-                  );
-                },
+                onTap: () => showJumpToPageDialog(context, _paginationHandle),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 16,
@@ -471,6 +634,7 @@ class ComicListState extends State<ComicList> {
                     _error = null;
                     _page++;
                   });
+                  _publishPagination();
                 }
               : null,
           child: Text("Next".tl),
@@ -478,6 +642,9 @@ class ComicListState extends State<ComicList> {
       ],
     ).paddingVertical(8).paddingHorizontal(16);
   }
+
+  /// Fallback handle for the jump dialog when the host didn't supply one.
+  ComicListPagination? _ownPagination;
 
   Widget _buildSliverPageSelector() {
     return SliverToBoxAdapter(child: _buildPageSelector());
@@ -536,6 +703,7 @@ class ComicListState extends State<ComicList> {
       }
     } finally {
       _loading[page] = false;
+      _publishPagination();
       storeState();
     }
   }
@@ -563,10 +731,7 @@ class ComicListState extends State<ComicList> {
 
   @override
   Widget build(BuildContext context) {
-    var type = appdata.settings['comicListDisplayMode'];
-    Widget child = type == 'paging'
-        ? buildPagingMode()
-        : buildContinuousMode();
+    Widget child = _continuous ? buildContinuousMode() : buildPagingMode();
     if (widget.enableSelection) {
       // While selecting, the system back gesture / button cancels selection
       // instead of leaving the page.
@@ -586,7 +751,7 @@ class ComicListState extends State<ComicList> {
       return Column(
         children: [
           if (widget.errorLeading != null) widget.errorLeading!,
-          _buildPageSelector(),
+          if (widget.showPageSelector) _buildPageSelector(),
           Expanded(
             child: NetworkError(
               withAppbar: false,
@@ -620,13 +785,49 @@ class ComicListState extends State<ComicList> {
           _buildSelectAppbar()
         else if (widget.leadingSliver != null)
           widget.leadingSliver!,
-        if (_maxPage != 1) _buildSliverPageSelector(),
+        if (widget.showPageSelector && _maxPage != 1)
+          _buildSliverPageSelector(),
         _buildGrid(_data[_page] ?? const []),
-        if (_data[_page]!.length > 6 && _maxPage != 1)
+        if (widget.showPageSelector && _data[_page]!.length > 6 && _maxPage != 1)
           _buildSliverPageSelector(),
         if (widget.trailingSliver != null) widget.trailingSliver!,
       ],
     );
+  }
+
+  /// Keys of the per-page grids, so the page chip can follow the scroll
+  /// position instead of only changing when a new page is fetched.
+  final Map<int, GlobalKey> _pageGridKeys = {};
+
+  GlobalKey _gridKeyOf(int page) =>
+      _pageGridKeys.putIfAbsent(page, () => GlobalKey());
+
+  /// Page whose grid starts at or above [pixels] (the viewport offset).
+  int? _pageAtOffset(double pixels) {
+    final pages = _data.keys.where((e) => e >= _startPage).toList()..sort();
+    if (pages.isEmpty) return null;
+    int? result;
+    for (final page in pages) {
+      final sliver = _pageGridKeys[page]?.currentContext?.findRenderObject();
+      if (sliver is! RenderSliverGrid || sliver.geometry == null) continue;
+      final viewport = RenderAbstractViewport.of(sliver);
+      final reveal = viewport.getOffsetToReveal(sliver, 0).offset;
+      if (pixels + 2 >= reveal) {
+        result = page;
+      }
+    }
+    return result ?? pages.first;
+  }
+
+  /// Keep the page chip in sync with what is actually on screen, in both
+  /// scroll directions.
+  void _syncVisiblePage(double pixels) {
+    final page = _pageAtOffset(pixels);
+    if (page == null || page == _page || !mounted) return;
+    setState(() {
+      _page = page;
+    });
+    _publishPagination();
   }
 
   Widget buildContinuousMode() {
@@ -634,7 +835,7 @@ class ComicListState extends State<ComicList> {
       return Column(
         children: [
           if (widget.errorLeading != null) widget.errorLeading!,
-          _buildPageSelector(),
+          if (widget.showPageSelector) _buildPageSelector(),
           Expanded(
             child: NetworkError(
               withAppbar: false,
@@ -649,8 +850,8 @@ class ComicListState extends State<ComicList> {
         ],
       );
     }
-    if (_data[1] == null) {
-      _loadPage(1);
+    if (_data[_startPage] == null) {
+      _loadPage(_startPage);
       return Column(
         children: [
           if (widget.errorLeading != null) widget.errorLeading!,
@@ -658,54 +859,77 @@ class ComicListState extends State<ComicList> {
         ],
       );
     }
-    return SmoothCustomScrollView(
-      key: enablePageStorage ? PageStorageKey('scroll$_page') : null,
-      controller: widget.controller,
-      scrollbar: widget.scrollbar,
-      scrollbarTopPadding: widget.scrollbarTopPadding,
-      slivers: [
-        if (_selecting)
-          _buildSelectAppbar()
-        else if (widget.leadingSliver != null)
-          widget.leadingSliver!,
-        _buildGrid(
-          _data.values.expand((element) => element).toList(),
-          onLastItemBuild: () {
-            if (_error == null &&
-                (_maxPage == null || _data.length < _maxPage!)) {
-              _loadPage(_data.length + 1);
-            }
-          },
-        ),
-        if (_error != null)
-          SliverToBoxAdapter(
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    const Icon(Icons.error_outline),
-                    const SizedBox(width: 8),
-                    Expanded(child: Text(_error!, maxLines: 3)),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Center(
-                  child: OutlinedButton(
-                    onPressed: () {
-                      setState(() {
-                        _error = null;
-                      });
-                    },
-                    child: Text("Retry".tl),
+    final pages = _data.keys.where((e) => e >= _startPage).toList()..sort();
+    final lastPage = pages.isEmpty ? null : pages.last;
+    // A stable key keeps the scroll position while pages are appended (the
+    // old key embeds _page, so every page change rebuilt the scroll view and
+    // threw the user back to the top). Jumping resets it via _startPage.
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        if (notification is ScrollUpdateNotification ||
+            notification is ScrollEndNotification) {
+          _syncVisiblePage(notification.metrics.pixels);
+        }
+        return false;
+      },
+      child: SmoothCustomScrollView(
+        // Must stay a PageStorageKey: with no key in the scroll path the
+        // scroll position and the list state shared the same PageStorage
+        // slot, so the position cast the stored map to double and crashed.
+        key: PageStorageKey('continuous-scroll-$_startPage'),
+        controller: widget.controller,
+        scrollbar: widget.scrollbar,
+        scrollbarTopPadding: widget.scrollbarTopPadding,
+        slivers: [
+          if (_selecting)
+            _buildSelectAppbar()
+          else if (widget.leadingSliver != null)
+            widget.leadingSliver!,
+          for (final page in pages)
+            KeyedSubtree(
+              key: _gridKeyOf(page),
+              child: _buildGrid(
+                _data[page] ?? const [],
+                onLastItemBuild: page != lastPage
+                    ? null
+                    : () {
+                        if (_error != null) return;
+                        if (_maxPage != null && page >= _maxPage!) return;
+                        // End of the loaded strip: fetch the next page.
+                        _loadPage(page + 1);
+                      },
+              ),
+            ),
+          if (_error != null)
+            SliverToBoxAdapter(
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.error_outline),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(_error!, maxLines: 3)),
+                    ],
                   ),
-                ),
-              ],
-            ).paddingHorizontal(16).paddingVertical(8),
-          )
-        else if (_maxPage == null || _data.length < _maxPage!)
-          const SliverListLoadingIndicator(),
-        if (widget.trailingSliver != null) widget.trailingSliver!,
-      ],
+                  const SizedBox(height: 8),
+                  Center(
+                    child: OutlinedButton(
+                      onPressed: () {
+                        setState(() {
+                          _error = null;
+                        });
+                      },
+                      child: Text("Retry".tl),
+                    ),
+                  ),
+                ],
+              ).paddingHorizontal(16).paddingVertical(8),
+            )
+          else if (_maxPage == null || _data.length < _maxPage!)
+            const SliverListLoadingIndicator(),
+          if (widget.trailingSliver != null) widget.trailingSliver!,
+        ],
+      ),
     );
   }
 }

@@ -595,6 +595,7 @@ class PageJumpTarget {
           options: List.from(attributes?["options"] ?? []),
           param: attributes?["param"],
         ),
+        keepsShellBar: true,
       );
     } else if (page == "explore") {
       var title = attributes?["title"];

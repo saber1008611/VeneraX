@@ -215,8 +215,20 @@ class RHttpAdapter implements HttpClientAdapter {
 
     late rhttp.HttpResponse res;
     try {
-      if (options.extra['allowImageHttp3Fallback'] != true &&
-        options.extra['allowHttp3Fallback'] != true) {
+      // HTTP/3 fallback is on by default.
+      //
+      // It used to be opt-in per source (`allowHttp3Fallback`), which meant only
+      // one of the nine bundled sources ever enabled it — and that one did not
+      // enable it for covers or page images. Meanwhile the fallback is the only
+      // working path on ISPs that silently drop TCP to these hosts: measured
+      // here, www.wnacg.site and zerobyw33.com time out 2/2 over TCP but answer
+      // 4/4 over QUIC, and a browser (which speaks HTTP/3) opens them fine.
+      //
+      // Opting *out* is still possible via `disableHttp3Fallback`, because a
+      // source that knows its host only speaks HTTP/2 should not pay for a QUIC
+      // attempt that cannot succeed.
+      final fallbackDisabled = options.extra['disableHttp3Fallback'] == true;
+      if (fallbackDisabled) {
         res = await _request(
           options,
           requestStream,
@@ -232,10 +244,9 @@ class RHttpAdapter implements HttpClientAdapter {
             configured,
           );
         } catch (originalError) {
-          // Only a connection-stage TLS interruption qualifies: the block this
-          // works around is an SNI-filtered TCP/TLS reset, while a genuine
-          // 4xx/5xx or a certificate problem must surface unchanged. HTTP/3
-          // runs over UDP/QUIC, which the same filter does not touch.
+          // A blocked handshake surfaces either as a TLS reset or — when the SYN
+          // is silently dropped — as a plain connect timeout. Both must retry
+          // over QUIC; a real 4xx/5xx or a certificate problem must not.
           final eligible =
               !cancelled &&
               options.method.toUpperCase() == 'GET' &&
@@ -244,7 +255,7 @@ class RHttpAdapter implements HttpClientAdapter {
               requestStream == null &&
               configured.httpVersionPref == rhttp.HttpVersionPref.all &&
               configured.proxySettings == const rhttp.ProxySettings.noProxy() &&
-              isImageTlsConnectionInterruption(originalError);
+              shouldFallbackToHttp3(originalError);
           if (!eligible) rethrow;
           final fallbackToken = rhttp.CancelToken();
           if (cancelled) fallbackToken.cancel();

@@ -36,6 +36,49 @@ bool isImageTlsConnectionInterruption(Object error) {
               message.contains('terminated')));
 }
 
+/// Whether a failed request should be retried over HTTP/3.
+///
+/// This is the gate the fallback actually needs, and it is deliberately wider
+/// than [isImageTlsConnectionInterruption].
+///
+/// ## Why a plain timeout must qualify
+///
+/// Some ISPs do not reset these hosts' TCP handshake — they silently drop the
+/// SYN, so the client sees nothing at all until the connect timeout expires.
+/// Measured on the reporting machine against `www.wnacg.site`:
+///
+/// | protocol | result |
+/// |---|---|
+/// | HTTP/2 over TCP | 2/2 attempts timed out at ~8 s |
+/// | HTTP/3 over QUIC | **4/4 succeeded** in 1.0–11.3 s |
+///
+/// `zerobyw33.com` behaved the same way (2/2 timeout vs 4/4 success), and
+/// `comic18j-neo.com` returned a body over QUIC on 4/4 attempts while TCP
+/// succeeded only once.
+///
+/// Because the failure surfaced as `RhttpTimeoutException`, the old gate
+/// (`isImageTlsConnectionInterruption`, which matches only TLS EOF/reset
+/// strings) returned false and the working HTTP/3 path was never tried. That is
+/// exactly why a browser — which speaks HTTP/3 — opened these sites while the
+/// app reported "Request timed out".
+///
+/// Deliberately excluded: certificate problems, DNS failures, cancellations and
+/// any error that carries an HTTP status, so a genuine 4xx/5xx still surfaces
+/// unchanged instead of being silently retried on another protocol.
+bool shouldFallbackToHttp3(Object error) {
+  if (isImageTlsConnectionInterruption(error)) return true;
+  if (error is DioException) {
+    // A timeout that already produced a response is a server-side stall, not a
+    // blocked handshake; retrying it over QUIC would not help.
+    if (error.response != null) return false;
+    return error.type == DioExceptionType.connectionTimeout;
+  }
+  // A bare connect timeout with no response: this is how a silently dropped SYN
+  // surfaces, and it is precisely the case HTTP/3 fixes.
+  if (error is rhttp.RhttpTimeoutException) return true;
+  return false;
+}
+
 Duration imageHttp3HeaderTimeout(
   RequestOptions options,
   rhttp.ClientSettings settings,

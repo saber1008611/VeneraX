@@ -8,6 +8,7 @@ import 'package:venera/network/cache.dart';
 import 'app_dio_io.dart';
 import 'cloudflare.dart';
 import 'cookie_jar.dart';
+import 'retry_policy.dart';
 
 export 'package:dio/dio.dart';
 
@@ -145,7 +146,20 @@ class MyLogInterceptor extends Interceptor {
     // to be assigned unconditionally, which silently cut every long request
     // down to 15s — an LLM translation request that needs 40s before its first
     // token could never succeed no matter what the caller configured.
-    options.connectTimeout ??= const Duration(seconds: 15);
+    //
+    // The connect bound is deliberately shorter than the others: a blocked or
+    // reset edge fails fast (measured: resets arrive in well under a second),
+    // so waiting 15 s only delays the retry that would succeed. The retry
+    // policy turns several short attempts into a usable success rate, where one
+    // long attempt used to fail. See [RetryPolicy].
+    //
+    // It also bounds the HTTP/3 fallback budget: the fallback only starts once
+    // the TCP connect has timed out, so a blocked-but-QUIC-reachable host costs
+    // `connectTimeout + handshake`. Measured QUIC handshakes are 0.5–5 s, and
+    // sources with their own JS-side request timeout (jm caps at 12 s) need
+    // `TCP + QUIC` to fit inside it — at 8 s the total was 9–13 s and jm timed
+    // out before the QUIC attempt could finish. 5 s keeps it at 5.5–10 s.
+    options.connectTimeout ??= const Duration(seconds: 5);
     options.receiveTimeout ??= const Duration(seconds: 15);
     options.sendTimeout ??= const Duration(seconds: 15);
     handler.next(options);
@@ -183,6 +197,15 @@ class AppDio with DioMixin {
 
   static final Map<String, bool> _requests = {};
 
+  /// Retries transient transport failures (Cloudflare edge resets, 5xx, 429).
+  ///
+  /// Applied here rather than as an [Interceptor] on purpose: a retry issued
+  /// from an interceptor would need its own Dio instance and therefore its own
+  /// adapter, which loses the configured proxy, TLS settings and cookie jar.
+  /// Re-entering [request] keeps every request on the same transport and the
+  /// same interceptor chain.
+  static final RetryPolicy _retryPolicy = RetryPolicy();
+
   @override
   Future<Response<T>> request<T>(
     String path, {
@@ -201,7 +224,7 @@ class AppDio with DioMixin {
       options!.headers!.remove('prevent-parallel');
     }
     try {
-      return super.request<T>(
+      return await _requestWithRetry<T>(
         path,
         data: data,
         queryParameters: queryParameters,
@@ -215,6 +238,84 @@ class AppDio with DioMixin {
         _requests.remove(path);
       }
     }
+  }
+
+  Future<Response<T>> _requestWithRetry<T>(
+    String path, {
+    Object? data,
+    Map<String, dynamic>? queryParameters,
+    CancelToken? cancelToken,
+    Options? options,
+    ProgressCallback? onSendProgress,
+    ProgressCallback? onReceiveProgress,
+  }) async {
+    // Carry the attempt counter across re-issues on a shallow copy, so the
+    // caller's own Options object is never mutated between retries.
+    var current = options ?? Options();
+    while (true) {
+      try {
+        final response = await super.request<T>(
+          path,
+          data: data,
+          queryParameters: queryParameters,
+          cancelToken: cancelToken,
+          options: current,
+          onSendProgress: onSendProgress,
+          onReceiveProgress: onReceiveProgress,
+        );
+        if (!_retryPolicy.shouldRetryResponse(
+          response.statusCode,
+          response.requestOptions,
+        )) {
+          return response;
+        }
+        current = _nextAttempt(current, response.requestOptions);
+      } on DioException catch (err) {
+        if (!_retryPolicy.shouldRetryError(err, err.requestOptions)) rethrow;
+        current = _nextAttempt(current, err.requestOptions);
+      }
+
+      final attempt = (current.extra?[RetryPolicy.attemptKey] as int?) ?? 1;
+      final delay = _retryPolicy.delayFor(attempt);
+      Log.info(
+        "Network",
+        "Retry $attempt/${_retryPolicy.maxAttempts - 1} in "
+            "${delay.inMilliseconds}ms: $path",
+      );
+      await Future.delayed(delay);
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException(
+          requestOptions: RequestOptions(path: path),
+          type: DioExceptionType.cancel,
+        );
+      }
+    }
+  }
+
+  /// Clone [current] with the attempt counter bumped, preserving everything the
+  /// caller set (headers, timeouts, extra flags, validateStatus).
+  Options _nextAttempt(Options current, RequestOptions failed) {
+    final used = ((current.extra?[RetryPolicy.attemptKey] as int?) ??
+            (failed.extra[RetryPolicy.attemptKey] as int?) ??
+            0) +
+        1;
+    return Options(
+      method: current.method,
+      headers: current.headers,
+      extra: {...?current.extra, RetryPolicy.attemptKey: used},
+      responseType: current.responseType,
+      contentType: current.contentType,
+      validateStatus: current.validateStatus,
+      receiveDataWhenStatusError: current.receiveDataWhenStatusError,
+      followRedirects: current.followRedirects,
+      maxRedirects: current.maxRedirects,
+      persistentConnection: current.persistentConnection,
+      requestEncoder: current.requestEncoder,
+      responseDecoder: current.responseDecoder,
+      listFormat: current.listFormat,
+      sendTimeout: current.sendTimeout,
+      receiveTimeout: current.receiveTimeout,
+    );
   }
 }
 

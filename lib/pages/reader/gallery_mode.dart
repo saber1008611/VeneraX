@@ -584,10 +584,16 @@ class _GalleryModeState extends State<_GalleryMode>
             for (var image = startIndex; image < endIndex; image++) {
               _releaseAfterBuild(_createImageProvider(image + 1, context));
             }
+            // The spread's child fills the viewport; scaling its initial zoom by
+            // the reader-wide factor shrinks it with margins (< 1) or enlarges
+            // it past the viewport (> 1), the overhang clipped.
+            final spreadFactor = _imageScaleFactor;
             return PhotoViewGalleryPageOptions.customChild(
               childSize: viewportSize,
               controller: photoViewControllers[index],
-              minScale: PhotoViewComputedScale.contained * 1.0,
+              initialScale: PhotoViewComputedScale.contained * spreadFactor,
+              minScale: PhotoViewComputedScale.contained *
+                  math.min(1.0, spreadFactor),
               maxScale: PhotoViewComputedScale.covered * 10.0,
               child: buildPageImages(pageImages, startIndex),
             );
@@ -660,6 +666,19 @@ class _GalleryModeState extends State<_GalleryMode>
   /// it, since a custom child is scaled with the page and would shrink the
   /// loading and error views. The child keeps the image's pixel size, so the
   /// zoom steps (fit, fill, one image pixel per pixel) are unchanged.
+  /// Reader-wide "图片缩放" (image scale) factor from the mergeDoublePageSize
+  /// setting: 1 fits the screen, below 1 leaves a margin, above 1 zooms in and
+  /// the overhang is clipped. Shared by every reading mode.
+  double get _imageScaleFactor {
+    final raw = appdata.settings.getReaderSetting(
+      reader.cid,
+      reader.type.sourceKey,
+      'mergeDoublePageSize',
+    );
+    final percent = raw is num ? raw.toDouble() : 100;
+    return (percent / 100).clamp(0.2, 3.0);
+  }
+
   PhotoViewGalleryPageOptions _buildSingleImagePage(
     int page,
     String imageKey,
@@ -672,10 +691,16 @@ class _GalleryModeState extends State<_GalleryMode>
       imageIndex + 1,
     );
     final fillScreen = reader.effectiveSetting('galleryFillScreen') == true;
-    final initialScale = fillScreen
+    final factor = _imageScaleFactor;
+    final baseScale = fillScreen
         ? PhotoViewComputedScale.covered
         : PhotoViewComputedScale.contained;
-    final minScale = fillScreen ? PhotoViewComputedScale.contained * 1.0 : null;
+    final initialScale = baseScale * factor;
+    final minScale = factor < 1
+        ? PhotoViewComputedScale.contained * factor
+        : fillScreen
+        ? PhotoViewComputedScale.contained * 1.0
+        : null;
     final maxScale = PhotoViewComputedScale.covered * 10.0;
     // Watched first: a cached image reports its size right away.
     _watchImage(provider, imageIndex);

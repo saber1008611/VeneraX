@@ -91,23 +91,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   int get preCacheCount => appdata.settings["preloadImageCount"];
 
-  /// Image width as a fraction of the viewport height, applied when
-  /// `limitImageWidth` is on. Replaces the old fixed 0.7 so a tall strip can be
-  /// sized between the two former extremes instead of only fit-to-width or
-  /// unconstrained. At the top of the range the cap exceeds the window's
-  /// own ratio and stops applying, which is the unconstrained case.
-  double get _imageWidthRatio {
-    var value = appdata.settings.getReaderSetting(
-      reader.cid,
-      reader.type.sourceKey,
-      'imageWidthPercent',
-    );
-    if (value is num) {
-      return (value.toDouble() / 100).clamp(0.4, 1.5);
-    }
-    return 0.7;
-  }
-
   /// Only the vertical strip has a free axis to stack the halves along.
   WidePageSplit get _widePageSplit =>
       reader.mode == ReaderMode.continuousTopToBottom
@@ -120,9 +103,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
         )
       : WidePageSplit.off;
 
-  /// Size of a merged spread as a fraction of the scrolling column, from the
-  /// reader's "合并双页的图片大小" slider (a percentage); 1 fills the column,
-  /// values above 1 zoom in past the column and are clipped at its edges.
+  /// Reader-wide "图片缩放" factor from the slider of the same key (a
+  /// percentage): 1 fills the column, below 1 leaves a margin, above 1 zooms in
+  /// past the column and is clipped at its edges. Applies to merged spreads and
+  /// to single pages alike, in every reading mode.
   double get _mergeSpreadWidthFactor {
     final raw = appdata.settings.getReaderSetting(
       reader.cid,
@@ -1230,7 +1214,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final pairKey = entry.pairImageKey;
     Widget content;
     if (pairKey == null) {
-      content = imageOf(entry.imageKey!, entry.page);
+      content = _scaleSingleImage(imageOf(entry.imageKey!, entry.page));
     } else {
       // A merged spread: two pages inside the column this entry occupies. A
       // vertical strip has room beside each other; a horizontal one stacks them
@@ -1287,6 +1271,37 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return KeyedSubtree(
       key: _itemKeyFor(entry.chapter, entry.page),
       child: ColoredBox(color: reader.readerBackgroundColor, child: content),
+    );
+  }
+
+  /// Applies the reader-wide "图片缩放" factor to a single (non-merged) page.
+  /// 1 fills the column as before; below 1 the page shrinks with a margin on
+  /// both sides; above 1 it grows past the column and the overhang is clipped.
+  Widget _scaleSingleImage(Widget child) {
+    final factor = _mergeSpreadWidthFactor;
+    if ((factor - 1.0).abs() < 0.005) return child;
+    final vertical = reader.mode == ReaderMode.continuousTopToBottom;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (vertical) {
+          final width = constraints.maxWidth;
+          if (!width.isFinite || width <= 0) return child;
+          return UnconstrainedBox(
+            constrainedAxis: Axis.vertical,
+            alignment: Alignment.center,
+            clipBehavior: Clip.hardEdge,
+            child: SizedBox(width: width * factor, child: child),
+          );
+        }
+        final height = constraints.maxHeight;
+        if (!height.isFinite || height <= 0) return child;
+        return UnconstrainedBox(
+          constrainedAxis: Axis.horizontal,
+          alignment: Alignment.center,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(height: height * factor, child: child),
+        );
+      },
     );
   }
 
@@ -1568,22 +1583,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
       child: widget,
     );
     final viewportSize = MediaQuery.sizeOf(context);
+    // Pages span the whole viewport: the old "limit image width" cap narrowed
+    // wide pages to a fraction of the screen height, which also defeated any
+    // zoom-in from the reader's image scale setting.
     var width = viewportSize.width;
     var height = viewportSize.height;
-    // The ratio drives both the trigger and the cap: comparing against a fixed
-    // 0.7 while capping at a larger ratio would widen the image past the
-    // viewport it was meant to narrow.
-    final widthRatio = _imageWidthRatio;
-    if (appdata.settings.getReaderSetting(
-              reader.cid,
-              reader.type.sourceKey,
-              'limitImageWidth',
-            ) ==
-            true &&
-        width / height > widthRatio &&
-        reader.mode == ReaderMode.continuousTopToBottom) {
-      width = height * widthRatio;
-    }
     _crossExtent = _axis == Axis.vertical ? width : height;
     _devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
 

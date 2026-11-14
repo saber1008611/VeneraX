@@ -62,12 +62,21 @@ class AppPageRoute<T> extends PageRoute<T> with _AppRouteTransitionMixin {
     super.barrierDismissible = false,
     this.enableIOSGesture = true,
     this.preventRebuild = true,
+    this.keepsShellBar = false,
   }) {
     assert(opaque);
   }
 
   /// Builds the primary contents of the route.
   final WidgetBuilder builder;
+
+  /// Keep the shell's floating bar visible while this route is on top.
+  ///
+  /// The bar normally belongs to the main view and hides under any pushed
+  /// route. A few list pages (the category list) are pushed on purpose but
+  /// still want the bar, so they opt in here; anything pushed above them
+  /// hides it again.
+  final bool keepsShellBar;
 
   String? label;
 

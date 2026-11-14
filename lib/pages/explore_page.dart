@@ -1,12 +1,9 @@
 import 'package:flutter/material.dart';
-import 'dart:math' as math;
-import 'package:sliver_tools/sliver_tools.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/global_state.dart';
-import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/pages/categories_page.dart';
 import 'package:venera/pages/comic_source_page.dart';
@@ -23,14 +20,19 @@ class ExplorePage extends StatefulWidget {
 }
 
 class _ExplorePageState extends State<ExplorePage>
-    with AutomaticKeepAliveClientMixin<ExplorePage> {
-  bool showFB = true;
-
-  double location = 0;
+    with TickerProviderStateMixin, AutomaticKeepAliveClientMixin<ExplorePage> {
+  late TabController controller;
 
   late List<String> pages;
 
-  final scrollController = ScrollController();
+  /// Per-tab state keys so the floating row can drive the active tab's filter
+  /// panel, and per-tab pagination handles for its "3/120" chip.
+  final Map<String, GlobalKey<_SingleExplorePageState>> _tabKeys = {};
+  final Map<String, ComicListPagination> _paginations = {};
+
+  /// Bumped when the active tab's filter state changes, so the filter button
+  /// in the floating row rebuilds.
+  final ValueNotifier<int> _floatingRevision = ValueNotifier(0);
 
   /// Keeps the explore pages of every source that is enabled in the settings.
   ///
@@ -93,21 +95,26 @@ class _ExplorePageState extends State<ExplorePage>
       List<String>.from(appdata.settings["explore_pages"]),
     );
     if (!pages.isEqualTo(explorePages)) {
+      var oldController = controller;
+      var newController = TabController(
+        length: explorePages.length,
+        vsync: this,
+      );
       setState(() {
         pages = explorePages;
+        controller = newController;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        oldController.dispose();
       });
     }
   }
 
   void onNaviItemTapped(int index) {
-    // The floating bar keeps pane order 0..paneItems.length-1; explore is the
-    // third pane. Tapping the active pane scrolls the page to the top.
     if (index == 2) {
-      scrollController.animateTo(
-        scrollController.position.minScrollExtent,
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.ease,
-      );
+      int page = controller.index;
+      String currentPageId = pages[page];
+      GlobalState.find<_SingleExplorePageState>(currentPageId).toTop();
     }
   }
 
@@ -122,6 +129,8 @@ class _ExplorePageState extends State<ExplorePage>
     pages = filterExplorePages(
       List<String>.from(appdata.settings["explore_pages"]),
     );
+    controller = TabController(length: pages.length, vsync: this);
+    controller.addListener(_onTabChanged);
     appdata.settings.addListener(onSettingsChanged);
     NaviPane.of(context).addNaviItemTapListener(onNaviItemTapped);
     super.initState();
@@ -130,39 +139,99 @@ class _ExplorePageState extends State<ExplorePage>
   @override
   void didChangeDependencies() {
     naviPane = NaviPane.of(context);
+    _updateFloatingContent();
     super.didChangeDependencies();
   }
 
   @override
   void dispose() {
-    scrollController.dispose();
+    controller.removeListener(_onTabChanged);
+    controller.dispose();
+    _floatingRevision.dispose();
     appdata.settings.removeListener(onSettingsChanged);
     naviPane?.removeNaviItemTapListener(onNaviItemTapped);
+    naviPane?.clearFloatingContent(this);
     super.dispose();
   }
 
-  void refresh() {
-    for (var page in pages) {
-      var state = GlobalState.findOrNull<_ExploreSectionState>(page);
-      if (state != null) {
-        state.refresh();
-      }
-    }
+  ComicListPagination _paginationOf(String page) =>
+      _paginations.putIfAbsent(page, () => ComicListPagination());
+
+  GlobalKey<_SingleExplorePageState> _keyOf(String page) =>
+      _tabKeys.putIfAbsent(page, () => GlobalKey());
+
+  void _onTabChanged() {
+    _updateFloatingContent();
   }
 
-  Widget buildFAB() => Material(
-    color: Colors.transparent,
-    child: FloatingActionButton(
-      key: const Key("FAB"),
-      onPressed: refresh,
-      tooltip: "Refresh".tl,
-      elevation: 1,
-      hoverElevation: 2,
-      backgroundColor: context.colorScheme.surfaceContainerHigh,
-      foregroundColor: context.colorScheme.onSurfaceVariant,
-      child: const Icon(Icons.refresh),
-    ),
-  );
+  /// Tab state reports a filter change (or came alive): refresh the row.
+  void _onTabStateChanged() {
+    _floatingRevision.value++;
+    _updateFloatingContent();
+  }
+
+  /// Hand the page chip (left) and the filter button (right) to the shell's
+  /// floating row.
+  void _updateFloatingContent() {
+    final pane = naviPane;
+    if (pane == null || pages.isEmpty) return;
+    final index = controller.index.clamp(0, pages.length - 1);
+    final page = pages[index];
+    final state = _tabKeys[page]?.currentState;
+    pane.takeFloatingContent(
+      owner: this,
+      leading: ComicPageChip(pagination: _paginationOf(page)),
+      trailing: (state?.supportsFilters ?? false)
+          ? _buildFilterButton(page)
+          : null,
+    );
+  }
+
+  /// Filter action above the nav bar, styled like the old refresh button.
+  Widget _buildFilterButton(String page) {
+    return ListenableBuilder(
+      listenable: _floatingRevision,
+      builder: (context, _) {
+        final state = _tabKeys[page]?.currentState;
+        if (state == null || !state.supportsFilters) {
+          return const SizedBox.shrink();
+        }
+        final summary = state.filterSummary;
+        final colorScheme = context.colorScheme;
+        return Tooltip(
+          message: summary.isEmpty ? "Filter".tl : summary,
+          child: Badge(
+            isLabelVisible: summary.isNotEmpty,
+            smallSize: 8,
+            backgroundColor: colorScheme.error,
+            child: Material(
+              color: colorScheme.surfaceContainerHigh.toOpacity(0.9),
+              shape: const CircleBorder(),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => state.showFilterPanel(),
+                child: SizedBox(
+                  width: 55,
+                  height: 55,
+                  child: Icon(
+                    Icons.filter_list,
+                    size: 26,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void refresh() {
+    int page = controller.index;
+    String currentPageId = pages[page];
+    GlobalState.find<_SingleExplorePageState>(currentPageId).refresh();
+  }
 
   ComicSource findSource(String page) {
     var comicSource = ComicSource.all().firstWhere(
@@ -180,6 +249,19 @@ class _ExplorePageState extends State<ExplorePage>
       return categoryTitle;
     }
     return page.ts(source.key);
+  }
+
+  TabPageSelectorItem buildSelectorItem(String page) {
+    final source = findSource(page);
+    final pageLabel = page.ts(source.key);
+    final categoryTitle = source.categoryData?.title;
+    return TabPageSelectorItem(
+      label: categoryTitle ?? source.name,
+      subtitle: categoryTitle == null && pageLabel != source.name
+          ? pageLabel
+          : null,
+      searchTerms: '${source.key} $page',
+    );
   }
 
   /// 长按发现页的标题：跳到「分类」页里同名的那一页。
@@ -201,7 +283,27 @@ class _ExplorePageState extends State<ExplorePage>
     CategoriesPage.openCategory(context, categoryKey);
   }
 
-  Widget buildBody(String i) => _ExploreSection(i, key: PageStorageKey(i));
+  Tab buildTab(String page) {
+    final source = findSource(page);
+    final label = tabLabel(page);
+    final canJump = source.categoryData != null;
+    return Tab(
+      key: Key(page),
+      child: GestureDetector(
+        onLongPress: canJump ? () => openCategoryOf(page) : null,
+        child: Text(label),
+      ),
+    );
+  }
+
+  Widget buildBody(String i) => Material(
+    child: _SingleExplorePage(
+      i,
+      key: _keyOf(i),
+      pagination: _paginationOf(i),
+      onStateChanged: _onTabStateChanged,
+    ),
+  );
 
   Widget buildEmpty() {
     var msg = "No Explore Pages".tl;
@@ -231,70 +333,31 @@ class _ExplorePageState extends State<ExplorePage>
       return buildEmpty();
     }
 
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: NotificationListener<ScrollNotification>(
-            onNotification: (notifications) {
-              if (notifications.metrics.axis == Axis.horizontal) {
-                if (!showFB) {
-                  setState(() {
-                    showFB = true;
-                  });
-                }
-                return true;
-              }
-
-              var current = notifications.metrics.pixels;
-              var overflow = notifications.metrics.outOfRange;
-              if (current > location && current != 0 && showFB) {
-                setState(() {
-                  showFB = false;
-                });
-              } else if ((current < location - 50 || current == 0) &&
-                  !showFB) {
-                setState(() {
-                  showFB = true;
-                });
-              }
-              if ((current > location || current < location - 50) &&
-                  !overflow) {
-                location = current;
-              }
-              return false;
-            },
-            child: SmoothCustomScrollView(
-              controller: scrollController,
-              scrollbarTopPadding: context.padding.top,
-              slivers: [
-                SliverPadding(padding: EdgeInsets.only(top: context.padding.top)),
-                for (var page in pages) buildBody(page),
-                SliverPadding(
-                  padding: EdgeInsets.only(
-                    bottom: math.max(context.padding.bottom, 16) + 72,
-                  ),
-                ),
-              ],
-            ),
-          ),
+    final selectorItems = pages.map(buildSelectorItem).toList();
+    Widget tabBar = Material(
+      child: AppTabBar(
+        key: PageStorageKey(pages.toString()),
+        tabs: pages.map(buildTab).toList(),
+        controller: controller,
+        trailing: TabPageSelectorButton(
+          controller: controller,
+          items: selectorItems,
+          onManage: addPage,
         ),
-        Positioned(
-          right: 16,
-          bottom: 16,
-          child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 150),
-            reverseDuration: const Duration(milliseconds: 150),
-            child: showFB ? buildFAB() : const SizedBox(),
-            transitionBuilder: (widget, animation) {
-              var tween = Tween<Offset>(
-                begin: const Offset(0, 1),
-                end: const Offset(0, 0),
-              );
-              return SlideTransition(
-                position: tween.animate(animation),
-                child: widget,
-              );
-            },
+      ),
+    ).paddingTop(context.padding.top);
+
+    return Column(
+      children: [
+        tabBar,
+        Expanded(
+          child: MediaQuery.removePadding(
+            context: context,
+            removeTop: true,
+            child: TabBarView(
+              controller: controller,
+              children: pages.map((e) => buildBody(e)).toList(),
+            ),
           ),
         ),
       ],
@@ -303,249 +366,6 @@ class _ExplorePageState extends State<ExplorePage>
 
   @override
   bool get wantKeepAlive => true;
-}
-
-/// One source's explore page rendered inline as a card section of the
-/// aggregated explore page: a title row plus the first screen of comics in a
-/// grid. Tapping the title (or "View more") opens the full page in its own
-/// route; long-pressing jumps to the matching category page.
-class _ExploreSection extends StatefulWidget {
-  const _ExploreSection(this.title, {super.key});
-
-  final String title;
-
-  @override
-  State<_ExploreSection> createState() => _ExploreSectionState();
-}
-
-class _ExploreSectionState extends AutomaticGlobalState<_ExploreSection> {
-  late final ExplorePageData data;
-  late final ComicSource source;
-
-  Object? _payload;
-  bool _loading = true;
-  String? _message;
-
-  VoidCallback? refreshHandler;
-
-  @override
-  void initState() {
-    super.initState();
-    source = ComicSource.all().firstWhere(
-      (s) => s.explorePages.any((page) => page.title == widget.title),
-    );
-    data = source.explorePages.firstWhere(
-      (page) => page.title == widget.title,
-    );
-  }
-
-  @override
-  void didChangeDependencies() {
-    refreshHandler = refresh;
-    super.didChangeDependencies();
-  }
-
-  @override
-  void refresh() {
-    setState(() {
-      _loading = true;
-      _message = null;
-      _payload = null;
-    });
-  }
-
-  @override
-  void update() {
-    setState(() {});
-  }
-
-  @override
-  String get key => widget.title;
-
-  Future<void> _load() async {
-    try {
-      if (data.loadMixed != null) {
-        var res = await data.loadMixed!(1);
-        if (res.error) {
-          _message = res.errorMessage;
-        } else {
-          var comics = <Comic>[];
-          var parts = <ExplorePagePart>[];
-          for (var item in res.data) {
-            if (item is ExplorePagePart) {
-              parts.add(item);
-            } else if (item is List<Comic>) {
-              comics.addAll(item);
-            }
-          }
-          _payload = (parts: parts, comics: comics);
-        }
-      } else if (data.loadMultiPart != null) {
-        var res = await data.loadMultiPart!();
-        if (res.error) {
-          _message = res.errorMessage;
-        } else {
-          _payload = (parts: res.data, comics: <Comic>[]);
-        }
-      } else if (data.loadPage != null) {
-        var res = await data.loadPage!(1);
-        if (res.error) {
-          _message = res.errorMessage;
-        } else {
-          _payload = (parts: <ExplorePagePart>[], comics: res.data);
-        }
-      } else {
-        _message = null;
-        _payload = null;
-      }
-    } catch (e, s) {
-      Log.error("Explore", e, s);
-      _message = e.toString();
-    } finally {
-      if (mounted) {
-        setState(() {
-          _loading = false;
-        });
-      }
-    }
-  }
-
-  Iterable<Widget> _buildTitleRow(BuildContext context) sync* {
-    yield SliverToBoxAdapter(
-      child: GestureDetector(
-        onLongPress: source.categoryData != null
-            ? () {
-                final categoryKey = source.categoryData?.key;
-                if (categoryKey == null) return;
-                final configured = List<String>.from(
-                  (appdata.settings['categories'] as List?)
-                          ?.whereType<String>() ??
-                      const [],
-                );
-                if (!configured.contains(categoryKey)) {
-                  configured.add(categoryKey);
-                  appdata.settings['categories'] = configured;
-                  appdata.saveData();
-                }
-                CategoriesPage.openCategory(context, categoryKey);
-              }
-            : null,
-        child: Container(
-          height: 56,
-          padding: const EdgeInsets.only(left: 16, right: 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  widget.title,
-                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              TextButton(
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(0, 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  foregroundColor: context.colorScheme.onSurfaceVariant,
-                ),
-                onPressed: () {
-                  context.to(() => SingleExplorePageView(widget.title));
-                },
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text("View more".tl),
-                    const SizedBox(width: 4),
-                    const Icon(Icons.chevron_right_rounded, size: 18),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Iterable<Widget> _buildContent(BuildContext context) sync* {
-    final record = _payload as ({List<ExplorePagePart> parts, List<Comic> comics})?;
-    if (record == null) {
-      yield const SliverToBoxAdapter(child: SizedBox());
-      return;
-    }
-    for (var part in record.parts) {
-      yield SliverToBoxAdapter(
-        child: Container(
-          height: 48,
-          padding: const EdgeInsets.only(left: 16, right: 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  part.title,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              if (part.viewMore != null)
-                TextButton(
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 48),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    foregroundColor: context.colorScheme.onSurfaceVariant,
-                  ),
-                  onPressed: () =>
-                      part.viewMore!.jump(App.mainNavigatorKey!.currentContext!),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text("View more".tl),
-                      const SizedBox(width: 4),
-                      const Icon(Icons.chevron_right_rounded, size: 18),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        ),
-      );
-      yield SliverGridComics(comics: part.comics);
-    }
-    if (record.comics.isNotEmpty) {
-      yield SliverGridComics(comics: record.comics);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_loading) {
-      _load();
-      return const SliverToBoxAdapter(
-        child: Center(child: CircularProgressIndicator()),
-      );
-    }
-    if (_message != null) {
-      return SliverToBoxAdapter(
-        child: NetworkError(
-          message: _message!,
-          withAppbar: false,
-          retry: refresh,
-        ),
-      );
-    }
-    return MultiSliver(
-      children: [
-        ..._buildTitleRow(context),
-        ..._buildContent(context),
-        const SliverPadding(padding: EdgeInsets.only(bottom: 16)),
-      ],
-    );
-  }
 }
 
 /// Shows a single explore page in its own route.
@@ -584,9 +404,21 @@ class SingleExplorePageView extends StatelessWidget {
 }
 
 class _SingleExplorePage extends StatefulWidget {
-  const _SingleExplorePage(this.title, {super.key});
+  const _SingleExplorePage(
+    this.title, {
+    super.key,
+    this.pagination,
+    this.onStateChanged,
+  });
 
   final String title;
+
+  /// Shared with the floating row's page chip.
+  final ComicListPagination? pagination;
+
+  /// Notifies the explore host when filter state / availability changes, so
+  /// the filter button in the floating row can appear and show its badge.
+  final VoidCallback? onStateChanged;
 
   @override
   State<_SingleExplorePage> createState() => _SingleExplorePageState();
@@ -638,6 +470,21 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       _filters.isNotEmpty &&
       (data.loadPageWithOptions != null || data.loadNextWithOptions != null);
 
+  /// Public surface for the floating row's filter button.
+  bool get supportsFilters => _supportsFilters;
+
+  void showFilterPanel() => _showFilterPanel();
+
+  /// "全部 · 中文" style summary of the selected filters, empty when untouched.
+  String get filterSummary {
+    final filters = _filters;
+    return [
+      for (var i = 0; i < filters.length; i++)
+        if (i < _filterValues.length)
+          _filterSummary(filters[i], _filterValues[i]),
+    ].where((e) => e.isNotEmpty).join(" · ");
+  }
+
   void onSettingsChanged() {
     var explorePages = appdata.settings["explore_pages"];
     if (!explorePages.contains(widget.title)) {
@@ -656,6 +503,9 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
           comicSourceKey = source.key;
           _filterValues = _loadFilterValues();
           appdata.settings.addListener(onSettingsChanged);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) widget.onStateChanged?.call();
+          });
           return;
         }
       }
@@ -675,7 +525,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
     super.build(context);
     if (data.loadMultiPart != null) {
       return _MultiPartExplorePage(
-        key: const PageStorageKey("comic_list"),
+        key: PageStorageKey("comic_list::${widget.title}"),
         data: data,
         controller: scrollController,
         comicSourceKey: comicSourceKey,
@@ -686,32 +536,27 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
     } else if (data.loadPage != null || data.loadNext != null) {
       final list = ComicList(
         enablePageStorage: true,
+        forceContinuous: true,
+        showPageSelector: false,
+        pagination: widget.pagination,
         loadPage: _supportsFilters && data.loadPageWithOptions != null
             ? (page) => data.loadPageWithOptions!(page, _filterValues)
             : data.loadPage,
         loadNext: _supportsFilters && data.loadNextWithOptions != null
             ? (next) => data.loadNextWithOptions!(next, _filterValues)
             : data.loadNext,
-        key: const PageStorageKey("comic_list"),
+        key: PageStorageKey("comic_list::${widget.title}"),
         controller: scrollController,
         refreshHandlerCallback: (c) {
           refreshHandler = c;
         },
       );
-      if (!_supportsFilters) {
-        return list;
-      }
-      return Column(
-        children: [
-          _buildFilterBar(context),
-          Expanded(child: list),
-        ],
-      );
+      return list;
     } else if (data.loadMixed != null) {
       return _MixedExplorePage(
         data,
         comicSourceKey,
-        key: const PageStorageKey("comic_list"),
+        key: PageStorageKey("comic_list::${widget.title}"),
         controller: scrollController,
         refreshHandlerCallback: (c) {
           refreshHandler = c;
@@ -743,36 +588,6 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       default:
         return filter.options[value] ?? value;
     }
-  }
-
-  Widget _buildFilterBar(BuildContext context) {
-    final filters = _filters;
-    final active = <String>[
-      for (var i = 0; i < filters.length; i++)
-        if (i < _filterValues.length)
-          _filterSummary(filters[i], _filterValues[i]),
-    ].where((e) => e.isNotEmpty).toList();
-    return SizedBox(
-      height: 48,
-      child: Row(
-        children: [
-          TextButton.icon(
-            onPressed: _showFilterPanel,
-            icon: const Icon(Icons.filter_list, size: 20),
-            label: Text("筛选".tl),
-          ),
-          Expanded(
-            child: Text(
-              active.join(" · "),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-          const SizedBox(width: 16),
-        ],
-      ),
-    );
   }
 
   Future<void> _showFilterPanel() async {
@@ -871,6 +686,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       appdata.settings[_filterStorageKey] = temp;
     });
     appdata.saveData();
+    widget.onStateChanged?.call();
     // Apply after the rebuild so the list reloads with the new values.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {

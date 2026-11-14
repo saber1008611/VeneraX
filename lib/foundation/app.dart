@@ -25,6 +25,17 @@ class _App {
 
   String get version => _version;
 
+  /// Test-only override for [version].
+  ///
+  /// [initBackgroundTask] is the production path that sets [_version], but it
+  /// also flips [isInitialized], which makes [JsEngine] call the plugin channel
+  /// `getApplicationSupportDirectory`. That channel does not exist under
+  /// `flutter test`, so integration probes that need a real version (to satisfy
+  /// each source's `minAppVersion`) had no way to set one without breaking the
+  /// engine. This keeps that path out of production code.
+  @visibleForTesting
+  set versionForTest(String value) => _version = value;
+
   bool get isWeb => kIsWeb;
 
   bool get isAndroid =>

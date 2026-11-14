@@ -379,7 +379,7 @@ class _Body extends StatefulWidget {
 }
 
 class _BodyState extends State<_Body> {
-  var url = "";
+  var url = appdata.settings['comicSourceListUrl']?.toString() ?? "";
 
   /// Working copy of the sources being rearranged. Non-null only in sort mode;
   /// the arrangement is persisted when the user confirms.
@@ -624,6 +624,15 @@ class _BodyState extends State<_Body> {
               spacing: 8,
               runSpacing: 8,
               children: [
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.download_outlined),
+                  label: Text("Install all from list".tl),
+                  onPressed: () {
+                    importAllFromListUrl(
+                      appdata.settings['comicSourceListUrl']?.toString() ?? '',
+                    );
+                  },
+                ),
                 FilledButton.icon(
                   icon: const Icon(Icons.collections_bookmark_outlined),
                   label: Text("Source Libraries".tl),
@@ -718,6 +727,79 @@ class _BodyState extends State<_Body> {
     appdata.saveData();
     App.forceRebuild();
     return true;
+  }
+
+  /// Downloads the catalog at [listUrl] and installs every source it offers
+  /// that is not already present. Serial on purpose: the install flow writes
+  /// to the shared comic_source directory and force-rebuilds the app.
+  Future<void> importAllFromListUrl(String listUrl) async {
+    if (listUrl.isEmpty) {
+      context.showMessage(message: "No source list url".tl);
+      return;
+    }
+    var controller = showLoadingDialog(App.rootContext);
+    var added = 0;
+    var skipped = 0;
+    var failed = 0;
+    try {
+      var res = await fetchSourceText(listUrl);
+      controller.close();
+      if (res.statusCode != 200 || res.data == null) {
+        context.showMessage(message: "Network error".tl);
+        return;
+      }
+      final entries = jsonDecode(res.data!) as List;
+      final installedKeys = ComicSource.all().map((e) => e.key).toSet();
+      for (var entry in entries) {
+        final key = entry["key"]?.toString();
+        if (key != null && installedKeys.contains(key)) {
+          skipped++;
+          continue;
+        }
+        var resolved = _resolveSourceDownloadUrl(
+          url: entry["url"]?.toString(),
+          fileName: entry["fileName"]?.toString(),
+          listUrl: listUrl,
+        );
+        if (resolved == null) {
+          failed++;
+          continue;
+        }
+        controller = showLoadingDialog(App.rootContext);
+        final ok = await _installSingleSource(resolved);
+        controller.close();
+        if (ok) {
+          added++;
+        } else {
+          failed++;
+        }
+      }
+      App.rootContext.showMessage(
+        message: "Installed @a, skipped @b, failed @c".tlParams({
+          "a": added.toString(),
+          "b": skipped.toString(),
+          "c": failed.toString(),
+        }),
+      );
+    } catch (e, s) {
+      controller.close();
+      context.showMessage(message: e.toString());
+      Log.error("Import sources", "$e\n$s");
+    }
+  }
+
+  /// One-shot install of a single source script: download, parse, register,
+  /// record pages. Shared by the import-all flow. Returns true on success.
+  Future<bool> _installSingleSource(String url) async {
+    try {
+      var fileName = ComicSourceParser.scriptFileName(url);
+      var res = await fetchSourceText(url);
+      if (res.data == null) return false;
+      return await addSource(res.data!, fileName);
+    } catch (e, s) {
+      Log.error("Add comic source", "$e\n$s");
+      return false;
+    }
   }
 }
 
