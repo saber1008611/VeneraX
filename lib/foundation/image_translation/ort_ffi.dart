@@ -17,7 +17,7 @@ import 'package:ffi/ffi.dart';
 /// indices below were extracted from onnxruntime_c_api.h and are valid for
 /// every 1.x release.
 class OrtRuntime {
-  OrtRuntime._(this._api, this._lib);
+  OrtRuntime._(this._api);
 
   static OrtRuntime? _instance;
 
@@ -26,8 +26,6 @@ class OrtRuntime {
   static final Map<String, OrtRuntime> _byPath = {};
 
   final Pointer<Pointer<Void>> _api;
-
-  final DynamicLibrary _lib;
 
   static const _ortApiVersion = 16;
 
@@ -63,51 +61,9 @@ class OrtRuntime {
     if (api == nullptr) {
       throw Exception('ONNX Runtime API version $_ortApiVersion unavailable');
     }
-    return OrtRuntime._(api, lib);
+    return OrtRuntime._(api);
   }
 
-  /// Appends a GPU execution provider to [options].
-  ///
-  /// Returns false when the loaded runtime was not built with that provider,
-  /// so the caller can fall back to the CPU path instead of failing the page.
-  bool appendExecutionProvider(
-    Pointer<Void> options,
-    String provider, {
-    void Function(String message)? onError,
-  }) {
-    try {
-      // Both appenders return OrtStatus*: null means success.
-      Pointer<Void> status;
-      switch (provider) {
-        case 'nnapi':
-          var append = _lib
-              .lookupFunction<
-                Pointer<Void> Function(Pointer<Void>, Uint32),
-                Pointer<Void> Function(Pointer<Void>, int)
-              >('OrtSessionOptionsAppendExecutionProvider_Nnapi');
-          status = append(options, 0);
-          break;
-        case 'dml':
-          var append = _lib
-              .lookupFunction<
-                Pointer<Void> Function(Pointer<Void>, Int32),
-                Pointer<Void> Function(Pointer<Void>, int)
-              >('OrtSessionOptionsAppendExecutionProvider_DML');
-          // Device id 0 is the default DirectML adapter.
-          status = append(options, 0);
-          break;
-        default:
-          return false;
-      }
-      if (status == nullptr) return true;
-      onError?.call(_getErrorMessage(status).toDartString());
-      _releaseStatus(status);
-      return false;
-    } catch (e) {
-      onError?.call('$e');
-      return false;
-    }
-  }
 
   static DynamicLibrary _openLibrary(String? libraryPath) {
     var candidates = <String Function()>[];
@@ -332,7 +288,6 @@ class OrtFfiSession {
     String modelPath, {
     int? intraOpThreads,
     String? libraryPath,
-    String? executionProvider,
   }) {
     var rt = OrtRuntime.open(libraryPath: libraryPath);
     var optionsOut = calloc<Pointer<Void>>();
@@ -351,25 +306,6 @@ class OrtFfiSession {
             >()
             .asFunction<Pointer<Void> Function(Pointer<Void>, int)>();
         rt._check(setThreads(options, intraOpThreads));
-      }
-      if (executionProvider != null) {
-        // A GPU provider the library was not built with is not fatal: the
-        // session simply keeps running on the CPU instead.
-        var appended = rt.appendExecutionProvider(
-          options,
-          executionProvider,
-          onError: (message) {
-            // ignore: avoid_print
-            print('Acnet: $executionProvider provider rejected: $message');
-          },
-        );
-        if (!appended) {
-          // ignore: avoid_print
-          print(
-            'Acnet: execution provider "$executionProvider" unavailable, '
-            'falling back to CPU',
-          );
-        }
       }
 
       // ORTCHAR_T is wchar_t (UTF-16) on Windows and char (UTF-8) elsewhere.

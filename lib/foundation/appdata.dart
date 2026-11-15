@@ -612,17 +612,18 @@ class Settings with ChangeNotifier {
     // NNAPI (Android) or DirectML (Windows) execution provider. The CPU thread
     // path stays the default because a provider that is missing or slower must
     // never make reading worse.
-    'readerAcnetUseGpu': false,
     // ncnn + Vulkan upscaling (Android). Same ACNet model on the phone GPU
     // instead of ONNX Runtime's CPU path; falls back automatically when the
     // native library or the driver refuses it.
-    'readerAcnetUseVulkan': true,
-    'readerAcnetDirect': 'progressive',
-    // Native tiled surfaces bypass Flutter's image pipeline. Off by default:
-    // they can show another page's texture after the pool recycles an id.
-    'readerAcnetSurface': false,
+    // Native tiled surfaces bypass Flutter's image pipeline: Flutter has to
+    // upload the whole page bitmap on its first paint, and that upload is the
+    // one cost scheduling cannot hide.
       // Pixel budget for a super-resolved page: standard/balanced/sharp.
       'readerAcnetQuality': 'sharp',
+      // Banded rendering splits a page into 256 px strips so only the visible
+      // ones are decoded. Kept behind a switch while it is measured against the
+      // plain whole-page path.
+      'readerAcnetBands': false,
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
     // flashing only helps an e-ink panel, so it must not follow sync to a phone.
     'einkFullRefresh': false,

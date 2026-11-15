@@ -326,9 +326,7 @@ ImageProvider _createImageProviderFromKey(
       translationConfig.mode,
     );
   }
-  final enhanceStamp = AcnetUpscaler.instance.isDirect
-      ? 0
-      : AcnetUpscaler.instance.upgradeStampFor(
+  final enhanceStamp = AcnetUpscaler.instance.upgradeStampFor(
     ImageDownloader.imageCacheKey(
       imageKey,
       reader.type.comicSource?.key,
@@ -437,32 +435,5 @@ Future<void> _precacheImageEntry(
     ),
     context,
   );
-  await _warmTextureEntry(entry, context);
 }
 
-/// Renders the enhanced copy of [entry] onto the GPU while the view is idle.
-///
-/// Decoding alone is not enough: Flutter uploads an image the first time it is
-/// painted, and one 3.7 MP page is a 15 MB upload — more than a 144 Hz frame
-/// budget. Doing it here costs one offscreen render now and saves the spike
-/// later, when the page actually scrolls into view.
-Future<void> _warmTextureEntry(
-  _ContinuousReaderEntry entry,
-  BuildContext context,
-) async {
-  final imageKey = entry.imageKey;
-  if (imageKey == null) return;
-  final upscaler = AcnetUpscaler.instance;
-  if (!upscaler.isEnabled) return;
-  final reader = context.reader;
-  final eid =
-      reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
-  await upscaler.warmTexture(
-    ImageDownloader.imageCacheKey(
-      imageKey,
-      reader.type.comicSource?.key,
-      reader.cid,
-      eid,
-    ),
-  );
-}

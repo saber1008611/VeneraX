@@ -130,22 +130,6 @@ class ReaderImageProvider
   ) {
     final upscaler = AcnetUpscaler.instance;
     if (upscaler.isEnabled) {
-      // A page warmed while the view was idle already owns its texture, so
-      // painting it now is a blit. That is the difference between a 15 MB
-      // upload inside a 6.9 ms frame budget and nothing at all.
-      final warm = upscaler.warmImage(diskCacheKey);
-      if (warm != null) {
-        return OneFrameImageStreamCompleter(
-          SynchronousFuture(ImageInfo(image: warm)),
-          informationCollector: () sync* {
-            yield DiagnosticsProperty<ImageProvider>(
-              'Image provider: $this (warm texture, $key)',
-              this,
-              style: DiagnosticsTreeStyle.errorProperty,
-            );
-          },
-        );
-      }
       final pixels = upscaler.peekPixels(diskCacheKey);
       if (pixels != null) {
         return OneFrameImageStreamCompleter(
@@ -160,66 +144,9 @@ class ReaderImageProvider
         );
       }
     }
-    if (upscaler.isEnabled && upscaler.isDirect) {
-      return OneFrameImageStreamCompleter(
-        _loadEnhanced(key, upscaler),
-        informationCollector: () sync* {
-          yield DiagnosticsProperty<ImageProvider>(
-            'Image provider: $this (enhancing, $key)',
-            this,
-            style: DiagnosticsTreeStyle.errorProperty,
-          );
-        },
-      );
-    }
     return super.loadImage(key, decode);
   }
 
-  /// Loads the page and lets the model work on it before anything is drawn.
-  Future<ImageInfo> _loadEnhanced(
-    image_provider.ReaderImageProvider key,
-    AcnetUpscaler upscaler,
-  ) async {
-    // A real controller, not Stream.empty(): the download path reports progress
-    // through it while scrolling, and an empty stream has no add().
-    final chunks = StreamController<ImageChunkEvent>();
-    final Uint8List bytes;
-    try {
-      bytes = await _loadRaw(chunks, () {});
-    } finally {
-      // Not awaited: nobody listens to this controller, and the done future of
-      // a never-listened StreamController never completes. Awaiting it here is
-      // what parked every page on a spinner forever.
-      unawaited(chunks.close());
-    }
-    // Enhanced on an earlier run: draw the file and skip the model entirely.
-    final persisted = await upscaler.cachedBytes(diskCacheKey);
-    if (persisted != null) {
-      final codec = await ui.instantiateImageCodec(persisted);
-      try {
-        final frame = await codec.getNextFrame();
-        return ImageInfo(image: frame.image, scale: 1.0);
-      } finally {
-        codec.dispose();
-      }
-    }
-    final pixels = await upscaler.upscaleAwait(
-      cacheKey: diskCacheKey,
-      page: page,
-      bytes: bytes,
-      chapterEid: eid,
-    );
-    if (pixels != null) {
-      return _imageFromPixels(pixels);
-    }
-    final codec = await ui.instantiateImageCodec(bytes);
-    try {
-      final frame = await codec.getNextFrame();
-      return ImageInfo(image: frame.image, scale: 1.0);
-    } finally {
-      codec.dispose();
-    }
-  }
 
   static Future<ImageInfo> _imageFromPixels(AcnetPixels pixels) async {
     final buffer = await ui.ImmutableBuffer.fromUint8List(pixels.rgba);

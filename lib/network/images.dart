@@ -376,8 +376,9 @@ abstract class ImageDownloader {
       // Hold a slot for the request: the page on screen must not queue behind
       // the preload window, and a burst of requests is what makes a site
       // rate-limit one of them and retry it seconds later.
-      await ImageLoadQueue.acquire(priority);
+      final slot = ImageLoadQueue.request(priority);
       try {
+        await slot.ready;
         configs['headers'] ??= {'user-agent': webUA};
 
         if (configs['onLoadFailed'] is JSInvokable) {
@@ -468,6 +469,8 @@ abstract class ImageDownloader {
         );
         return;
       } catch (e) {
+        // The load was abandoned while it waited for a slot; nothing to retry.
+        if (e is ImageLoadCancelled) rethrow;
         // The source's own recovery hook takes priority over the generic
         // net-retry below: onLoadFailed is how a source re-signs / refreshes an
         // expired image URL, which typically surfaces as a 403/401 (a
@@ -515,7 +518,7 @@ abstract class ImageDownloader {
         // 4xx（非 429）或重试次数耗尽：重试无益，快速失败。
         rethrow;
       } finally {
-        ImageLoadQueue.release();
+        ImageLoadQueue.cancel(slot);
         if (onLoadFailed != null) {
           (configs['onLoadFailed'] as JSInvokable).free();
         }

@@ -1266,75 +1266,19 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   widget.onChanged?.call("enableReaderAcnetUpscale");
                 },
               ),
-              if (appdata.settings['enableReaderAcnetUpscale'] == true &&
-                  App.isAndroid)
-                _SwitchSetting(
-                  title: "使用 Vulkan 超分".tl,
-                  subtitle:
-                      "在手机 GPU 上跑同一个模型，CPU 完全不参与像素处理；驱动不支持时自动回落到上面的方式"
-                          .tl,
-                  settingKey: "readerAcnetUseVulkan",
-                  onChanged: () {
-                    setState(() {});
-                    widget.onChanged?.call("readerAcnetUseVulkan");
-                  },
-                ),
-              if (appdata.settings['enableReaderAcnetUpscale'] == true &&
-                  App.isAndroid)
-                _SwitchSetting(
-                  title: "原生分块渲染（实验）".tl,
-                  subtitle:
-                      "用原生视图按条带解码并绘制超分页，不经过 Flutter 的图片管线。已知问题：翻页后偶发页面错位，排查中"
-                          .tl,
-                  settingKey: "readerAcnetSurface",
-                  onChanged: () {
-                    setState(() {});
-                    widget.onChanged?.call("readerAcnetSurface");
-                  },
-                ),
               if (appdata.settings['enableReaderAcnetUpscale'] == true)
                 SelectSetting(
-                  title: "超分画质".tl,
+                  title: "\u8d85\u5206\u753b\u8d28".tl,
                   settingKey: "readerAcnetQuality",
                   optionTranslation: {
-                    "balanced": "平衡（约 3.0 MP）".tl,
-                    "sharp": "清晰（约 3.7 MP）".tl,
+                    "balanced": "\u5e73\u8861\uff08\u7ea6 3.0 MP\uff09".tl,
+                    "sharp": "\u6e05\u6670\uff08\u7ea6 3.7 MP\uff09".tl,
                   },
                   help:
-                      "超分输出保留多少像素。清晰档基本保留模型的全部细节；平衡档会压缩到约 3 MP，翻页稍快一点，但细节会少一些。"
+                      "\u8d85\u5206\u8f93\u51fa\u4fdd\u7559\u591a\u5c11\u50cf\u7d20\u3002\u6e05\u6670\u6863\u57fa\u672c\u4fdd\u7559\u6a21\u578b\u7684\u5168\u90e8\u7ec6\u8282\uff1b\u5e73\u8861\u6863\u4f1a\u538b\u7f29\u5230\u7ea6 3 MP\uff0c\u7ffb\u9875\u7a0d\u5feb\u4e00\u70b9\uff0c\u4f46\u7ec6\u8282\u4f1a\u5c11\u4e00\u4e9b\u3002"
                           .tl,
                   onChanged: () {
                     widget.onChanged?.call("readerAcnetQuality");
-                  },
-                ),
-              if (appdata.settings['enableReaderAcnetUpscale'] == true)
-                SelectSetting(
-                  title: "超分显示方式".tl,
-                  settingKey: "readerAcnetDirect",
-                  optionTranslation: {
-                    "progressive": "渐进（先原图，再换清晰）".tl,
-                    "direct": "直接（等超分完成才显示）".tl,
-                  },
-                  help:
-                      "渐进：翻页立刻出图，清晰版稍后替换——每页要多解码、多上传一次纹理，滑动时容易掉帧。直接：等超分算完才显示，一页只上传一次，几乎不掉帧，代价是每页要多等半秒左右。"
-                          .tl,
-                  onChanged: () {
-                    widget.onChanged?.call("readerAcnetDirect");
-                  },
-                ),
-              if (appdata.settings['enableReaderAcnetUpscale'] == true &&
-                  App.isAndroid)
-                _AcnetBenchmarkSetting(),
-              if (appdata.settings['enableReaderAcnetUpscale'] == true)
-                _SwitchSetting(
-                  title: "使用 GPU 超分（实验）".tl,
-                  subtitle:
-                      "安卓走 NNAPI、Windows 走 DirectML；驱动不支持时自动回落到 CPU 线程路径"
-                          .tl,
-                  settingKey: "readerAcnetUseGpu",
-                  onChanged: () {
-                    setState(() {});
-                    widget.onChanged?.call("readerAcnetUseGpu");
                   },
                 ),
               if (appdata.settings['enableReaderAcnetUpscale'] == true)
@@ -1981,60 +1925,3 @@ class __CustomImageProcessingState extends State<_CustomImageProcessing> {
 /// [AcnetTier.boostWindow] and [AcnetTier.idleWindow]). It is measured rather
 /// than guessed because two devices of the same generation can differ by more
 /// than three times on this model.
-class _AcnetBenchmarkSetting extends StatefulWidget {
-  const _AcnetBenchmarkSetting();
-
-  @override
-  State<_AcnetBenchmarkSetting> createState() => _AcnetBenchmarkSettingState();
-}
-
-class _AcnetBenchmarkSettingState extends State<_AcnetBenchmarkSetting> {
-  bool _running = false;
-
-  String _tierName(AcnetTier tier) => switch (tier) {
-    AcnetTier.fast => "Fast".tl,
-    AcnetTier.mid => "Average".tl,
-    AcnetTier.slow => "Slow".tl,
-    AcnetTier.unknown => "Not measured yet".tl,
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final upscaler = AcnetUpscaler.instance;
-    final tier = upscaler.tier;
-    final msPerMegapixel = upscaler.benchmarkMsPerMegapixel;
-    final subtitle = tier == AcnetTier.unknown || msPerMegapixel <= 0
-        ? "Measure how fast this device runs the model; the reader prepares more pages ahead on a fast device and fewer on a slow one"
-              .tl
-        : "@tier · @ms ms per megapixel · @pages page(s) prepared ahead".tlParams({
-            "tier": _tierName(tier),
-            "ms": msPerMegapixel,
-            "pages": upscaler.boostWindow,
-          });
-    return ListTile(
-      title: Text("Super-resolution speed test".tl),
-      subtitle: Text(subtitle),
-      trailing: _running
-          ? const SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          : TextButton(onPressed: _run, child: Text("Run".tl)),
-      onTap: _running ? null : _run,
-    );
-  }
-
-  Future<void> _run() async {
-    if (_running) return;
-    setState(() => _running = true);
-    final result = await AcnetUpscaler.instance.benchmarkDevice();
-    if (!mounted) return;
-    setState(() => _running = false);
-    if (result == null) {
-      context.showMessage(
-        message: "The native pipeline is not available on this device".tl,
-      );
-    }
-  }
-}

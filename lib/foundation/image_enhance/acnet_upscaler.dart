@@ -6,13 +6,14 @@ import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:image/image.dart' as img;
 import 'package:flutter/services.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_enhance/acnet_core.dart';
+import 'package:venera/pages/reader/banded_page.dart';
 import 'package:venera/foundation/image_enhance/acnet_benchmark.dart';
 import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
-import 'package:venera/foundation/image_enhance/acnet_texture_cache.dart';
 import 'package:venera/foundation/log.dart';
 
 /// Where one reader page sits in the super-resolution pipeline.
@@ -47,7 +48,6 @@ class AcnetUpscaler {
 
   /// Set when the GPU provider failed on this device, so later pages go
   /// straight to the CPU path instead of failing once each.
-  bool _gpuDisabled = false;
 
   static String _keyOf(String diskCacheKey) =>
       md5.convert(utf8.encode(diskCacheKey)).toString();
@@ -165,11 +165,6 @@ class AcnetUpscaler {
   /// row while the reader is scrolling.
   DateTime? _lastPreempt;
 
-  /// Enhanced pages rendered once while the view was idle, so painting them
-  /// during a scroll is a blit instead of a full texture upload.
-  final AcnetTextureCache _textures = AcnetTextureCache(capacity: 3);
-  final Map<String, Size> _enhancedSizes = {};
-
   /// Tells the queue which page is on screen; it and the next one go first.
   void setCurrentPage(int page) {
     if (page == _currentPage) return;
@@ -234,59 +229,6 @@ class AcnetUpscaler {
     _sessionBatch++;
     _bump();
     unawaited(_pump());
-  }
-
-  /// Pages waiting for the model before they can be shown (direct mode).
-  final Map<String, Completer<AcnetPixels?>> _directWaiters = {};
-
-  /// Enhances one page and waits for the result (direct mode).
-  ///
-  /// Completes with the enhanced pixels, or with null when the page was
-  /// skipped, failed, or the wait timed out — the caller then draws the
-  /// original, so a page is never lost to a stalled model.
-  Future<AcnetPixels?> upscaleAwait({
-    required Uint8List bytes,
-    required String cacheKey,
-    required int page,
-    String? chapterEid,
-  }) {
-    if (!isEnabled || bytes.isEmpty) return Future.value(null);
-    final key = _keyOf(cacheKey);
-    final cached = _pixels[key];
-    if (cached != null) return Future.value(cached);
-    if (_failed.contains(key)) return Future.value(null);
-    // Page already enhanced in an earlier session: the caller reads the file,
-    // waiting for a worker that has nothing to do would only add a timeout.
-    if (_done.contains(key)) return Future.value(null);
-    final existing = _directWaiters[key];
-    if (existing != null) return existing.future;
-    final completer = Completer<AcnetPixels?>();
-    _directWaiters[key] = completer;
-    if (!_queue.any((request) => request.key == key) &&
-        !_inflight.contains(key) &&
-        !_done.contains(key)) {
-      _queue.add(
-        AcnetUpscaleRequest(
-          key: key,
-          cacheKey: cacheKey,
-          page: page,
-          bytes: bytes,
-          priority: page == _currentPage || page == _currentPage + 1 ? 1 : 0,
-          sequence: _sequence++,
-          chapterEid: chapterEid ?? _currentChapter,
-        ),
-      );
-      _sessionBatch++;
-      _bump();
-      unawaited(_pump());
-    }
-    return completer.future.timeout(
-      const Duration(seconds: 8),
-      onTimeout: () {
-        _directWaiters.remove(key);
-        return null;
-      },
-    );
   }
 
   /// Starts a fresh status batch (chapter changed) so the bottom-left bar
@@ -370,7 +312,7 @@ class AcnetUpscaler {
         return null;
       }
       final bytes = await file.readAsBytes();
-      if (!_looksLikeCompletePng(bytes)) {
+      if (!_looksLikeCompleteImage(bytes)) {
         // Left over from an interrupted write: drop it and let the queue
         // regenerate the page instead of handing the decoder junk.
         await file.delete();
@@ -389,6 +331,19 @@ class AcnetUpscaler {
 
   /// Cheap sanity check: a PNG starts with the signature and ends with an
   /// IEND chunk. Anything else is a partial write left by a killed process.
+  static bool _looksLikeCompleteImage(Uint8List bytes) {
+    // The full-page copy is written as JPEG (a PNG of a 3 MP page costs ~300 ms
+    // of CPU per page for no visible gain); bands stay PNG.
+    if (bytes.length > 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[bytes.length - 2] == 0xFF &&
+        bytes[bytes.length - 1] == 0xD9) {
+      return true;
+    }
+    return _looksLikeCompletePng(bytes);
+  }
+
   static bool _looksLikeCompletePng(Uint8List bytes) {
     if (bytes.length < 64) return false;
     const signature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -454,7 +409,6 @@ class AcnetUpscaler {
         _queue.sort(_compareRequests);
         final request = _queue.removeAt(0);
         if (_done.contains(request.key) || _failed.contains(request.key)) {
-          _directWaiters.remove(request.key)?.complete(_pixels[request.key]);
           continue;
         }
         _activePage = request.page;
@@ -493,17 +447,8 @@ class AcnetUpscaler {
             _bump();
           } else {
             _markFailed(request.key);
-            _directWaiters.remove(request.key)?.complete(null);
           }
           continue;
-        }
-        // A caller in direct mode is waiting on this page. Complete it even
-        // when upscalePage returned early (page already cached, skipped, or
-        // paused): leaving it pending parks the page on a spinner until the
-        // timeout.
-        final waiter = _directWaiters.remove(request.key);
-        if (waiter != null && !waiter.isCompleted) {
-          waiter.complete(_pixels[request.key]);
         }
       }
     } finally {
@@ -527,39 +472,8 @@ class AcnetUpscaler {
   /// Whether the user turned the feature on.
   bool get isEnabled => appdata.settings['enableReaderAcnetUpscale'] == true;
 
-  /// Shows the page only once the model has finished with it.
-  ///
-  /// The default (progressive) draws the original at once and swaps the sharp
-  /// copy in later; that swap is one extra decode and one extra multi-megabyte
-  /// texture upload per page, which is what shows up as a hitch on a 144 Hz
-  /// panel. In direct mode a page is decoded and uploaded exactly once, the way
-  /// it is with the feature off, at the cost of a spinner until the model is
-  /// done.
-  bool get isDirect => appdata.settings['readerAcnetDirect'] == 'direct';
-
-  /// True while the reader is being scrolled/swiped. Model inference is paused
-  /// for the duration: a tile loop saturates the big cores and the memory
-  /// bus, which costs frames exactly when the UI needs them.
-  ///
-  /// The paused page simply shows the original image instead of waiting; its
-  /// next load request (after scrolling ends) picks the cache back up.
-  static bool get busy => _busy;
 
   static Timer? _scrollIdleTimer;
-
-  /// Call on every scroll tick. Parks the model until the view has been still
-  /// for a moment: a fling sends no events of its own after the finger lifts,
-  /// so every tick re-arms the timer instead of waiting for a scroll-end event
-  /// that a fling never delivers.
-  /// Leaves the scroll gate immediately (reader closed while scrolling).
-  static void resumeAfterScroll() {
-    _scrollIdleTimer?.cancel();
-    _scrollIdleTimer = null;
-    busy = false;
-    // The page the reader stopped on was drawn from the raw file while the view
-    // was moving; now that it is still it may pick up the enhanced copy.
-    instance.upgraded.value++;
-  }
 
   static void notifyScrollActivity() {
     AcnetNcnn.instance?.touch();
@@ -570,7 +484,17 @@ class AcnetUpscaler {
       busy = false;
     });
   }
+  /// Called when the reader goes away, so the queue does not stay paused.
+  static void resumeAfterScroll() {
+    _scrollIdleTimer?.cancel();
+    _scrollIdleTimer = null;
+    busy = false;
+  }
+
   static bool _busy = false;
+
+  /// Whether the view is moving, so the queue should not start new pages.
+  static bool get busy => _busy;
   static set busy(bool value) {
     if (_busy == value) return;
     _busy = value;
@@ -584,6 +508,7 @@ class AcnetUpscaler {
       // and only that one, so a single page swaps instead of every visible one.
       instance._enhancedPages.add(instance._currentPage);
       instance._flushPendingSwaps();
+      unawaited(instance._flushCacheWrites());
     }
   }
 
@@ -717,83 +642,60 @@ class AcnetUpscaler {
 
   /// True when this page should run on the native Vulkan pipeline.
   bool get _useNcnn =>
-      !_ncnnDisabled &&
-      _ncnnParamPath != null &&
-      _ncnnBinPath != null &&
-      appdata.settings['readerAcnetUseVulkan'] != false;
+      !_ncnnDisabled && _ncnnParamPath != null && _ncnnBinPath != null;
 
-  /// Prepares the native Vulkan pipeline during idle time (see
-  /// [AcnetWorker.warmup]). Does nothing when the ONNX Runtime path is active.
-  /// The enhanced copy of [diskCacheKey] on disk, when it is there.
-  ///
-  /// Uses a synchronous stat so callers can decide inside build without an
-  /// await; the file only appears after a finished pass, so a miss just means
-  /// this page is not enhanced yet.
-  File? enhancedFileSync(String diskCacheKey) {
-    if (!isEnabled) return null;
-    final file = File('$_cacheDir/${_keyOf(diskCacheKey)}.png');
-    try {
-      return file.existsSync() ? file : null;
-    } catch (_) {
-      return null;
-    }
-  }
 
-  /// Pixel size of the enhanced copy, read from the PNG header.
+  final Map<String, BandedPageData?> _bands = {};
+
+  /// Bands of an enhanced page, or null when it has none yet.
   ///
-  /// The native surface has no intrinsic size of its own, so the reader needs
-  /// it to reserve the page slot before the first frame arrives.
-  Size? enhancedSizeSync(String diskCacheKey) {
+  /// The reader draws these one slice at a time, so a page never arrives as a
+  /// single multi-megabyte texture upload.
+  BandedPageData? enhancedBandsSync(String diskCacheKey) {
     if (!isEnabled) return null;
     final key = _keyOf(diskCacheKey);
-    final cached = _enhancedSizes[key];
-    if (cached != null) return cached;
-    final file = File('$_cacheDir/$key.png');
+    if (_bands.containsKey(key)) return _bands[key];
+    BandedPageData? data;
     try {
-      if (!file.existsSync()) return null;
-      final raf = file.openSync();
-      try {
-        final header = raf.readSync(24);
-        if (header.length < 24) return null;
-        // PNG: 8-byte signature, then IHDR length/type, then big-endian w/h.
-        final w = (header[16] << 24) | (header[17] << 16) | (header[18] << 8) | header[19];
-        final h = (header[20] << 24) | (header[21] << 16) | (header[22] << 8) | header[23];
-        if (w <= 0 || h <= 0) return null;
-        final size = Size(w.toDouble(), h.toDouble());
-        _enhancedSizes[key] = size;
-        return size;
-      } finally {
-        raf.closeSync();
+      final meta = File('$_cacheDir/$key.meta');
+      if (meta.existsSync()) {
+        final parts = meta.readAsStringSync().split(',');
+        if (parts.length == 4) {
+          final w = int.tryParse(parts[0]);
+          final h = int.tryParse(parts[1]);
+          final band = int.tryParse(parts[2]);
+          final count = int.tryParse(parts[3]);
+          if (w != null && h != null && band != null && count != null) {
+            final files = <File>[];
+            for (var i = 0; i < count; i++) {
+              final slice = File('$_cacheDir/$key.b$i.jpg');
+              if (!slice.existsSync()) {
+                files.clear();
+                break;
+              }
+              files.add(slice);
+            }
+            if (files.isNotEmpty) {
+              data = BandedPageData(
+                width: w,
+                height: h,
+                bandHeight: band,
+                files: files,
+                full: File('$_cacheDir/$key.png'),
+              );
+            }
+          }
+        }
       }
     } catch (_) {
-      return null;
+      data = null;
     }
+    _bands[key] = data;
+    return data;
   }
 
-  /// The enhanced copy of [diskCacheKey] as an image the engine already holds,
-  /// or null when it is not warm. Clones share the texture, so the caller may
-  /// hand it to the image cache and let it be disposed there.
-  ui.Image? warmImage(String diskCacheKey) {
-    if (!isEnabled) return null;
-    return _textures.take(_keyOf(diskCacheKey));
-  }
 
-  /// Renders the enhanced copy of [diskCacheKey] onto the GPU ahead of time.
-  ///
-  /// Does nothing when the page has no enhanced copy yet: the queue will warm
-  /// it the next time the view goes idle.
-  Future<void> warmTexture(String diskCacheKey) async {
-    if (!isEnabled) return;
-    final key = _keyOf(diskCacheKey);
-    if (_textures.isWarm(key)) return;
-    final file = File('$_cacheDir/$key.png');
-    try {
-      if (!await file.exists()) return;
-    } catch (_) {
-      return;
-    }
-    await _textures.warm(key, file);
-  }
+
 
   Future<void> warmup() async {
     final param = _ncnnParamPath;
@@ -973,21 +875,12 @@ class AcnetUpscaler {
       _markFailed(key);
       return null;
     }
-    final useGpu =
-        !_gpuDisabled && appdata.settings['readerAcnetUseGpu'] == true;
     final usedNcnn = _useNcnn;
-    AcnetJob buildJob({
-      String? executionProvider,
-      String? libraryPath,
-      String? ncnnParam,
-      String? ncnnBin,
-    }) => AcnetJob(
+    AcnetJob buildJob({String? ncnnParam, String? ncnnBin}) => AcnetJob(
           modelPath: modelPath,
           rgba: source.rgba,
           width: source.width,
           height: source.height,
-          executionProvider: executionProvider,
-          libraryPath: libraryPath,
           ncnnParamPath: ncnnParam,
           ncnnBinPath: ncnnBin,
           capWidth: _outputWidthCap,
@@ -996,8 +889,6 @@ class AcnetUpscaler {
         );
 
     final job = buildJob(
-      executionProvider: useGpu ? AcnetGpu.provider : null,
-      libraryPath: useGpu ? AcnetGpu.libraryPath : null,
       ncnnParam: usedNcnn ? _ncnnParamPath : null,
       ncnnBin: usedNcnn ? _ncnnBinPath : null,
     );
@@ -1010,7 +901,6 @@ class AcnetUpscaler {
       _bump();
     }
 
-    final gpuProvider = job.executionProvider;
     late AcnetUpscaleResult result;
     try {
       result = await _runJob(job, report);
@@ -1039,10 +929,7 @@ class AcnetUpscaler {
           'ncnn/Vulkan failed (${e.message}); falling back to ONNX Runtime.',
         );
         _ncnnDisabled = true;
-        final ortJob = buildJob(
-          executionProvider: useGpu ? AcnetGpu.provider : null,
-          libraryPath: useGpu ? AcnetGpu.libraryPath : null,
-        );
+        final ortJob = buildJob();
         try {
           result = await _runJob(ortJob, report);
           if (result.skipped) {
@@ -1054,33 +941,10 @@ class AcnetUpscaler {
           _markFailed(key);
           return null;
         }
-      } else if (gpuProvider == null) {
+      } else {
         Log.error('AcnetUpscaler', e.message);
         _markFailed(key);
         return null;
-      } else {
-        // Some drivers (Mali/Immortalis in particular) accept the GPU provider
-        // but then fail every inference. Retry this page on the CPU session and
-        // keep the feature on the CPU for the rest of the session.
-        Log.warning(
-          'AcnetUpscaler',
-          'GPU provider "$gpuProvider" failed (${e.message}); '
-          'falling back to the CPU path.',
-        );
-        _gpuDisabled = true;
-        _dropWorker();
-        final cpuJob = buildJob();
-        try {
-          result = await _runJob(cpuJob, report);
-          if (result.skipped) {
-            _markFailed(key);
-            return null;
-          }
-        } on AcnetException catch (e2) {
-          Log.error('AcnetUpscaler', e2.message);
-          _markFailed(key);
-          return null;
-        }
       }
     }
     final pixels = AcnetPixels(
@@ -1089,25 +953,17 @@ class AcnetUpscaler {
       result.outputHeight,
     );
     _rememberPixels(key, pixels);
-    _directWaiters.remove(key)?.complete(pixels);
     // Persisting is off the critical path: the PNG only has to exist before the
     // next app launch, so it is encoded on its own isolate while the reader is
     // already drawing the pixels above.
     unawaited(_writeCachePng(cacheFile, pixels));
     _done.add(key);
     _stamps[key] = (_stamps[key] ?? 0) + 1;
-    if (isDirect) {
-      // Nothing to swap: the page is drawn from these pixels the moment the
-      // caller receives them.
-    } else if (_paused) {
-      _swapPending = true;
-    } else if (page == _currentPage) {
-      // Only the page on screen is worth swapping right away. Handing the
-      // reader a new provider for an off-screen page would decode and upload
-      // a multi-megapixel bitmap for something nobody can see; those pages
-      // pick the sharp copy up whenever they are built again.
-      upgraded.value = upgraded.value + 1;
-    }
+    // Swap the moment the page is ready, even mid-scroll: waiting for the view
+    // to settle made the reader show a stale, soft page for the whole scroll,
+    // which felt worse than the frame it costs.
+    _enhancedPages.add(page);
+    upgraded.value = upgraded.value + 1;
     _ratio.remove(key);
     _bump();
     Log.info(
@@ -1135,14 +991,92 @@ class AcnetUpscaler {
       final rgba = pixels.rgba;
       final width = pixels.width;
       final height = pixels.height;
-      final png = await Isolate.run(
-        () => encodePngRgba(rgba, width, height),
-        debugName: 'acnet-png-encode',
+      final encoded = await Isolate.run(
+        () => _encodeCache(rgba, width, height),
+        debugName: 'acnet-page-encode',
       );
-      await _writeCache(file, png);
+      final key = file.uri.pathSegments.last.replaceAll('.png', '');
+      final dir = file.parent;
+      for (var i = 0; i < encoded.bands.length; i++) {
+        await _writeCache(File('${dir.path}/$key.b$i.jpg'), encoded.bands[i]);
+      }
+      await _writeCache(
+        File('${dir.path}/$key.meta'),
+        Uint8List.fromList(
+          utf8.encode(
+            '${pixels.width},${pixels.height},'
+            '${encoded.bandHeight},${encoded.bands.length}',
+          ),
+        ),
+      );
+      await _writeCache(file, encoded.full);
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Could not persist enhanced page: $e');
     }
+  }
+
+  final List<({File file, AcnetPixels pixels})> _pendingCacheWrites = [];
+  bool _flushingCacheWrites = false;
+
+  /// Persists pages that finished while the reader was moving.
+  Future<void> _flushCacheWrites() async {
+    if (_flushingCacheWrites) return;
+    _flushingCacheWrites = true;
+    try {
+      while (_pendingCacheWrites.isNotEmpty && !_paused) {
+        final next = _pendingCacheWrites.removeAt(0);
+        await _writeCachePng(next.file, next.pixels);
+      }
+    } finally {
+      _flushingCacheWrites = false;
+    }
+  }
+
+  /// Full-page JPEG plus horizontal bands, encoded off the UI isolate.
+  ///
+  /// Bands exist so the reader can upload a page one slice at a time: a whole
+  /// 1462x2050 page is a single ~15 MB texture and lands as a dropped frame on
+  /// a 144 Hz panel, while a 256 px band is ~1.5 MB and fits the frame budget.
+  static ({Uint8List full, List<Uint8List> bands, int bandHeight}) _encodeCache(
+    Uint8List rgba,
+    int width,
+    int height,
+  ) {
+    const bandHeight = 256;
+    final bands = <Uint8List>[];
+    for (var y = 0; y < height; y += bandHeight) {
+      final remaining = height - y;
+      final rows = remaining < bandHeight ? remaining : bandHeight;
+      final slice = Uint8List(width * rows * 4);
+      for (var row = 0; row < rows; row++) {
+        final from = ((y + row) * width) * 4;
+        slice.setRange(row * width * 4, (row + 1) * width * 4, rgba, from);
+      }
+      // JPEG: a photographic band compresses to ~200 KB instead of ~900 KB as
+      // PNG, and decodes in about half the time, which matters because the
+      // reader decodes these while scrolling.
+      bands.add(
+        Uint8List.fromList(
+          img.encodeJpg(
+            img.Image.fromBytes(
+              width: width,
+              height: rows,
+              bytes: slice.buffer,
+              numChannels: 4,
+            ),
+            quality: 88,
+          ),
+        ),
+      );
+    }
+    final image = img.Image.fromBytes(
+      width: width,
+      height: height,
+      bytes: rgba.buffer,
+      numChannels: 4,
+    );
+    final full = Uint8List.fromList(img.encodeJpg(image, quality: 92));
+    return (full: full, bands: bands, bandHeight: bandHeight);
   }
 
   /// Enhanced pages kept in memory so the reader can draw them without a PNG
@@ -1167,7 +1101,6 @@ class AcnetUpscaler {
   }
 
   void _markFailed(String key) {
-    _directWaiters.remove(key)?.complete(null);
     _failed.add(key);
     _ratio.remove(key);
     _bump();
@@ -1341,8 +1274,7 @@ class AcnetUpscaler {
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }
-      _textures.clear();
-      Log.info('AcnetUpscaler', 'Cache cleared');
+        Log.info('AcnetUpscaler', 'Cache cleared');
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Cache clear failed: $e');
     }

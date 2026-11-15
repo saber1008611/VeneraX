@@ -9,6 +9,13 @@ import 'dart:async';
 /// rate limit, and on a cloud library it is what the WebDAV server queues
 /// behind other requests: the page being read then arrives *after* its
 /// neighbours, which is what made page 2 show up seconds after pages 1 and 3.
+///
+/// A slot is handed out as a [Slot] rather than a bare future because a load
+/// can be abandoned while it is still queued (the reader closes, the page
+/// scrolls away). A bare future could not be taken back: the abandoned waiter
+/// was eventually granted a slot that nobody ever released, and after a few of
+/// those every later page waited forever — the reader showed a spinner that
+/// never resolved, on every source.
 class ImageLoadQueue {
   ImageLoadQueue._();
 
@@ -24,30 +31,51 @@ class ImageLoadQueue {
 
   static int _running = 0;
 
-  static final List<_Waiter> _waiters = [];
+  static final List<Slot> _waiters = [];
 
-  /// Waits for a download slot. Always pair with [release].
-  static Future<void> acquire([int priority = page]) {
+  /// Asks for a download slot. Always pair with [cancel] in a `finally`.
+  static Slot request([int priority = page]) {
+    final slot = Slot._(priority);
     if (_running < maxConcurrent && _waiters.isEmpty) {
       _running++;
-      return Future<void>.value();
+      slot._granted = true;
+      slot.completer.complete();
+      return slot;
     }
-    final waiter = _Waiter(priority);
     // Insert behind every waiter with the same or a stronger priority, so a
     // preload never overtakes a page that is on screen.
     var index = _waiters.length;
     while (index > 0 && _waiters[index - 1].priority > priority) {
       index--;
     }
-    _waiters.insert(index, waiter);
-    return waiter.completer.future;
+    _waiters.insert(index, slot);
+    return slot;
   }
 
-  static void release() {
+  /// Gives the slot back, or drops the request when it is still queued.
+  ///
+  /// Safe to call more than once and safe to call on a request that was never
+  /// granted, which is what makes it usable from a `finally` on an abandoned
+  /// load.
+  static void cancel(Slot slot) {
+    if (slot._released) return;
+    slot._released = true;
+    if (slot._granted) {
+      _handOff();
+      return;
+    }
+    _waiters.remove(slot);
+    if (!slot.completer.isCompleted) {
+      slot.completer.completeError(const ImageLoadCancelled());
+    }
+  }
+
+  static void _handOff() {
     if (_waiters.isNotEmpty) {
       // Hand the slot straight to the next waiter instead of freeing it, so a
       // download started right after this one cannot jump the queue.
       final waiter = _waiters.removeAt(0);
+      waiter._granted = true;
       if (!waiter.completer.isCompleted) waiter.completer.complete();
       return;
     }
@@ -61,10 +89,27 @@ class ImageLoadQueue {
   static int get running => _running;
 }
 
-class _Waiter {
-  _Waiter(this.priority);
+/// A request for a download slot.
+class Slot {
+  Slot._(this.priority);
 
   final int priority;
 
   final completer = Completer<void>();
+
+  bool _granted = false;
+
+  bool _released = false;
+
+  /// Completes when the slot is held; throws [ImageLoadCancelled] if the
+  /// request was dropped before that.
+  Future<void> get ready => completer.future;
+}
+
+/// Thrown into a load that was abandoned while waiting for a slot.
+class ImageLoadCancelled implements Exception {
+  const ImageLoadCancelled();
+
+  @override
+  String toString() => 'ImageLoadCancelled';
 }

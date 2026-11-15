@@ -39,8 +39,6 @@ class AcnetJob {
     required this.height,
     this.tile = acnetTile,
     this.pad = acnetPad,
-    this.executionProvider,
-    this.libraryPath,
     this.ncnnParamPath,
     this.ncnnBinPath,
     this.encodedSource,
@@ -57,10 +55,8 @@ class AcnetJob {
   final int pad;
 
   /// GPU provider requested for this page (`nnapi` / `dml`), null for CPU.
-  final String? executionProvider;
 
   /// Runtime library to load instead of the bundled one (Windows DirectML).
-  final String? libraryPath;
 
   /// When both are set, the page runs through ncnn + Vulkan instead of ONNX
   /// Runtime. Android only: the library ships with the APK.
@@ -93,8 +89,6 @@ class AcnetJob {
     height: height,
     tile: tile,
     pad: pad,
-    executionProvider: executionProvider,
-    libraryPath: libraryPath,
     ncnnParamPath: ncnnParamPath,
     ncnnBinPath: ncnnBinPath,
     capWidth: capWidth,
@@ -105,34 +99,6 @@ class AcnetJob {
 
 /// Where the GPU build of the runtime lives, and which provider suits the
 /// platform. Everything degrades to the CPU path when it is unavailable.
-class AcnetGpu {
-  AcnetGpu._();
-
-  static String? get provider {
-    if (Platform.isAndroid) return 'nnapi';
-    if (Platform.isWindows) return libraryPath == null ? null : 'dml';
-    return null;
-  }
-
-  /// Windows needs a DirectML build of the runtime; the bundled one only has
-  /// the CPU provider, so the DLL is looked up next to the executable.
-  static String? get libraryPath {
-    if (!Platform.isWindows) return null;
-    final override = Platform.environment['ORT_GPU_LIBRARY'];
-    if (override != null && override.isNotEmpty) {
-      return File(override).existsSync() ? override : null;
-    }
-    final exe = File(Platform.resolvedExecutable);
-    final dir = exe.parent;
-    final candidate = File(
-      '${dir.path}${Platform.pathSeparator}onnxruntime_dml.dll',
-    );
-    return candidate.existsSync() ? candidate.path : null;
-  }
-
-  static bool get isAvailable => provider != null;
-}
-
 class AcnetResult {
   const AcnetResult(this.rgba, this.width, this.height);
 
@@ -166,8 +132,6 @@ class AcnetCore {
   AcnetCore(
     this.modelPath, {
     int? intraOpThreads,
-    this.executionProvider,
-    this.libraryPath,
   }) : _intraOpThreads =
            intraOpThreads ??
            // Four threads measured within 1% of eight (the tile loop is
@@ -180,15 +144,12 @@ class AcnetCore {
   /// Threads ONNX Runtime is allowed to use inside one inference.
   final int _intraOpThreads;
 
-  /// GPU execution provider name (`nnapi`, `dml`), or null for the CPU path.
   ///
   /// Kept as a string so the runtime decides: a library built without that
   /// provider simply reports false and the session stays on the CPU.
-  final String? executionProvider;
 
   /// Runtime library loaded from disk instead of the bundled one, used when a
   /// GPU build ships next to the app (Windows DirectML).
-  final String? libraryPath;
 
   OrtFfiSession? _session;
   int _scale = 0;
@@ -199,8 +160,6 @@ class AcnetCore {
     final session = OrtFfiSession.open(
       modelPath,
       intraOpThreads: _intraOpThreads,
-      libraryPath: libraryPath,
-      executionProvider: executionProvider,
     );
     // Discover the scale factor once per session with a tiny probe pass, so a
     // different ACNet export (2x/4x) works without code changes.
@@ -699,15 +658,10 @@ void _acnetWorkerMain(SendPort replyTo) {
         return;
       }
 
-      if (core == null ||
-          core!.modelPath != job.modelPath ||
-          core!.executionProvider != job.executionProvider ||
-          core!.libraryPath != job.libraryPath) {
+      if (core == null || core!.modelPath != job.modelPath) {
         core?.close();
         core = AcnetCore(
           job.modelPath,
-          executionProvider: job.executionProvider,
-          libraryPath: job.libraryPath,
         );
       }
       final active = core!;

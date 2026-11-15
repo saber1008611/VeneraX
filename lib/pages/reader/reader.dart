@@ -36,7 +36,7 @@ import 'package:venera/foundation/gallery_page_shifts.dart';
 import 'package:venera/foundation/global_state.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
-import 'package:venera/foundation/image_enhance/acnet_tiled_surface.dart';
+import 'package:venera/pages/reader/banded_page.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
@@ -348,6 +348,13 @@ class _ReaderState extends State<Reader>
     var missed = 0;
     for (final t in _frameTimings) {
       final ms = t.totalSpan.inMicroseconds / 1000;
+      if (ms > 12) {
+        Log.info(
+          'ReaderFrames',
+          'slow ${ms.round()}ms build=${(t.buildDuration.inMicroseconds / 1000).round()} '
+          'raster=${(t.rasterDuration.inMicroseconds / 1000).round()}',
+        );
+      }
       total.add(ms.round());
       if (ms > 16) janky++;
       // Same criterion as the platform's "Janky frames (legacy)" counter: the
@@ -505,8 +512,13 @@ class _ReaderState extends State<Reader>
       // bitmaps while the frame is being rasterized - that shows up as jank
       // exactly when scrolling. Give the cache room to keep a chapter's worth
       // of enhanced pages decoded.
-      final budget = (availableRAM * 0.22).round();
-      maxImageCacheSize = budget.clamp(300 << 20, 640 << 20);
+      // Measured on the tablet: with a 500 MB budget the process held
+      // 961 MB of graphics buffers, the GPU started thrashing and the reader
+      // felt unresponsive even though the frame times looked fine. An enhanced
+      // page is ~12 MB of texture, so ~12 pages is plenty for the visible
+      // window; anything beyond that only adds memory pressure.
+      final budget = (availableRAM * 0.05).round();
+      maxImageCacheSize = budget.clamp(96 << 20, 192 << 20);
     } else if (availableRAM < 1 << 30) {
       maxImageCacheSize = 100 << 20;
     } else if (availableRAM < 2 << 30) {
@@ -1353,12 +1365,32 @@ abstract mixin class _ReaderLocation {
         _pendingPage = page;
         _animationCount++;
         update();
-        _imageViewController!.animateToPage(page).then((_) {
+        // The turn must always release the pointer guard, even when the
+        // animation future never completes (a detached view, a cancelled
+        // scroll activity). A stuck counter leaves the whole reader
+        // unresponsive because AbsorbPointer keeps swallowing every touch.
+        var settled = false;
+        void settleTurn() {
+          if (settled) return;
+          settled = true;
           _animationCount--;
           if (_pendingPage == page) {
             _pendingPage = null;
           }
           update();
+        }
+
+        _imageViewController!
+            .animateToPage(page)
+            .then((_) => settleTurn(), onError: (_) => settleTurn());
+        Future.delayed(const Duration(seconds: 2), () {
+          if (!settled) {
+            Log.warning(
+              'Reader',
+              'Turn animation never completed; releasing the pointer guard.',
+            );
+          }
+          settleTurn();
         });
       } else {
         this.page = page;
