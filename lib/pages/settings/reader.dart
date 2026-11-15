@@ -1279,6 +1279,19 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                     widget.onChanged?.call("readerAcnetUseVulkan");
                   },
                 ),
+              if (appdata.settings['enableReaderAcnetUpscale'] == true &&
+                  App.isAndroid)
+                _SwitchSetting(
+                  title: "原生分块渲染（实验）".tl,
+                  subtitle:
+                      "用原生视图按条带解码并绘制超分页，不经过 Flutter 的图片管线。已知问题：翻页后偶发页面错位，排查中"
+                          .tl,
+                  settingKey: "readerAcnetSurface",
+                  onChanged: () {
+                    setState(() {});
+                    widget.onChanged?.call("readerAcnetSurface");
+                  },
+                ),
               if (appdata.settings['enableReaderAcnetUpscale'] == true)
                 SelectSetting(
                   title: "超分画质".tl,

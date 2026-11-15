@@ -618,6 +618,9 @@ class Settings with ChangeNotifier {
     // native library or the driver refuses it.
     'readerAcnetUseVulkan': true,
     'readerAcnetDirect': 'progressive',
+    // Native tiled surfaces bypass Flutter's image pipeline. Off by default:
+    // they can show another page's texture after the pool recycles an id.
+    'readerAcnetSurface': false,
       // Pixel budget for a super-resolved page: standard/balanced/sharp.
       'readerAcnetQuality': 'sharp',
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:

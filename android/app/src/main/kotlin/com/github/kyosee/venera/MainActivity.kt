@@ -37,6 +37,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterFragmentActivity() {
+    private var acnetTiledSurface: AcnetTiledSurface? = null
+
     var volumeListen = VolumeListen()
     var listening = false
 
@@ -136,6 +138,11 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         GeneratedPluginRegistrant.registerWith(flutterEngine)
+        // Enhanced pages are drawn straight onto a GPU surface instead of
+        // going through Flutter's image pipeline (see AcnetTiledSurface).
+        acnetTiledSurface = AcnetTiledSurface(flutterEngine).also {
+            it.register(flutterEngine.dartExecutor.binaryMessenger)
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/openlist")
             .setMethodCallHandler { call, result ->
                 if (call.method != "invoke") {

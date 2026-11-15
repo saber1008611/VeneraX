@@ -36,6 +36,7 @@ import 'package:venera/foundation/gallery_page_shifts.dart';
 import 'package:venera/foundation/global_state.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
+import 'package:venera/foundation/image_enhance/acnet_tiled_surface.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';

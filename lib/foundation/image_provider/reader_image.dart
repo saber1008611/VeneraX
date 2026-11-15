@@ -130,6 +130,22 @@ class ReaderImageProvider
   ) {
     final upscaler = AcnetUpscaler.instance;
     if (upscaler.isEnabled) {
+      // A page warmed while the view was idle already owns its texture, so
+      // painting it now is a blit. That is the difference between a 15 MB
+      // upload inside a 6.9 ms frame budget and nothing at all.
+      final warm = upscaler.warmImage(diskCacheKey);
+      if (warm != null) {
+        return OneFrameImageStreamCompleter(
+          SynchronousFuture(ImageInfo(image: warm)),
+          informationCollector: () sync* {
+            yield DiagnosticsProperty<ImageProvider>(
+              'Image provider: $this (warm texture, $key)',
+              this,
+              style: DiagnosticsTreeStyle.errorProperty,
+            );
+          },
+        );
+      }
       final pixels = upscaler.peekPixels(diskCacheKey);
       if (pixels != null) {
         return OneFrameImageStreamCompleter(

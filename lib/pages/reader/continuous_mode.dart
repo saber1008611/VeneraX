@@ -969,6 +969,51 @@ class _ContinuousModeState extends State<_ContinuousMode>
     });
   }
 
+
+  /// The enhanced page as a native surface, or null when there is none yet.
+  Widget? _enhancedSurfaceOf(
+    String imageKey,
+    int page,
+    double? width,
+    double? height,
+  ) {
+    final upscaler = AcnetUpscaler.instance;
+    if (!upscaler.isEnabled) return null;
+    if (appdata.settings['readerAcnetSurface'] != true) return null;
+    final reader = context.reader;
+    final eid =
+        reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ?? '0';
+    final diskKey = ImageDownloader.imageCacheKey(
+      imageKey,
+      reader.type.comicSource?.key,
+      reader.cid,
+      eid,
+    );
+    final file = upscaler.enhancedFileSync(diskKey);
+    if (file == null) return null;
+    // Paired with the native "create" log, this proves which page each texture
+    // belongs to when a page appears in the wrong place.
+    Log.info('AcnetSurface', 'page=$page key=${file.path}');
+    final surface = AcnetTiledSurface(key: ValueKey(file.path), path: file.path);
+    // A Texture paints nothing until it has a size, and an unsized one inside a
+    // scroll view collapses to zero height (the page looked blank). The aspect
+    // comes from the enhanced PNG header, which is the same aspect as its
+    // source, so the swap never moves the layout.
+    final size = upscaler.enhancedSizeSync(diskKey);
+    final aspect = size == null ? null : size.width / size.height;
+    final w = width != null && width.isFinite ? width : null;
+    final h = height != null && height.isFinite ? height : null;
+    Widget sized = aspect == null
+        ? surface
+        : AspectRatio(aspectRatio: aspect, child: surface);
+    if (w != null && h != null) {
+      return SizedBox(width: w, height: h, child: sized);
+    }
+    if (w != null) return SizedBox(width: w, child: sized);
+    if (h != null) return SizedBox(height: h, child: sized);
+    return sized;
+  }
+
   Future<void> _precacheAheadIdle(_ContinuousReaderEntry current) async {
     if (!mounted || AcnetUpscaler.busy) return;
     final idx = _indexOfEntry(current.chapter, current.page);
@@ -984,6 +1029,20 @@ class _ContinuousModeState extends State<_ContinuousMode>
       if (!entry.isImage) continue;
       if (!mounted || AcnetUpscaler.busy) return;
       await _precacheImageEntry(entry, context);
+      final key = entry.imageKey;
+      if (key != null) {
+        final eid =
+            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+            context.reader.eid;
+        final diskKey = ImageDownloader.imageCacheKey(
+          key,
+          reader.type.comicSource?.key,
+          reader.cid,
+          eid,
+        );
+        final file = AcnetUpscaler.instance.enhancedFileSync(diskKey);
+        if (file != null) unawaited(warmAcnetSurface(file.path));
+      }
       decoded++;
     }
   }
@@ -1240,6 +1299,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
       width = double.infinity;
     }
     Widget imageOf(String key, int page) {
+      // A finished page is shown through a native surface: Flutter would have
+      // to upload the whole 15 MB bitmap the first time it paints it, which is
+      // the one thing no amount of scheduling can hide. The surface has the
+      // same aspect as its source, so swapping to it never moves the layout.
+      final surface = _enhancedSurfaceOf(key, page, width, height);
+      if (surface != null) return surface;
       return ComicImage(
         gaplessPlayback: true,
         filterQuality: FilterQuality.medium,

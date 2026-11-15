@@ -12,6 +12,7 @@ import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_enhance/acnet_core.dart';
 import 'package:venera/foundation/image_enhance/acnet_benchmark.dart';
 import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
+import 'package:venera/foundation/image_enhance/acnet_texture_cache.dart';
 import 'package:venera/foundation/log.dart';
 
 /// Where one reader page sits in the super-resolution pipeline.
@@ -163,6 +164,11 @@ class AcnetUpscaler {
   /// When the last pass was interrupted, so preemption cannot happen twice in a
   /// row while the reader is scrolling.
   DateTime? _lastPreempt;
+
+  /// Enhanced pages rendered once while the view was idle, so painting them
+  /// during a scroll is a blit instead of a full texture upload.
+  final AcnetTextureCache _textures = AcnetTextureCache(capacity: 3);
+  final Map<String, Size> _enhancedSizes = {};
 
   /// Tells the queue which page is on screen; it and the next one go first.
   void setCurrentPage(int page) {
@@ -718,6 +724,77 @@ class AcnetUpscaler {
 
   /// Prepares the native Vulkan pipeline during idle time (see
   /// [AcnetWorker.warmup]). Does nothing when the ONNX Runtime path is active.
+  /// The enhanced copy of [diskCacheKey] on disk, when it is there.
+  ///
+  /// Uses a synchronous stat so callers can decide inside build without an
+  /// await; the file only appears after a finished pass, so a miss just means
+  /// this page is not enhanced yet.
+  File? enhancedFileSync(String diskCacheKey) {
+    if (!isEnabled) return null;
+    final file = File('$_cacheDir/${_keyOf(diskCacheKey)}.png');
+    try {
+      return file.existsSync() ? file : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Pixel size of the enhanced copy, read from the PNG header.
+  ///
+  /// The native surface has no intrinsic size of its own, so the reader needs
+  /// it to reserve the page slot before the first frame arrives.
+  Size? enhancedSizeSync(String diskCacheKey) {
+    if (!isEnabled) return null;
+    final key = _keyOf(diskCacheKey);
+    final cached = _enhancedSizes[key];
+    if (cached != null) return cached;
+    final file = File('$_cacheDir/$key.png');
+    try {
+      if (!file.existsSync()) return null;
+      final raf = file.openSync();
+      try {
+        final header = raf.readSync(24);
+        if (header.length < 24) return null;
+        // PNG: 8-byte signature, then IHDR length/type, then big-endian w/h.
+        final w = (header[16] << 24) | (header[17] << 16) | (header[18] << 8) | header[19];
+        final h = (header[20] << 24) | (header[21] << 16) | (header[22] << 8) | header[23];
+        if (w <= 0 || h <= 0) return null;
+        final size = Size(w.toDouble(), h.toDouble());
+        _enhancedSizes[key] = size;
+        return size;
+      } finally {
+        raf.closeSync();
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The enhanced copy of [diskCacheKey] as an image the engine already holds,
+  /// or null when it is not warm. Clones share the texture, so the caller may
+  /// hand it to the image cache and let it be disposed there.
+  ui.Image? warmImage(String diskCacheKey) {
+    if (!isEnabled) return null;
+    return _textures.take(_keyOf(diskCacheKey));
+  }
+
+  /// Renders the enhanced copy of [diskCacheKey] onto the GPU ahead of time.
+  ///
+  /// Does nothing when the page has no enhanced copy yet: the queue will warm
+  /// it the next time the view goes idle.
+  Future<void> warmTexture(String diskCacheKey) async {
+    if (!isEnabled) return;
+    final key = _keyOf(diskCacheKey);
+    if (_textures.isWarm(key)) return;
+    final file = File('$_cacheDir/$key.png');
+    try {
+      if (!await file.exists()) return;
+    } catch (_) {
+      return;
+    }
+    await _textures.warm(key, file);
+  }
+
   Future<void> warmup() async {
     final param = _ncnnParamPath;
     final bin = _ncnnBinPath;
@@ -1264,6 +1341,7 @@ class AcnetUpscaler {
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }
+      _textures.clear();
       Log.info('AcnetUpscaler', 'Cache cleared');
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Cache clear failed: $e');
