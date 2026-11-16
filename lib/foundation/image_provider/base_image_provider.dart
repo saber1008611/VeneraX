@@ -15,6 +15,41 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
 
   static const int maxImagePixel = 2560 * 1440;
 
+  /// Hard ceiling for a decode that follows [decodeMaxWidth]: the width alone
+  /// does not bound the pixel count of a very tall strip.
+  static const int maxDecodePixels = 12 * 1024 * 1024;
+
+  /// Width, in physical pixels, the reader paints this image at; 0 when the
+  /// caller cannot know it.
+  ///
+  /// [maxImagePixel] knows nothing about the screen. A page that fills a
+  /// 1840 px viewport was shrunk to 3.69 MP — softer than the display and one
+  /// needless resample — while a page that only ever appears inside a
+  /// half-width spread kept its full size. Decoding to the painted width is
+  /// what the mature readers do: SubsamplingScaleImageView decodes tiles at
+  /// `setMinimumTileDpi(180)`, and Mangayomi slices long images to the
+  /// viewport.
+  int get decodeMaxWidth => 0;
+
+  /// The `getTargetSize` hook handed to the decoder when [enableResize] is on.
+  TargetImageSize _resizeTarget(int width, int height) {
+    if (width <= 0 || height <= 0) {
+      return TargetImageSize(width: width, height: height);
+    }
+    final maxWidth = decodeMaxWidth;
+    if (maxWidth <= 0) return _getTargetSize(width, height);
+    // Never upscale: a source narrower than the viewport is already paying for
+    // nothing.
+    var targetWidth = width <= maxWidth ? width : maxWidth;
+    var targetHeight = (height * targetWidth / width).round();
+    if (targetWidth * targetHeight > maxDecodePixels) {
+      final ratio = sqrt(maxDecodePixels / (targetWidth * targetHeight));
+      targetWidth = (targetWidth * ratio).round();
+      targetHeight = (targetHeight * ratio).round();
+    }
+    return TargetImageSize(width: targetWidth, height: targetHeight);
+  }
+
   static TargetImageSize _getTargetSize(int width, int height) {
     // ignore invalid size
     if (width <= 0 || height <= 0) {
@@ -122,7 +157,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         final buffer = await ImmutableBuffer.fromUint8List(data);
         final codec = await decode(
           buffer,
-          getTargetSize: enableResize ? _getTargetSize : null,
+          getTargetSize: enableResize ? _resizeTarget : null,
         );
         // Only the header has been parsed at this point. The pixel decode runs
         // later, when the framework pulls the first frame, and its failure is

@@ -1107,15 +1107,30 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // a page costs one full-size texture upload on the raster thread, so a slow
     // device prepares none and a fast one may do three. Stretching this to six
     // once measured worse (4.26% vs 2.83% of frames over budget).
-    final window = AcnetUpscaler.instance.idleWindow;
+    //
+    // A device that has never been graded (a fresh install, before the ACNet
+    // benchmark ran) reports zero here, which silently turned decode-ahead off
+    // altogether: every page was then decoded on the frame it scrolled in. One
+    // page is the minimum that keeps the next page prepared without competing
+    // with a fling.
+    final window = math.max(AcnetUpscaler.instance.idleWindow, 1);
     if (window <= 0) return;
     var decoded = 0;
     for (var i = idx + 1; i < _entries.length && decoded < window; i++) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
       if (!mounted || AcnetUpscaler.busy) return;
-      await _precacheImageEntry(entry, context);
+      final provider = await _precacheImageEntry(entry, context);
       decoded++;
+      // Decoding is only half of what a cold page costs: the texture upload
+      // happens on the frame the page is first *drawn*, 24~26 ms of raster work
+      // on the tablet. Pay it here, while nothing is moving, instead of in the
+      // middle of the next fling. See [ImageTextureWarmer].
+      if (provider == null || !mounted || AcnetUpscaler.busy) continue;
+      final warmMs = await ImageTextureWarmer.warm(provider);
+      if (warmMs != null) {
+        Log.info('ReaderWarmup', 'page=${entry.page} upload=${warmMs}ms');
+      }
     }
   }
 
@@ -1399,7 +1414,20 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   /// Builds a single image entry widget, tagged with its position key so the
   /// scroll listener can read its render box.
+  /// Wraps [entry]'s page in a listener for [AcnetUpscaler.upgraded].
+  ///
+  /// A page swaps from the raw scan to the enhanced copy when its enhancement
+  /// lands, and the provider key carries a stamp for that swap. Only this page
+  /// needs to rebuild for it; see the note in [ReaderState._onPageEnhanced].
   Widget _buildImageEntry(_ContinuousReaderEntry entry) {
+    if (!AcnetUpscaler.instance.isEnabled) return _buildImageEntryBody(entry);
+    return ValueListenableBuilder<int>(
+      valueListenable: AcnetUpscaler.instance.upgraded,
+      builder: (context, _, __) => _buildImageEntryBody(entry),
+    );
+  }
+
+  Widget _buildImageEntryBody(_ContinuousReaderEntry entry) {
     double? width, height;
     if (reader.mode == ReaderMode.continuousLeftToRight ||
         reader.mode == ReaderMode.continuousRightToLeft) {

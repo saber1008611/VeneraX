@@ -282,13 +282,36 @@ class _ReaderImagesState extends State<_ReaderImages> {
   }
 }
 
+/// Width, in physical pixels, the reader paints one page at.
+///
+/// Every reading mode lays a single page out across the viewport, so the
+/// viewport width is the painted width; the "图片缩放" slider may grow a page
+/// past it, and that factor has to be honoured or a zoomed-in page would be
+/// decoded below the size it is drawn at.
+///
+/// 0 means "unknown" and keeps the provider's fixed pixel budget.
+int _decodeWidthFor(BuildContext context) {
+  final media = MediaQuery.maybeOf(context);
+  if (media == null) return 0;
+  final reader = context.reader;
+  final raw = appdata.settings.getReaderSetting(
+    reader.cid,
+    reader.type.sourceKey,
+    'mergeDoublePageSize',
+  );
+  final percent = raw is num ? raw.toDouble() : 100;
+  final factor = (percent / 100).clamp(0.2, 3.0);
+  final width = media.size.width * media.devicePixelRatio * factor;
+  if (!width.isFinite || width <= 0) return 0;
+  return width.round();
+}
+
 ImageProvider _createImageProviderFromKey(
   String imageKey,
   BuildContext context,
   int page, {
   int? chapter,
-}) {
-  var reader = context.reader;
+}) {  var reader = context.reader;
   final chapterNumber = chapter ?? reader.chapter;
   final eid =
       reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
@@ -345,6 +368,7 @@ ImageProvider _createImageProviderFromKey(
     enableResize: reader
         .mode
         .isContinuous, // For continuous mode, we need to resize the image to improve performance
+    decodeMaxWidth: _decodeWidthFor(context),
     translationKey: translationKey,
     legacyTranslationKey: legacyTranslationKey,
     translationConfig: translationConfig,
@@ -420,20 +444,24 @@ void _preDownloadImageEntry(
   );
 }
 
-Future<void> _precacheImageEntry(
+/// Decodes [entry]'s page into the image cache and hands the provider back.
+///
+/// The provider is the key the caller needs to warm the texture: the cache is
+/// keyed by provider equality, so passing a fresh provider to
+/// [ImageTextureWarmer] resolves the same [ui.Image] this precache produced.
+Future<ImageProvider?> _precacheImageEntry(
   _ContinuousReaderEntry entry,
   BuildContext context,
 ) async {
   final imageKey = entry.imageKey;
-  if (imageKey == null) return;
-  await precacheImage(
-    _createImageProviderFromKey(
-      imageKey,
-      context,
-      entry.page,
-      chapter: entry.chapter,
-    ),
+  if (imageKey == null) return null;
+  final provider = _createImageProviderFromKey(
+    imageKey,
     context,
+    entry.page,
+    chapter: entry.chapter,
   );
+  await precacheImage(provider, context);
+  return provider;
 }
 

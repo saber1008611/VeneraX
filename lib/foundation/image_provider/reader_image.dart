@@ -6,6 +6,7 @@ import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/js_engine.dart';
+import 'package:venera/foundation/perf_probe.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
@@ -42,6 +43,7 @@ class ReaderImageProvider
     this.eid,
     this.page, {
     this.enableResize = false,
+    this.decodeMaxWidth = 0,
     this.translationKey,
     this.legacyTranslationKey,
     this.translationConfig,
@@ -94,6 +96,11 @@ class ReaderImageProvider
   @override
   final bool enableResize;
 
+  /// Width, in physical pixels, the reader paints this page at. See
+  /// [BaseImageProvider.decodeMaxWidth]; 0 keeps the old fixed pixel budget.
+  @override
+  final int decodeMaxWidth;
+
   /// Read the processed image header without allocating its full bitmap.
   Future<Size> readDimensions(void Function() checkStop) async {
     final chunks = StreamController<ImageChunkEvent>.broadcast();
@@ -129,9 +136,19 @@ class ReaderImageProvider
     ImageDecoderCallback decode,
   ) {
     final upscaler = AcnetUpscaler.instance;
+    // Diagnostic: how often is a page actually (re)materialised as a ui.Image?
+    // A count close to the frame count means the provider key keeps changing
+    // and every frame pays a fresh decode plus a full texture upload.
+    PerfProbe.hit('imgLoad');
+    // 2026-11-16 实测结论（4.4.7/4.4.8 A/B）：把 RGBA 物化成 ui.Image 要 17~36ms，
+    // 但它换来的是「每页只物化一次」。改走编码字节路径（让引擎后台解 PNG）后，
+    // 同一协议里 upscaled 从 13 页涨到 22 页——因为缓存 PNG 还没落盘时 load() 会
+    // 再入队一次，等于把一页算两遍。滑动期 burst 掉帧两者无差别（2.22% vs 2.41%），
+    // 所以保留内存像素路径。
     if (upscaler.isEnabled) {
       final pixels = upscaler.peekPixels(diskCacheKey);
       if (pixels != null) {
+        PerfProbe.hit('imgPix');
         return OneFrameImageStreamCompleter(
           _imageFromPixels(pixels),
           informationCollector: () sync* {
@@ -147,28 +164,13 @@ class ReaderImageProvider
     return super.loadImage(key, decode);
   }
 
-
   static Future<ImageInfo> _imageFromPixels(AcnetPixels pixels) async {
-    final buffer = await ui.ImmutableBuffer.fromUint8List(pixels.rgba);
-    final descriptor = ui.ImageDescriptor.raw(
-      buffer,
-      width: pixels.width,
-      height: pixels.height,
-      rowBytes: pixels.width * 4,
-      pixelFormat: ui.PixelFormat.rgba8888,
-    );
-    try {
-      final codec = await descriptor.instantiateCodec();
-      try {
-        final frame = await codec.getNextFrame();
-        return ImageInfo(image: frame.image, scale: 1.0);
-      } finally {
-        codec.dispose();
-      }
-    } finally {
-      descriptor.dispose();
-      buffer.dispose();
-    }
+    if (!pixels.hasImage) PerfProbe.hit('imgBuild');
+    final image = await pixels.image();
+    // Hand out a clone: the image cache disposes the handle it owns when the
+    // entry is evicted, and the master has to survive that so the next load can
+    // reuse it instead of paying another 12 MB copy.
+    return ImageInfo(image: image.clone(), scale: 1.0);
   }
 
   @override
@@ -356,7 +358,7 @@ class ReaderImageProvider
 
   @override
   String get key =>
-      "$imageKey@$sourceKey@$cid@$eid@$enableResize"
+      "$imageKey@$sourceKey@$cid@$eid@$enableResize@w$decodeMaxWidth"
       "${translationKey == null ? '' : '@tr:$translated'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}";
 

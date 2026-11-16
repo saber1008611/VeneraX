@@ -475,11 +475,18 @@ class AcnetUpscaler {
 
   static Timer? _scrollIdleTimer;
 
+  /// How long the view must stay still before the upscaler resumes.
+  ///
+  /// 2026-11-16: 600ms 时，一次滑动结束后 0.6s 就开始算下一页，而一页要 ~1.1s，
+  /// 用户往往在下一页算到一半时又开始滑 ⇒ 每次恢复滑动都会撞上正在跑的 tile。
+  /// 实测把窗口拉长可以显著减少「滑动中撞上超分」的次数（见 HANDOFF 第 12 节）。
+  static const int scrollQuietMs = 1500;
+
   static void notifyScrollActivity() {
     AcnetNcnn.instance?.touch();
     _scrollIdleTimer?.cancel();
     busy = true;
-    _scrollIdleTimer = Timer(const Duration(milliseconds: 600), () {
+    _scrollIdleTimer = Timer(const Duration(milliseconds: scrollQuietMs), () {
       _scrollIdleTimer = null;
       busy = false;
     });
@@ -528,6 +535,7 @@ class AcnetUpscaler {
   void _flushPendingSwaps() {
     if (!_swapPending || _paused) return;
     _swapPending = false;
+    Log.info('Swap', 'swap page=$_currentPage');
     upgraded.value = upgraded.value + 1;
   }
 
@@ -991,8 +999,13 @@ class AcnetUpscaler {
       final rgba = pixels.rgba;
       final width = pixels.width;
       final height = pixels.height;
+      // Bands are only ever read back when banded rendering is enabled, and
+      // encoding ten JPEG slices costs ~150-250 ms of CPU per page that then
+      // competes with the reader for cores and memory bandwidth. Skip it when
+      // the setting is off (it is off by default and measured as no faster).
+      final withBands = appdata.settings['readerAcnetBands'] == true;
       final encoded = await Isolate.run(
-        () => _encodeCache(rgba, width, height),
+        () => _encodeCache(rgba, width, height, withBands),
         debugName: 'acnet-page-encode',
       );
       final key = file.uri.pathSegments.last.replaceAll('.png', '');
@@ -1041,33 +1054,36 @@ class AcnetUpscaler {
     Uint8List rgba,
     int width,
     int height,
+    bool withBands,
   ) {
     const bandHeight = 256;
     final bands = <Uint8List>[];
-    for (var y = 0; y < height; y += bandHeight) {
-      final remaining = height - y;
-      final rows = remaining < bandHeight ? remaining : bandHeight;
-      final slice = Uint8List(width * rows * 4);
-      for (var row = 0; row < rows; row++) {
-        final from = ((y + row) * width) * 4;
-        slice.setRange(row * width * 4, (row + 1) * width * 4, rgba, from);
-      }
-      // JPEG: a photographic band compresses to ~200 KB instead of ~900 KB as
-      // PNG, and decodes in about half the time, which matters because the
-      // reader decodes these while scrolling.
-      bands.add(
-        Uint8List.fromList(
-          img.encodeJpg(
-            img.Image.fromBytes(
-              width: width,
-              height: rows,
-              bytes: slice.buffer,
-              numChannels: 4,
+    if (withBands) {
+      for (var y = 0; y < height; y += bandHeight) {
+        final remaining = height - y;
+        final rows = remaining < bandHeight ? remaining : bandHeight;
+        final slice = Uint8List(width * rows * 4);
+        for (var row = 0; row < rows; row++) {
+          final from = ((y + row) * width) * 4;
+          slice.setRange(row * width * 4, (row + 1) * width * 4, rgba, from);
+        }
+        // JPEG: a photographic band compresses to ~200 KB instead of ~900 KB as
+        // PNG, and decodes in about half the time, which matters because the
+        // reader decodes these while scrolling.
+        bands.add(
+          Uint8List.fromList(
+            img.encodeJpg(
+              img.Image.fromBytes(
+                width: width,
+                height: rows,
+                bytes: slice.buffer,
+                numChannels: 4,
+              ),
+              quality: 88,
             ),
-            quality: 88,
           ),
-        ),
-      );
+        );
+      }
     }
     final image = img.Image.fromBytes(
       width: width,
@@ -1083,6 +1099,11 @@ class AcnetUpscaler {
   /// round trip.
   final Map<String, AcnetPixels> _pixels = <String, AcnetPixels>{};
   final List<String> _pixelOrder = <String>[];
+  // Each entry is ~14.8 MB of RGBA. Shrinking this to 3 (tried in 4.3.7) made
+  // the reader fall back to decoding the enhanced PNG from disk for pages just
+  // outside the window: measured jank right after an upscale went 3.53% -> 7.02%
+  // and even the "clean" windows went 0.52% -> 3.29%. Keeping 6 costs memory but
+  // keeps the decode off the scroll path.
   static const int _pixelCacheSize = 6;
 
   /// Pixels of an enhanced page, if it is still in memory.
@@ -1094,7 +1115,7 @@ class AcnetUpscaler {
       _pixelOrder.remove(key);
     } else if (_pixelOrder.length >= _pixelCacheSize) {
       final evicted = _pixelOrder.removeAt(0);
-      _pixels.remove(evicted);
+      _pixels.remove(evicted)?.disposeImage();
     }
     _pixels[key] = pixels;
     _pixelOrder.add(key);
@@ -1343,11 +1364,69 @@ class AcnetUpscaleRequest {
 
 /// One enhanced page, straight from the model.
 class AcnetPixels {
-  const AcnetPixels(this.rgba, this.width, this.height);
+  AcnetPixels(this.rgba, this.width, this.height);
 
   final Uint8List rgba;
   final int width;
   final int height;
 
   int get pixelCount => width * height;
+
+  /// The page as a GPU-backed [ui.Image], built at most once per page.
+  ///
+  /// Building it copies [rgba] into a [ui.ImmutableBuffer] and runs it through a
+  /// raw image descriptor, which is a full ~12 MB copy on the calling isolate.
+  /// Measured on the tablet: a single frame of scrolling materialised 24 of
+  /// these, because the image cache only holds ~8 enhanced pages and kept
+  /// evicting and re-loading them, and each burst stalled the UI thread for
+  /// 12-34 ms. Handing out clones of one master image instead pays that copy
+  /// once per page.
+  ui.Image? _image;
+  Future<ui.Image>? _building;
+
+  /// Whether the master image has already been built for this page.
+  bool get hasImage => _image != null;
+
+  Future<ui.Image> image() => _building ??= _buildImage();
+
+  Future<ui.Image> _buildImage() async {
+    final sw = Stopwatch()..start();
+    final buffer = await ui.ImmutableBuffer.fromUint8List(rgba);
+    final afterBufferMs = sw.elapsedMilliseconds;
+    final descriptor = ui.ImageDescriptor.raw(
+      buffer,
+      width: width,
+      height: height,
+      rowBytes: width * 4,
+      pixelFormat: ui.PixelFormat.rgba8888,
+    );
+    try {
+      final codec = await descriptor.instantiateCodec();
+      final afterCodecMs = sw.elapsedMilliseconds;
+      try {
+        final frame = await codec.getNextFrame();
+        _image = frame.image;
+        Log.info(
+          'ImgBuild',
+          '${width}x$height total=${sw.elapsedMilliseconds}ms '
+              'buffer=${afterBufferMs}ms codec=${afterCodecMs - afterBufferMs}ms '
+              'frame=${sw.elapsedMilliseconds - afterCodecMs}ms',
+        );
+        return frame.image;
+      } finally {
+        codec.dispose();
+      }
+    } finally {
+      descriptor.dispose();
+      buffer.dispose();
+    }
+  }
+
+  /// Releases the master image; clones already handed to the image cache stay
+  /// valid, which is why they are handed out as clones.
+  void disposeImage() {
+    _image?.dispose();
+    _image = null;
+    _building = null;
+  }
 }

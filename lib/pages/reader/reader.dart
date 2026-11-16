@@ -39,6 +39,7 @@ import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/pages/reader/banded_page.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
+import 'package:venera/foundation/image_warmup.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
@@ -583,8 +584,15 @@ class _ReaderState extends State<Reader>
       // felt unresponsive even though the frame times looked fine. An enhanced
       // page is ~12 MB of texture, so ~12 pages is plenty for the visible
       // window; anything beyond that only adds memory pressure.
-      final budget = (availableRAM * 0.05).round();
-      maxImageCacheSize = budget.clamp(96 << 20, 192 << 20);
+      // The previous clamp (96~192 MB) held only ~6 enhanced pages, so a reader
+      // scrolling back and forth over a dozen pages re-decoded a 3.7 MP PNG and
+      // re-uploaded its texture on every frame that brought a page back into the
+      // window (measured: 71 decodes in 30 s of bouncing over pages that were
+      // already enhanced on disk, and the jank was pinned to those frames).
+      // Enhanced pages are ~9.7 MB each after the decode-width resize, so this
+      // holds ~16 of them - more than the visible window ever needs.
+      final budget = (availableRAM * 0.10).round();
+      maxImageCacheSize = budget.clamp(160 << 20, 288 << 20);
     } else if (availableRAM < 1 << 30) {
       maxImageCacheSize = 100 << 20;
     } else if (availableRAM < 2 << 30) {
@@ -603,6 +611,12 @@ class _ReaderState extends State<Reader>
 
   void _onPageEnhanced() {
     if (!mounted) return;
+    // Continuous mode rebuilds just the page whose enhanced copy arrived: every
+    // entry listens to [AcnetUpscaler.upgraded] itself. Rebuilding the whole
+    // reader here made each arrival pay a full reader rebuild plus sliver
+    // layout, which is what the frame after an upscale was spending its budget
+    // on (measured build p90 of 8~13 ms right after each "Upscaled" line).
+    if (mode.isContinuous) return;
     setState(() {});
   }
 
