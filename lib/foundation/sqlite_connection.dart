@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
 import 'package:sqlite3/open.dart' as sqlite_library;
+import 'package:venera/foundation/perf_probe.dart';
 
 bool _sqliteConfigured = false;
 
@@ -127,7 +128,14 @@ class DatabaseGateway {
   /// app code to touch a shared database from an isolate.
   Future<T> isolateOp<T>(String path, Future<T> Function(Database db) op) {
     return guardedRead(() {
-      return Isolate.run(() => withDatabase(path, op));
+      // TEMPORARY probe: the part of Isolate.run that runs on the *calling*
+      // isolate before it returns its future. That part is paid synchronously
+      // by whoever awaits the op — the reader's UI isolate, in the frame
+      // stalls under investigation.
+      return PerfProbe.sync(
+        'isolate.spawn',
+        () => Isolate.run(() => withDatabase(path, op)),
+      );
     });
   }
 

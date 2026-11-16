@@ -53,6 +53,12 @@ typedef ComicImageBytesLoader =
 /// the body is bounded separately by [_imageStreamIdleTimeout].
 const _imageResponseHeaderTimeout = Duration(seconds: 30);
 
+/// How much body data to accumulate before reporting progress again. Every
+/// report crosses the isolate boundary and rebuilds the page widget, so one
+/// report per network chunk made the UI thread chew through dozens of rebuilds
+/// in a single burst for each image.
+const _imageProgressStep = 64 * 1024;
+
 @visibleForTesting
 Future<Response<ResponseBody>> requestImageWithHeaderTimeout(
   AppDio dio,
@@ -67,11 +73,21 @@ Future<Response<ResponseBody>> requestImageWithHeaderTimeout(
     cancelToken.cancel();
   });
   try {
-    return await dio.request<ResponseBody>(
-      url,
-      data: data,
-      cancelToken: cancelToken,
-    );
+    // The timer above only *asks* rhttp to cancel, and rhttp treats that as
+    // best effort: a request wedged in connect can ignore it and never
+    // complete. The hard timeout is what actually frees the caller — and with
+    // it the ImageLoadQueue slot, which is what turned a few wedged requests
+    // into every image of every source spinning forever.
+    return await dio
+        .request<ResponseBody>(url, data: data, cancelToken: cancelToken)
+        .timeout(
+          headerTimeout + const Duration(seconds: 5),
+          onTimeout: () {
+            timedOut = true;
+            cancelToken.cancel();
+            throw TimeoutException("No response from server", headerTimeout);
+          },
+        );
   } on DioException catch (e) {
     if (timedOut && e.type == DioExceptionType.cancel) {
       throw TimeoutException("No response from server", headerTimeout);
@@ -376,9 +392,26 @@ abstract class ImageDownloader {
       // Hold a slot for the request: the page on screen must not queue behind
       // the preload window, and a burst of requests is what makes a site
       // rate-limit one of them and retry it seconds later.
+      Duration? retryDelay;
+      final waitStart = DateTime.now();
       final slot = ImageLoadQueue.request(priority);
       try {
-        await slot.ready;
+        // Bounded: when all four slots sit in long timeouts, waiting here
+        // forever is what turned a slow host into a reader that spins on every
+        // page of every source with no error at all. Give up instead, so the
+        // page shows its retry button.
+        await slot.ready.timeout(
+          const Duration(seconds: 60),
+          onTimeout: () => throw const ImageLoadCancelled(),
+        );
+        final waitedMs = DateTime.now().difference(waitStart).inMilliseconds;
+        if (waitedMs > 3000) {
+          Log.info(
+            "图片",
+            "排队 ${waitedMs}ms 才拿到槽（在途 ${ImageLoadQueue.running}，"
+            "排队 ${ImageLoadQueue.pending}）：$imageKey",
+          );
+        }
         configs['headers'] ??= {'user-agent': webUA};
 
         if (configs['onLoadFailed'] is JSInvokable) {
@@ -395,9 +428,9 @@ abstract class ImageDownloader {
         // A built-in (Dart) source may hand over the bytes directly, e.g. a page
         // inside a remote archive, whose image key is not a fetchable URL.
         final loadBytes = configs['loadBytes'] as ComicImageBytesLoader?;
-        var buffer = <int>[];
+        Uint8List bytes;
         if (loadBytes != null) {
-          buffer = await loadBytes(CancelToken());
+          bytes = await loadBytes(CancelToken());
         } else {
           var dio = AppDio(
             BaseOptions(
@@ -419,37 +452,45 @@ abstract class ImageDownloader {
           if (expectedBytes == -1) {
             expectedBytes = null;
           }
+          // BytesBuilder copies each chunk into the growing buffer in bulk. The
+          // old `List<int>.addAll` grew a boxed list element by element
+          // (List._grow, _TypedListIterator, Uint8List.[]=), which simpleperf
+          // showed as the largest single Dart cost on the UI thread while pages
+          // were downloading.
+          final builder = BytesBuilder(copy: false);
+          var reported = 0;
           await for (var data in stream.timeout(_imageStreamIdleTimeout)) {
-            buffer.addAll(data);
-            yield ImageDownloadProgress(
-              currentBytes: buffer.length,
-              totalBytes: expectedBytes,
-            );
+            builder.add(data);
+            // Reporting every network chunk rebuilt the page widget dozens of
+            // times per image, in one burst on the UI thread. Report in coarse
+            // steps instead; the finished bytes arrive with the image itself.
+            if (builder.length - reported >= _imageProgressStep) {
+              reported = builder.length;
+              yield ImageDownloadProgress(
+                currentBytes: reported,
+                totalBytes: expectedBytes,
+              );
+            }
           }
+          bytes = builder.takeBytes();
         }
 
         if (configs['onResponse'] is JSInvokable) {
           dynamic result = (configs['onResponse'] as JSInvokable)([
-            Uint8List.fromList(buffer),
+            Uint8List.fromList(bytes),
           ]);
           if (result is Future) {
             result = await result;
           }
           if (result is List<int>) {
-            buffer = result;
+            bytes = result is Uint8List ? result : Uint8List.fromList(result);
           } else {
             throw "Error: Invalid onResponse result.";
           }
           (configs['onResponse'] as JSInvokable).free();
         }
 
-        Uint8List data;
-        if (buffer is Uint8List) {
-          data = buffer;
-        } else {
-          data = Uint8List.fromList(buffer);
-          buffer.clear();
-        }
+        Uint8List data = bytes;
 
         if (configs['modifyImage'] != null) {
           var newData = await modifyImageWithScript(
@@ -512,17 +553,36 @@ abstract class ImageDownloader {
                 : null;
             onRateLimited?.call(ra);
           }
-          await Future.delayed(backoff(2 - netRetries, retryAfter: ra));
-          continue;
+          retryDelay = backoff(2 - netRetries, retryAfter: ra);
+        } else {
+          // 4xx（非 429）或重试次数耗尽：重试无益，快速失败。
+          Log.info(
+            "图片",
+            "加载失败，已放弃重试：${(configs['url'] as String?) ?? imageKey}"
+            "（$e）",
+          );
+          rethrow;
         }
-        // 4xx（非 429）或重试次数耗尽：重试无益，快速失败。
-        rethrow;
       } finally {
+        final tookMs = DateTime.now().difference(waitStart).inMilliseconds;
+        if (tookMs > 3000) {
+          Log.info(
+            "图片",
+            "一次取图耗时 ${tookMs}ms（在途 ${ImageLoadQueue.running}，"
+            "排队 ${ImageLoadQueue.pending}）：$imageKey",
+          );
+        }
         ImageLoadQueue.cancel(slot);
         if (onLoadFailed != null) {
           (configs['onLoadFailed'] as JSInvokable).free();
         }
       }
+      // The slot is released before the wait. A rate-limited or flaky host must
+      // not pin one of the four global slots for the whole backoff (up to 32s):
+      // a handful of such requests starve every other image in the app, and the
+      // reader then shows a spinner on every page of every source until their
+      // retry budgets run out.
+      await Future.delayed(retryDelay);
     }
   }
 }

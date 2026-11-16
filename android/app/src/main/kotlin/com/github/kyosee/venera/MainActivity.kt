@@ -136,6 +136,11 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         GeneratedPluginRegistrant.registerWith(flutterEngine)
+        // EXPERIMENT: native tile renderer used by the reader tile probe.
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "venera/reader_tiles",
+            ReaderTileViewFactory(flutterEngine.dartExecutor.binaryMessenger),
+        )
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/openlist")
             .setMethodCallHandler { call, result ->
                 if (call.method != "invoke") {

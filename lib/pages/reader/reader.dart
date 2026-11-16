@@ -3,6 +3,7 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'dart:ui' show FramePhase;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -45,6 +46,7 @@ import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_types.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/perf_probe.dart';
 import 'package:venera/foundation/read_later.dart';
 import 'package:venera/foundation/reading_statistics.dart';
 import 'package:venera/foundation/res.dart';
@@ -337,6 +339,16 @@ class _ReaderState extends State<Reader>
   // `dumpsys gfxinfo` snapshot that may not cover the reported session.
   final List<FrameTiming> _frameTimings = [];
   int _loggedJanky = 0;
+  FrameTiming? _lastFrameTiming;
+  // TEMPORARY: a slow frame whose raster thread was idle at its vsync but whose
+  // build did not start for tens of ms means the delay happened before build.
+  // This watchdog says whether the Dart isolate itself was blocked at that
+  // moment (GC or long native work) or was free (the engine simply had not
+  // begun the frame yet). 4 ms ticks stay far below the 6.94 ms frame budget.
+  final Stopwatch _uiWatch = Stopwatch()..start();
+  Timer? _uiWatchTimer;
+  int _uiWatchLastUs = 0;
+  final List<int> _uiStalls = [];
 
   void _reportFrameTimings(List<FrameTiming> timings) {
     _frameTimings.addAll(timings);
@@ -344,15 +356,51 @@ class _ReaderState extends State<Reader>
     final total = <int>[];
     final build = <int>[];
     final raster = <int>[];
+    final overhead = <int>[];
+    final idle = <int>[];
     var janky = 0;
     var missed = 0;
-    for (final t in _frameTimings) {
+    var lateRaster = 0;
+    var lateUi = 0;
+    for (var i = 0; i < _frameTimings.length; i++) {
+      final t = _frameTimings[i];
+      final prev = i == 0 ? _lastFrameTiming : _frameTimings[i - 1];
       final ms = t.totalSpan.inMicroseconds / 1000;
+      int at(FramePhase p) => t.timestampInMicroseconds(p);
+      final overheadMs = (at(FramePhase.buildStart) - at(FramePhase.vsyncStart)) / 1000;
+      final idleMs = (at(FramePhase.rasterStart) - at(FramePhase.buildFinish)) / 1000;
+      // Positive when the *previous* frame was still being rasterized at the
+      // moment this frame's vsync arrived. If that lines up with the overhead,
+      // the engine deferred our frame because the raster/present side was
+      // behind; if it is negative the raster thread was idle and the delay
+      // happened on the UI thread or in vsync delivery.
+      final prevRasterMs = prev == null
+          ? 0.0
+          : (prev.timestampInMicroseconds(FramePhase.rasterFinish) -
+                    at(FramePhase.vsyncStart)) /
+                1000;
+      final vsyncGapMs = prev == null
+          ? 0.0
+          : (at(FramePhase.vsyncStart) - prev.timestampInMicroseconds(FramePhase.vsyncStart)) /
+                1000;
       if (ms > 12) {
+        // Split the frame into the four spans that add up to totalSpan, so a
+        // slow frame says *where* the time went instead of only how much:
+        // vsyncOverhead = vsync fired but our frame had not begun,
+        // build = UI thread work, idle = UI finished but raster had not
+        // started, raster = raster thread work.
+        if (prevRasterMs > 0) {
+          lateRaster++;
+        } else {
+          lateUi++;
+        }
         Log.info(
           'ReaderFrames',
           'slow ${ms.round()}ms build=${(t.buildDuration.inMicroseconds / 1000).round()} '
-          'raster=${(t.rasterDuration.inMicroseconds / 1000).round()}',
+          'raster=${(t.rasterDuration.inMicroseconds / 1000).round()} '
+          'overhead=${overheadMs.round()} idle=${idleMs.round()} page=$page '
+          'prevRaster=${prevRasterMs.round()} vsyncGap=${vsyncGapMs.round()} '
+          '${PerfProbe.takeHits()}',
         );
       }
       total.add(ms.round());
@@ -363,10 +411,14 @@ class _ReaderState extends State<Reader>
       if (ms > 1000 / 144) missed++;
       build.add((t.buildDuration.inMicroseconds / 1000).round());
       raster.add((t.rasterDuration.inMicroseconds / 1000).round());
+      overhead.add(overheadMs.round());
+      idle.add(idleMs.round());
     }
     total.sort();
     build.sort();
     raster.sort();
+    overhead.sort();
+    idle.sort();
     int p(List<int> v, double f) =>
         v[(v.length * f).clamp(0, v.length - 1).toInt()];
     _loggedJanky += janky;
@@ -376,8 +428,15 @@ class _ReaderState extends State<Reader>
       'totalJanky=$_loggedJanky '
       'p50=${p(total, 0.5)} p90=${p(total, 0.9)} p99=${p(total, 0.99)} '
       'build90=${p(build, 0.9)} raster90=${p(raster, 0.9)} '
+      'overhead90=${p(overhead, 0.9)} idle90=${p(idle, 0.9)} '
+      'lateRaster=$lateRaster lateUi=$lateUi '
+      'uiStalls=${_uiStalls.length} '
+      'uiStallMs=[${_uiStalls.take(12).join(",")}] '
+      'perf=${PerfProbe.take()} '
       'paused=${AcnetUpscaler.busy}',
     );
+    _uiStalls.clear();
+    _lastFrameTiming = _frameTimings.last;
     _frameTimings.clear();
   }
 
@@ -389,6 +448,13 @@ class _ReaderState extends State<Reader>
     AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);
     AcnetUpscaler.instance.resetSession();
     SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
+    _uiWatchLastUs = _uiWatch.elapsedMicroseconds;
+    _uiWatchTimer = Timer.periodic(const Duration(milliseconds: 4), (_) {
+      final now = _uiWatch.elapsedMicroseconds;
+      final gap = now - _uiWatchLastUs;
+      _uiWatchLastUs = now;
+      if (gap > 10000) _uiStalls.add((gap / 1000).round());
+    });
     // The first native-GPU page costs a one-off device setup, so ask for it
     // while the chapter list is still arriving rather than letting it stall
     // whichever page happens to be on screen.
@@ -543,6 +609,8 @@ class _ReaderState extends State<Reader>
   @override
   void dispose() {
     SchedulerBinding.instance.removeTimingsCallback(_reportFrameTimings);
+    _uiWatchTimer?.cancel();
+    _uiWatchTimer = null;
     AcnetUpscaler.instance.upgraded.removeListener(_onPageEnhanced);
     _stopReadingTimer();
     App.rootRouteObserver.unsubscribe(this);

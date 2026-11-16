@@ -172,6 +172,19 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// without [ScrollablePositionedList]'s itemPositions listener.
   final _itemKeys = <String, GlobalKey>{};
 
+  /// `chapter:page` key names aligned with [_entries], built once per entry
+  /// rebuild. Formatting the name and hashing it for the [_itemKeys] lookup on
+  /// every entry of every scroll frame was a measurable share of the UI
+  /// thread's cost (String.hashCode + _LinkedHashMapMixin._getValueOrData in a
+  /// simpleperf profile of the reader).
+  List<String> _entryKeyNames = const [];
+
+  /// Index into [_entries] that the last frame resolved to. A page is thousands
+  /// of pixels tall while the probe moves a few hundred pixels per frame, so
+  /// re-probing this entry first almost always answers the next frame without
+  /// walking the whole list.
+  int? _lastResolvedIndex;
+
   GlobalKey _itemKeyFor(int chapter, int page) =>
       _itemKeys.putIfAbsent('$chapter:$page', () => GlobalKey());
 
@@ -193,6 +206,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
       ];
     }
     _anchorIndex = _indexOfEntry(_anchorChapter, _anchorPage);
+    _entryKeyNames = [
+      for (final entry in _entries) '${entry.chapter}:${entry.page}',
+    ];
+    _lastResolvedIndex = null;
     _lastCacheAroundChapter = -1;
     _lastCacheAroundPage = -1;
   }
@@ -273,6 +290,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   @override
   void dispose() {
     _idlePrecacheTimer?.cancel();
+    _scaffoldUpdateTimer?.cancel();
     _autoScrollResumeTimer?.cancel();
     _autoScrollEndTimer?.cancel();
     _pageTurnCoordinator.cancel();
@@ -484,15 +502,37 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // The scroll listener fires at sub-frame frequency; calling
     // readerScaffold.update() (a full setState on the toolbar/battery/clock/
     // progress) on every tick was a steady source of dropped frames.
+    //
+    // Even once per page turn is too often mid-fling: the scaffold sits above
+    // the scroll view, so its setState dirties the whole reader subtree and
+    // the next frame rebuilt 127 ComicImages at once (measured: a 30 ms frame
+    // with build=7, overhead=21 while the reader was scrolling). The page
+    // number is still updated immediately - only the rebuild is coalesced, so
+    // the toolbar catches up once the fling slows down.
     if (reader.chapter != entry.chapter) {
       reader.chapter = entry.chapter;
       reader.images = images;
       reader.page = entry.page;
-      context.readerScaffold.update();
+      _scheduleScaffoldUpdate();
     } else if (entry.page != reader.page) {
       reader.setPage(entry.page);
-      context.readerScaffold.update();
+      _scheduleScaffoldUpdate();
     }
+  }
+
+  Timer? _scaffoldUpdateTimer;
+
+  /// Coalesces the toolbar rebuild so a fling does not rebuild the reader
+  /// subtree on every page it passes.
+  void _scheduleScaffoldUpdate() {
+    _scaffoldUpdateTimer?.cancel();
+    _scaffoldUpdateTimer = Timer(
+      const Duration(milliseconds: 120),
+      () {
+        if (!mounted) return;
+        PerfProbe.sync('scaffold', context.readerScaffold.update);
+      },
+    );
   }
 
   /// Whether the geometry walk is already scheduled for the next frame, so
@@ -517,7 +557,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _positionResolveScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _positionResolveScheduled = false;
-      if (mounted) _onScrollPositionSettled();
+      // TEMPORARY probe: this runs on the UI isolate right after a frame, so a
+      // long one delays the *next* frame's build without showing up in that
+      // frame's build span.
+      if (mounted) PerfProbe.sync('posSettle', _onScrollPositionSettled);
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
@@ -542,6 +585,20 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return center ? viewExtent / 2 : 1.0;
   }
 
+  /// The entry [index] reports as the reading position. A separator holding the
+  /// anchor (chapter comments at the end) reports the chapter's last image, not
+  /// a page number the chapter does not have.
+  _ContinuousReaderEntry _entryWithCommentsFallback(int index) {
+    final entry = _entries[index];
+    final images = _continuousChapterImages[entry.chapter];
+    if (entry.isImage || images == null || images.isEmpty) return entry;
+    return _ContinuousReaderEntry.image(
+      chapter: entry.chapter,
+      page: images.length,
+      imageKey: images.last,
+    );
+  }
+
   /// Resolves the current reading position from render-box geometry (replacing
   /// ScrollablePositionedList's itemPositions listener). Drives the scaffold
   /// page indicator for both modes, and chapter-window loading for seamless.
@@ -564,16 +621,19 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // mark can appear (issue #115, seamless case).
     _ContinuousReaderEntry? lastAbove;
     // Find the image entry whose box straddles the viewport's leading edge.
-    for (final entry in _entries) {
-      if (entry.isSeparator &&
-          (entry.chapter == 0 || !reader.showChapterCommentsAtEnd)) {
-        continue;
-      }
-      final key = _itemKeys['${entry.chapter}:${entry.page}'];
-      final ctx = key?.currentContext;
-      if (ctx == null) continue;
+    if (_entryKeyNames.length != _entries.length) {
+      _entryKeyNames = [
+        for (final entry in _entries) '${entry.chapter}:${entry.page}',
+      ];
+    }
+
+    /// Placement of entry [index] relative to the viewport, as
+    /// (start, extent), or null when its render box is not laid out yet.
+    (double, double)? extentOf(int index) {
+      final ctx = _itemKeys[_entryKeyNames[index]]?.currentContext;
+      if (ctx == null) return null;
       final itemBox = ctx.findRenderObject();
-      if (itemBox is! RenderBox || !itemBox.attached) continue;
+      if (itemBox is! RenderBox || !itemBox.attached) return null;
       final topLeft = itemBox.localToGlobal(Offset.zero);
       final start = vertical
           ? topLeft.dy - viewportLeadingGlobal.dy
@@ -583,32 +643,65 @@ class _ContinuousModeState extends State<_ContinuousMode>
                 topLeft.dx -
                 itemBox.size.width
           : topLeft.dx - viewportLeadingGlobal.dx;
-      final extent = vertical ? itemBox.size.height : itemBox.size.width;
-      // The entry crossing the anchor line: starts at/above it and ends below.
-      if (start <= probe && start + extent > probe) {
-        onComments = entry.isSeparator;
-        final images = _continuousChapterImages[entry.chapter];
-        current = entry.isImage || images == null || images.isEmpty
-            ? entry
-            : _ContinuousReaderEntry.image(
-                chapter: entry.chapter,
-                page: images.length,
-                imageKey: images.last,
-              );
+      return (start, vertical ? itemBox.size.height : itemBox.size.width);
+    }
+
+    bool resolvable(int index) {
+      final entry = _entries[index];
+      return !(entry.isSeparator &&
+          (entry.chapter == 0 || !reader.showChapterCommentsAtEnd));
+    }
+
+    var resolvedIndex = -1;
+    _ContinuousReaderEntry? resolvedEntry;
+    var resolvedComments = false;
+    // Fast path: the entry that straddled the probe last frame usually still
+    // does — a page is thousands of pixels tall while the probe advances a few
+    // hundred pixels per frame — so one render-box read answers this frame
+    // instead of walking every loaded entry.
+    final cachedIndex = _lastResolvedIndex;
+    if (cachedIndex != null &&
+        cachedIndex < _entries.length &&
+        resolvable(cachedIndex)) {
+      final geo = extentOf(cachedIndex);
+      if (geo != null && geo.$1 <= probe && geo.$1 + geo.$2 > probe) {
+        resolvedEntry = _entryWithCommentsFallback(cachedIndex);
+        resolvedComments = _entries[cachedIndex].isSeparator;
+        resolvedIndex = cachedIndex;
+      }
+    }
+
+    if (resolvedEntry == null) {
+      for (var i = 0; i < _entries.length; i++) {
+        if (!resolvable(i)) continue;
+        final geo = extentOf(i);
+        if (geo == null) continue;
+        final start = geo.$1;
+        final extent = geo.$2;
+        // The entry crossing the anchor line: starts at/above it and ends below.
+        if (start <= probe && start + extent > probe) {
+          resolvedEntry = _entryWithCommentsFallback(i);
+          resolvedComments = _entries[i].isSeparator;
+          resolvedIndex = i;
+          break;
+        }
+        final entry = _entries[i];
+        if (!entry.isImage) continue;
+        if (start <= probe) {
+          // Wholly above the anchor; remember as the running "last above".
+          lastAbove = entry;
+          continue;
+        }
+        // start > probe: first image beginning below the anchor. If an earlier
+        // image sits above it, a separator holds the anchor between them — stay
+        // on that finished page rather than advancing into the page below.
+        resolvedEntry = lastAbove ?? entry;
         break;
       }
-      if (!entry.isImage) continue;
-      if (start <= probe) {
-        // Wholly above the anchor; remember as the running "last above".
-        lastAbove = entry;
-        continue;
-      }
-      // start > probe: first image beginning below the anchor. If an earlier
-      // image sits above it, a separator holds the anchor between them — stay
-      // on that finished page rather than advancing into the page below.
-      current = lastAbove ?? entry;
-      break;
     }
+    current = resolvedEntry;
+    onComments = resolvedComments;
+    _lastResolvedIndex = resolvedIndex >= 0 ? resolvedIndex : null;
     current ??= lastAbove;
     // Scrolled to the very bottom: a final image shorter than the viewport
     // sits fully below the leading edge (its top never reaches it), so the
@@ -954,6 +1047,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
   int _lastCacheAroundChapter = -1;
   int _lastCacheAroundPage = -1;
 
+  /// Entry index [_cacheAround] last downloaded around, used to tell a page
+  /// turn (index moves by one) from a fling (it jumps).
+  DateTime? _lastCacheAroundAt;
+
+  /// Page [cacheImages] last downloaded around, same purpose.
+  int? _lastPrefetchPage;
+
   Timer? _idlePrecacheTimer;
 
   /// Decodes the entries just past the viewport while the reader is idle.
@@ -994,8 +1094,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
 
   Future<void> _precacheAheadIdle(_ContinuousReaderEntry current) async {
-    if (!mounted || AcnetUpscaler.busy) return;
+    if (!mounted) return;
+    if (AcnetUpscaler.busy) {
+      // Still inside the scroll-quiet window: try again once it closes, or the
+      // window after a fling would never be prepared at all.
+      _scheduleIdlePrecache(current);
+      return;
+    }
     final idx = _indexOfEntry(current.chapter, current.page);
+    _preDownloadAround(idx);
     // How many pages to prepare is a property of the device, not a constant:
     // a page costs one full-size texture upload on the raster thread, so a slow
     // device prepares none and a fast one may do three. Stretching this to six
@@ -1018,6 +1125,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// scroll-aware provider holds off during fast flings. Decoding here via
   /// [precacheImage] bypassed that and ran mid-fling on every page the window
   /// slid over, which is what made seamless mode feel choppier (issue #260).
+  ///
+  /// The window itself is downloaded by [_precacheAheadIdle], not here. Filling
+  /// it on every page change queued a hundred requests behind the four download
+  /// slots while the reader was moving (measured: 160 waiting, a visible page
+  /// waiting 10~50 s for its turn), and the pages being queued for were ones
+  /// the fling had already gone past.
   void _cacheAround(_ContinuousReaderEntry current) {
     if (current.chapter == _lastCacheAroundChapter &&
         current.page == _lastCacheAroundPage) {
@@ -1025,8 +1138,33 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
     _lastCacheAroundChapter = current.chapter;
     _lastCacheAroundPage = current.page;
+    final now = DateTime.now();
+    final previous = _lastCacheAroundAt;
+    _lastCacheAroundAt = now;
     _scheduleIdlePrecache(current);
+    // A page turn is at least a few hundred milliseconds of reading; anything
+    // faster is a fling, and a fling wants the frame budget, not the network.
+    if (previous != null &&
+        now.difference(previous) < const Duration(milliseconds: 400)) {
+      return;
+    }
+    // Only the page about to scroll into view; the rest waits for the idle pass.
     final idx = _indexOfEntry(current.chapter, current.page);
+    for (var i = idx + 1; i < _entries.length; i++) {
+      final entry = _entries[i];
+      if (!entry.isImage) continue;
+      if (_continuousCachedImages.add(
+        '${entry.chapter}:${entry.page}:${entry.imageKey}',
+      )) {
+        _preDownloadImageEntry(entry, context);
+      }
+      break;
+    }
+  }
+
+  /// Downloads the preload window around entry [idx]; called when the reader
+  /// has stopped moving.
+  void _preDownloadAround(int idx) {
     var remaining = preCacheCount;
     for (var i = idx + 1; i < _entries.length && remaining > 0; i++) {
       final entry = _entries[i];
@@ -1051,6 +1189,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   /// Pre-download around [current] page in non-seamless (single-chapter) mode.
   void cacheImages(int current) {
+    final previousPage = _lastPrefetchPage;
+    _lastPrefetchPage = current;
     if (current >= 1 && current <= reader.maxPage) {
       _scheduleIdlePrecache(
         _ContinuousReaderEntry.image(
@@ -1059,6 +1199,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
           imageKey: reader.images!.elementAtOrNull(current - 1),
         ),
       );
+    }
+    if (previousPage != null && (current - previousPage).abs() > 1) {
+      // Flinging: see [_cacheAround]. The idle timer covers the window after.
+      return;
     }
     for (int i = current + 1; i <= current + preCacheCount; i++) {
       if (i >= 1 && i <= reader.maxPage && _cachedPages.add(i)) {
@@ -1275,7 +1419,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
       }
       return ComicImage(
         gaplessPlayback: true,
-        filterQuality: FilterQuality.medium,
+        // Pages are decoded close to their display size (the provider caps
+        // them at the reader width), so the sampler almost never minifies and
+        // a mipmap chain is pure overhead: a third more texture memory per
+        // page, and on this device it showed up as repeated 7~11ms raster
+        // frames while a freshly loaded page sat on screen. With plain
+        // bilinear the same chapter measures raster90=1~2ms, and at a ~1.1x
+        // scale the picture is identical.
+        filterQuality: FilterQuality.low,
         image: _createImageProviderFromKey(
           key,
           context,

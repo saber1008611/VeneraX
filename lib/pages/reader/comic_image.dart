@@ -347,6 +347,11 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    PerfProbe.hit('comic');
+    return PerfProbe.sync('comicBuild', () => _build(context));
+  }
+
+  Widget _build(BuildContext context) {
     if (_lastException != null) {
       // display error and retry button on screen
       return SizedBox(

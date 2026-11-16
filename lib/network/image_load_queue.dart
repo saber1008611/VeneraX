@@ -29,24 +29,55 @@ class ImageLoadQueue {
   /// A page downloaded ahead of time (the preload window around the reader).
   static const int preload = 10;
 
+  /// Slots that [page] requests keep for themselves: preloads may only ever
+  /// hold `maxConcurrent - pageReserved` of them.
+  ///
+  /// Priority alone was not enough. A fling walks the reader over dozens of
+  /// pages, and the preload window queued a download around every one of them
+  /// (measured: 46~62 waiting behind four slots), so the page actually on
+  /// screen sat at the *back* of a queue it could never jump — 30~50 s of
+  /// spinner while each download itself took about a second. Reserving slots
+  /// bounds a visible page's wait to one download no matter how deep the
+  /// preload queue is.
+  static int pageReserved = 2;
+
   static int _running = 0;
 
+  /// Slots currently held by [preload] requests.
+  static int _runningPreload = 0;
+
   static final List<Slot> _waiters = [];
+
+  static bool _canStart(int priority) {
+    if (_running >= maxConcurrent) return false;
+    if (priority > page && _runningPreload >= maxConcurrent - pageReserved) {
+      return false;
+    }
+    return true;
+  }
+
+  static void _grant(Slot slot) {
+    _running++;
+    if (slot.priority > page) _runningPreload++;
+    slot._granted = true;
+    if (!slot.completer.isCompleted) slot.completer.complete();
+  }
 
   /// Asks for a download slot. Always pair with [cancel] in a `finally`.
   static Slot request([int priority = page]) {
     final slot = Slot._(priority);
-    if (_running < maxConcurrent && _waiters.isEmpty) {
-      _running++;
-      slot._granted = true;
-      slot.completer.complete();
+    if (_waiters.isEmpty && _canStart(priority)) {
+      _grant(slot);
       return slot;
     }
-    // Insert behind every waiter with the same or a stronger priority, so a
-    // preload never overtakes a page that is on screen.
-    var index = _waiters.length;
-    while (index > 0 && _waiters[index - 1].priority > priority) {
-      index--;
+    // Behind every waiter with a stronger priority, but ahead of the ones with
+    // the same priority: the newest page request is the one the reader just
+    // scrolled onto, and the older page requests in the queue are pages the
+    // fling has already gone past. Serving them first is what made the page on
+    // screen wait seconds behind work nobody was looking at.
+    var index = 0;
+    while (index < _waiters.length && _waiters[index].priority < priority) {
+      index++;
     }
     _waiters.insert(index, slot);
     return slot;
@@ -61,7 +92,9 @@ class ImageLoadQueue {
     if (slot._released) return;
     slot._released = true;
     if (slot._granted) {
-      _handOff();
+      if (_running > 0) _running--;
+      if (slot.priority > page && _runningPreload > 0) _runningPreload--;
+      _pump();
       return;
     }
     _waiters.remove(slot);
@@ -70,16 +103,22 @@ class ImageLoadQueue {
     }
   }
 
-  static void _handOff() {
-    if (_waiters.isNotEmpty) {
-      // Hand the slot straight to the next waiter instead of freeing it, so a
-      // download started right after this one cannot jump the queue.
-      final waiter = _waiters.removeAt(0);
-      waiter._granted = true;
-      if (!waiter.completer.isCompleted) waiter.completer.complete();
-      return;
+  /// Grants every waiter the limits currently allow, strongest priority first.
+  ///
+  /// A freed slot is handed to a waiting request rather than being released and
+  /// re-requested, so a download started right after this one cannot jump the
+  /// queue.
+  static void _pump() {
+    var index = 0;
+    while (index < _waiters.length) {
+      final waiter = _waiters[index];
+      if (_canStart(waiter.priority)) {
+        _waiters.removeAt(index);
+        _grant(waiter);
+      } else {
+        index++;
+      }
     }
-    if (_running > 0) _running--;
   }
 
   /// Downloads waiting for a slot; for diagnostics and tests.

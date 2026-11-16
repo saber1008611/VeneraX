@@ -23,6 +23,10 @@ import 'foundation/shortcuts.dart';
 import 'foundation/tray.dart';
 import 'headless.dart';
 import 'init.dart';
+import 'pages/reader/native_tile_probe_page.dart';
+
+/// Opens the native tile renderer probe (`--dart-define=TILEPROBE=1`).
+const bool kTileProbe = bool.fromEnvironment('TILEPROBE');
 
 @pragma('vm:entry-point')
 void followUpdatesBackgroundMain(List<String> args) => runOhosFollowWorker(args);
@@ -55,7 +59,7 @@ void main(List<String> args) {
         ));
         return;
       }
-      runApp(const MyApp());
+      runApp(kTileProbe ? const NativeTileProbeApp() : const MyApp());
       if (App.isDesktop) {
         await windowManager.ensureInitialized();
         AppShortcuts.install();

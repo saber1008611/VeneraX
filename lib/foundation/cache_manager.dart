@@ -3,6 +3,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/perf_probe.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/utils/io.dart';
 
@@ -219,11 +220,14 @@ class CacheManager {
     await file.create(recursive: true);
     await file.writeAsBytes(data);
     var expires = DateTime.now().millisecondsSinceEpoch + duration;
-    _db.execute(
-      '''
+    PerfProbe.sync(
+      'cache.write',
+      () => _db.execute(
+        '''
       INSERT OR REPLACE INTO cache (key, dir, name, expires) VALUES (?, ?, ?, ?)
     ''',
-      [key, dir.toString(), name, expires],
+        [key, dir.toString(), name, expires],
+      ),
     );
     if (_currentSize != null) {
       _currentSize = _currentSize! + data.length;
@@ -239,12 +243,15 @@ class CacheManager {
     String key, [
     int duration = 7 * 24 * 60 * 60 * 1000,
   ]) async {
-    var res = _db.select(
-      '''
+    var res = PerfProbe.sync(
+      'cache.find',
+      () => _db.select(
+        '''
       SELECT * FROM cache
       WHERE key = ?
     ''',
-      [key],
+        [key],
+      ),
     );
     if (res.isEmpty) {
       return null;
@@ -272,13 +279,16 @@ class CacheManager {
     if (await file.exists()) {
       // update time
       var expires = now + duration;
-      _db.execute(
-        '''
+      PerfProbe.sync(
+        'cache.touch',
+        () => _db.execute(
+          '''
         UPDATE cache
         SET expires = ?
         WHERE key = ?
       ''',
-        [expires, key],
+          [expires, key],
+        ),
       );
       return file;
     } else {
