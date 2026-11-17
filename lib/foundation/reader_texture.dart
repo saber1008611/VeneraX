@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:venera/foundation/log.dart';
@@ -146,19 +144,10 @@ class PageTextureView extends StatefulWidget {
 }
 
 class _PageTextureViewState extends State<PageTextureView> {
-  @override
-  void initState() {
-    super.initState();
-    unawaited(PageTextureSlots.present(widget.slot.index));
-  }
-
-  @override
-  void didUpdateWidget(covariant PageTextureView oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.slot.index != widget.slot.index) {
-      unawaited(PageTextureSlots.present(widget.slot.index));
-    }
-  }
+  // The slot's surface is produced when the texture is published (see
+  // AcnetUpscaler._publishPageTexture / _fillTextureFromCache). Presenting it
+  // again from the widget would put an EGL draw + swap inside the landing
+  // frame; this widget only samples the ready surface.
 
   @override
   Widget build(BuildContext context) {

@@ -2,7 +2,7 @@
 description: "A comic app."
 publish_to: 'none'
 
-version: 4.9.4+488
+version: 4.10.0+494
 environment:
   sdk: '>=3.12.0 <4.0.0'
   flutter: '>=3.44.3'

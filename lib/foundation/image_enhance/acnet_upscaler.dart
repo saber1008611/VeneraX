@@ -122,6 +122,15 @@ class AcnetUpscaler {
   int _activePage = -1;
   String? _currentChapter;
   double _activeProgress = 0;
+
+  /// The worker reports progress once per tile batch (~20 times a second).
+  /// Every report used to call [_bump] and rebuild the reader's overlay, which
+  /// measured 123 frames in 6 s of a still reader and 34.7 ms per repaint
+  /// (the status chip shares a layer with the whole reader stack). The chip
+  /// only shows whole percentages, so notify only when the number it draws
+  /// changes, and at most every 150 ms.
+  int _lastReportedPercent = -1;
+  DateTime _lastProgressBump = DateTime.fromMillisecondsSinceEpoch(0);
   int _sessionProcessed = 0;
   int _sessionBatch = 0;
 
@@ -496,6 +505,9 @@ class AcnetUpscaler {
       final slot = await PageTextureSlots.forToken(token);
       if (slot == null || _tokens[key] != token) return;
       _pageTextures[key] = slot;
+      // Produce the slot's surface here instead of on the landing frame (see
+      // _publishPageTexture).
+      await PageTextureSlots.present(slot.index);
       _bump();
     } finally {
       _cacheTexturePending.remove(key);
@@ -514,6 +526,14 @@ class AcnetUpscaler {
       return;
     }
     _pageTextures[key] = slot;
+    // Draw the page into the slot's surface now, while the model is not about
+    // to rebuild the reader. Doing it from the Texture widget's first build
+    // (the old path) put an EGL draw + eglSwapBuffers inside the frame that
+    // also swapped the page in, and that frame's raster phase stalled 30~50 ms
+    // (276 ms of raster across 12 slow frames for four landings). The surface
+    // can be produced as soon as the slot exists; the widget then only has to
+    // sample it.
+    await PageTextureSlots.present(slot.index);
     _bump();
   }
 
@@ -543,12 +563,24 @@ class AcnetUpscaler {
     if (_pumping) return;
     _pumping = true;
     _startInteractionHeartbeat();
+    var wasPaused = false;
     try {
       while (_queue.isNotEmpty) {
         if (_paused) {
           // Yield to the UI but keep the work: dropping it would leave pages
           // permanently at their original resolution.
+          wasPaused = true;
           await Future<void>.delayed(const Duration(milliseconds: 150));
+          continue;
+        }
+        if (wasPaused) {
+          // The view has just settled. Inference submits blocks of 27~50 ms,
+          // and starting them in the same breaths as the settling frames (plus
+          // the swap that follows the previous page) showed up as ~700 ms of
+          // raster idle in the first second after resuming. Give the reader a
+          // few frames to finish its own work first.
+          wasPaused = false;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
           continue;
         }
         _queue.sort(_compareRequests);
@@ -581,6 +613,15 @@ class AcnetUpscaler {
           _activeProgress = 0;
           _sessionProcessed++;
           _bump();
+        }
+        // Let this page's swap reach the reader before the model submits the
+        // next tile batch: the two compete for the GPU, and a swap that lands
+        // behind a 27~50 ms submit_and_wait stalls the frame that draws it.
+        var settleFrames = 0;
+        while ((_landingQueue.isNotEmpty || _landingDrainScheduled) &&
+            settleFrames < 100) {
+          await Future<void>.delayed(const Duration(milliseconds: 16));
+          settleFrames++;
         }
         if (aborted) {
           // The page lost its turn (the reader moved on). Put it back rather
@@ -675,7 +716,7 @@ class AcnetUpscaler {
       // and only that one, so a single page swaps instead of every visible one.
       instance._enhancedPages.add(instance._currentPage);
       instance._flushPendingSwaps();
-      unawaited(instance._flushCacheWrites());
+      instance._kickCacheWrites();
     }
   }
 
@@ -1170,6 +1211,15 @@ class AcnetUpscaler {
       final ratio = (done / total).clamp(0.0, 1.0);
       _ratio[key] = ratio;
       _activeProgress = ratio;
+      final percent = (ratio * 100).round();
+      if (percent == _lastReportedPercent) return;
+      final now = DateTime.now();
+      if (now.difference(_lastProgressBump) <
+          const Duration(milliseconds: 150)) {
+        return;
+      }
+      _lastReportedPercent = percent;
+      _lastProgressBump = now;
       _bump();
     }
 
@@ -1226,9 +1276,13 @@ class AcnetUpscaler {
     );
     _rememberPixels(key, pixels);
     // Persisting is off the critical path: the PNG only has to exist before the
-    // next app launch, so it is encoded on its own isolate while the reader is
-    // already drawing the pixels above.
-    unawaited(_writeCachePng(cacheFile, pixels));
+    // next app launch. Encoding it right when a page finishes put a 14 MB
+    // isolate copy plus a JPEG encode next to the landing swap; eight pages
+    // encoding at once left the raster thread idle ~700 ms during the landing
+    // window. Queue it and write once the reader is idle and no swap is
+    // pending (a burst still forces writes, see _pumpCacheWrites).
+    _pendingCacheWrites.add((file: cacheFile, pixels: pixels));
+    _kickCacheWrites();
     _done.add(key);
     _stamps[key] = (_stamps[key] ?? 0) + 1;
     // Hand the page to the reader right away — waiting for the view to settle
@@ -1264,6 +1318,7 @@ class AcnetUpscaler {
   }
 
   Future<void> _writeCachePng(File file, AcnetPixels pixels) async {
+    final started = DateTime.now();
     try {
       final rgba = pixels.rgba;
       final width = pixels.width;
@@ -1292,6 +1347,11 @@ class AcnetUpscaler {
         ),
       );
       await _writeCache(file, encoded.full);
+      Log.info(
+        'AcnetUpscaler',
+        'cached page ${file.uri.pathSegments.last} in '
+        '${DateTime.now().difference(started).inMilliseconds} ms',
+      );
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Could not persist enhanced page: $e');
     }
@@ -1300,14 +1360,31 @@ class AcnetUpscaler {
   final List<({File file, AcnetPixels pixels})> _pendingCacheWrites = [];
   bool _flushingCacheWrites = false;
 
-  /// Persists pages that finished while the reader was moving.
-  Future<void> _flushCacheWrites() async {
+  /// Writes queued cache pages without competing with the landing swap.
+  ///
+  /// The PNG is only needed by the next launch, so while the view is moving or
+  /// a page is waiting to swap in, the writer waits. More than four queued
+  /// pages force a write anyway: a long scroll must not keep every enhanced
+  /// page's 14 MB of pixels alive until the user stops.
+  void _kickCacheWrites() {
     if (_flushingCacheWrites) return;
     _flushingCacheWrites = true;
+    unawaited(_pumpCacheWrites());
+  }
+
+  Future<void> _pumpCacheWrites() async {
     try {
-      while (_pendingCacheWrites.isNotEmpty && !_paused) {
+      while (_pendingCacheWrites.isNotEmpty) {
+        if ((_paused || _landingQueue.isNotEmpty) &&
+            _pendingCacheWrites.length <= 4) {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          continue;
+        }
         final next = _pendingCacheWrites.removeAt(0);
         await _writeCachePng(next.file, next.pixels);
+        if (_pendingCacheWrites.isNotEmpty) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+        }
       }
     } finally {
       _flushingCacheWrites = false;

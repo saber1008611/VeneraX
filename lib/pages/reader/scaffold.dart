@@ -266,7 +266,11 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           const Positioned(
             left: 20,
             bottom: 40,
-            child: IgnorePointer(child: _AcnetStatusView()),
+            // The chip updates while the model runs; without its own layer
+            // every progress tick repainted the reader stack (~34.7 ms each).
+            child: IgnorePointer(
+              child: RepaintBoundary(child: _AcnetStatusView()),
+            ),
           ),
         if (!isOnChapterCommentsPage) buildStatusInfo(),
         Positioned(
