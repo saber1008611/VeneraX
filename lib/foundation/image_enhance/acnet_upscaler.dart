@@ -458,9 +458,12 @@ class AcnetUpscaler {
   Future<void> _fillTextureFromCache(String key, int width, int height) async {
     try {
       final file = File('$_cacheDir/$key.png');
-      if (!await file.exists()) return;
+      final exists = await file.exists();
+      Log.info('ReaderTexture', 'cache fill $key exists=$exists');
+      if (!exists) return;
       final token = _allocateToken(key);
       final ok = await PageTextureSlots.putPixels(token, file.path, width, height);
+      Log.info('ReaderTexture', 'cache fill $key put=$ok token=$token');
       if (!ok) return;
       final slot = await PageTextureSlots.forToken(token);
       if (slot == null || _tokens[key] != token) return;
@@ -693,6 +696,15 @@ class AcnetUpscaler {
     try {
       while (_landingQueue.isNotEmpty) {
         await Future<void>.delayed(const Duration(milliseconds: 32));
+        // Landing a page swaps what the reader draws, and both the copy into
+        // the slot and the rebuild that follows cost a frame or two. While the
+        // user is scrolling the base image is already on screen, so the swap
+        // waits: measured 7.1% janky in the batch where two pages landed 2.5 s
+        // after opening, against 0.33% in the ones that landed while idle.
+        if (_paused) {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          continue;
+        }
         final landing = _landingQueue.removeAt(0);
         // When the page already has an external texture the reader draws that
         // instead, and materialising a ui.Image would be a 12~15 MB copy on the
