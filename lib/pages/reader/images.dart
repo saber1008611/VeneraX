@@ -381,6 +381,64 @@ ImageProvider _createImageProviderFromKey(
   );
 }
 
+/// The enhanced pixels of [page], when they are still in memory.
+///
+/// Only pages that have already swapped to their enhanced copy count (a stamp
+/// of 0 means "still the raw scan"). Used by the texture page path, which hands
+/// the RGBA buffer straight to the native side instead of going through a
+/// [ui.Image].
+/// The external texture the upscaler published for this page, when the C2
+/// zero-copy path is live. Null means "draw it the classic way".
+PageTextureSlot? _pageTextureFromKey(
+  String imageKey,
+  BuildContext context,
+  int page, {
+  int? chapter,
+}) {
+  final reader = context.reader;
+  if (!AcnetUpscaler.instance.isEnabled) return null;
+  final chapterNumber = chapter ?? reader.chapter;
+  final eid =
+      reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
+  final diskKey = ImageDownloader.imageCacheKey(
+    imageKey,
+    reader.type.comicSource?.key,
+    reader.cid,
+    eid,
+  );
+  final slot = AcnetUpscaler.instance.textureFor(diskKey);
+  if (slot != null) {
+    // Keep this slot from being recycled while the page is on screen.
+    AcnetUpscaler.instance.noteVisibleTexture(diskKey);
+    return slot;
+  }
+  // No texture yet: a page restored from an earlier session is decoded into
+  // one off the platform thread, and the rebuild that follows draws it.
+  AcnetUpscaler.instance.requestCacheTexture(diskKey);
+  return null;
+}
+
+AcnetPixels? _enhancedPixelsFromKey(
+  String imageKey,
+  BuildContext context,
+  int page, {
+  int? chapter,
+}) {
+  final reader = context.reader;
+  if (!AcnetUpscaler.instance.isEnabled) return null;
+  final chapterNumber = chapter ?? reader.chapter;
+  final eid =
+      reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
+  final diskKey = ImageDownloader.imageCacheKey(
+    imageKey,
+    reader.type.comicSource?.key,
+    reader.cid,
+    eid,
+  );
+  if (AcnetUpscaler.instance.upgradeStampFor(diskKey, page) == 0) return null;
+  return AcnetUpscaler.instance.peekPixels(diskKey);
+}
+
 ImageProvider _createImageProvider(int page, BuildContext context) {
   var reader = context.reader;
   var imageKey = reader.images![page - 1];

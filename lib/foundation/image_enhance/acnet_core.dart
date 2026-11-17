@@ -45,6 +45,7 @@ class AcnetJob {
     this.capWidth = 0,
     this.pixelBudget = 0,
     this.maxSourcePixels = 0,
+    this.token = 0,
   });
 
   final String modelPath;
@@ -79,6 +80,10 @@ class AcnetJob {
 
   /// Pages above this many source pixels are left alone (`0` disables).
   final int maxSourcePixels;
+
+  /// Identifies this pass to the native side so the finished page can be
+  /// published as an external texture (C2 zero-copy path).
+  final int token;
 
   /// Same job with decoded pixels attached (the worker fills these in after
   /// decoding [encodedSource]).
@@ -638,6 +643,7 @@ void _acnetWorkerMain(SendPort replyTo) {
             width,
             height,
             maxOutputWidth: maxOutputWidth,
+            token: job.token,
             onProgress: (done, total) {
               if (total > 0) replyTo.send(_WorkProgress(message.id, done, total));
             },

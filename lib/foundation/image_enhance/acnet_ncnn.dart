@@ -49,6 +49,9 @@ class AcnetNcnn {
         _abort = lib.lookupFunction<_FlagNative, _FlagDart>(
           'venera_acnet_abort',
         ),
+        _setPageToken = lib.lookupFunction<_LongNative, _LongDart>(
+          'venera_acnet_set_page_token',
+        ),
         _progress = lib.lookupFunction<_Int0Native, _Int0Dart>(
           'venera_acnet_progress',
         ),
@@ -94,6 +97,7 @@ class AcnetNcnn {
   final _FlagDart _setCoolSleepMs;
   final _FlagDart _setContinuous;
   final _FlagDart _abort;
+  final _LongDart _setPageToken;
   final _Int0Dart _progress;
   final _ProcessDart _process;
   final _Void0Dart _destroy;
@@ -201,6 +205,7 @@ class AcnetNcnn {
     int width,
     int height, {
     int? maxOutputWidth,
+    int token = 0,
     void Function(int done, int total)? onProgress,
   }) {
     if (!_initialized) throw AcnetException('native library not ready');
@@ -215,6 +220,9 @@ class AcnetNcnn {
     final outHeight = workHeight * 2;
 
     _abort(0);
+    if (token != 0) {
+      _setPageToken(token);
+    }
 
     final input = malloc.allocate<Uint8>(rgba.length);
     final output = malloc.allocate<Uint8>(outWidth * outHeight * 4);
@@ -305,6 +313,8 @@ typedef _ProcessDart =
 
 typedef _FlagNative = Void Function(Int32);
 typedef _FlagDart = void Function(int);
+typedef _LongNative = Void Function(Int64);
+typedef _LongDart = void Function(int);
 
 typedef _Int0Native = Int32 Function();
 typedef _Int0Dart = int Function();

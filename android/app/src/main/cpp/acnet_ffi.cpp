@@ -150,6 +150,8 @@ int venera_acnet_tilesize() {
 
 void venera_acnet_abort(int on) { g_abort.store(on != 0); }
 
+void venera_acnet_set_page_token(long long token) { set_page_texture_token(token); }
+
 int venera_acnet_progress() { return g_progress.load(); }
 
 /// Upscales `in` (packed RGBA, width*height*4 bytes) into `out`, which must hold

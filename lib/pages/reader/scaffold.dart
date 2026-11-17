@@ -243,6 +243,12 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
             ),
           ),
         ),
+        if (readerTextureDiagnostic)
+          const Positioned(
+            left: 12,
+            top: 120,
+            child: IgnorePointer(child: ReaderTextureProbe()),
+          ),
         if (appdata.settings['readerNightMode'] == true)
           Positioned.fill(
             child: IgnorePointer(

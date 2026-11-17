@@ -15,6 +15,7 @@ import 'package:venera/pages/reader/banded_page.dart';
 import 'package:venera/foundation/image_enhance/acnet_benchmark.dart';
 import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/reader_texture.dart';
 
 /// Where one reader page sits in the super-resolution pipeline.
 enum AcnetUpscaleState { idle, running, done, failed }
@@ -372,6 +373,119 @@ class AcnetUpscaler {
   ///
   /// Only one page is admitted per settle because swapping several at once
   /// changes the size of all of them together, which reads as a jump.
+
+  /// C2 zero-copy bookkeeping: the token handed to the native side for the
+  /// latest pass of a page, and the external texture the pass was published to.
+  /// How many external textures the reader may hold at once. A tablet has
+  /// room for a dozen 14.8MB pages, and the pool is what lets a page be
+  /// redrawn without decoding anything.
+  static const int _pageSlotCount = 8;
+
+  int _nextToken = 1;
+  final Map<String, int> _tokens = {};
+  final Map<String, PageTextureSlot> _pageTextures = {};
+
+  int _allocateToken(String key) {
+    final token = _nextToken++;
+    _tokens[key] = token;
+    _pageTextures.remove(key);
+    return token;
+  }
+
+  /// The external texture published for [diskCacheKey], or null when the page
+  /// has to be drawn the classic way.
+  PageTextureSlot? textureFor(String diskCacheKey) =>
+      _pageTextures[_keyOf(diskCacheKey)];
+
+  /// Pages whose texture is on screen right now. They must not be recycled:
+  /// a slot is only eight deep, and handing a visible page's buffer to a new
+  /// page would show the wrong image until the next rebuild.
+  final Set<String> _visibleTextureKeys = {};
+  Timer? _pinTimer;
+
+  /// Records that [diskCacheKey] is being drawn from its external texture.
+  void noteVisibleTexture(String diskCacheKey) {
+    final key = _keyOf(diskCacheKey);
+    if (!_pageTextures.containsKey(key)) return;
+    _visibleTextureKeys.add(key);
+    _pinTimer ??= Timer(const Duration(milliseconds: 120), _flushPins);
+  }
+
+  void _flushPins() {
+    _pinTimer = null;
+    if (_visibleTextureKeys.isEmpty) {
+      PageTextureSlots.pin(const []);
+      return;
+    }
+    final tokens = <int>[];
+    for (final key in _visibleTextureKeys) {
+      final token = _tokens[key];
+      if (token != null) tokens.add(token);
+    }
+    _visibleTextureKeys.clear();
+    PageTextureSlots.pin(tokens);
+  }
+
+  /// Creates the external-texture pool before any page lands.
+  ///
+  /// The native sink can only copy an upscaled page into a slot that already
+  /// exists, so a pool created on the first landing loses that first page and
+  /// every page upscaled while it is still empty. Sizing it from the display
+  /// keeps the buffers at about what the reader shows: a page is drawn into the
+  /// slot at display resolution, not at the (upscaled) bitmap resolution.
+  Future<void> preparePageTextures(int width, int height) async {
+    if (!isEnabled || width <= 0 || height <= 0) return;
+    await PageTextureSlots.ensure(_pageSlotCount, width, height);
+  }
+
+  /// Keys whose cached page is being decoded into a texture right now.
+  final Set<String> _cacheTexturePending = {};
+
+  /// Fills the external texture for [diskCacheKey] from the disk cache.
+  ///
+  /// A page upscaled in an earlier session has pixels on disk but no texture,
+  /// so the reader decodes a 3.7MP image and uploads 14.8MB of pixels on the
+  /// first draw. Decoding into the slot instead keeps that off the UI isolate.
+  /// Returns immediately; the reader picks the texture up on the next rebuild.
+  void requestCacheTexture(String diskCacheKey, {int width = 0, int height = 0}) {
+    if (!isEnabled || !PageTextureSlots.isAvailable) return;
+    final key = _keyOf(diskCacheKey);
+    if (_pageTextures.containsKey(key)) return;
+    if (!_cacheTexturePending.add(key)) return;
+    unawaited(_fillTextureFromCache(key, width, height));
+  }
+
+  Future<void> _fillTextureFromCache(String key, int width, int height) async {
+    try {
+      final file = File('$_cacheDir/$key.png');
+      if (!await file.exists()) return;
+      final token = _allocateToken(key);
+      final ok = await PageTextureSlots.putPixels(token, file.path, width, height);
+      if (!ok) return;
+      final slot = await PageTextureSlots.forToken(token);
+      if (slot == null || _tokens[key] != token) return;
+      _pageTextures[key] = slot;
+      _bump();
+    } finally {
+      _cacheTexturePending.remove(key);
+    }
+  }
+
+  Future<void> _publishPageTexture(
+      String key, int token, int width, int height) async {
+    if (!PageTextureSlots.isAvailable) {
+      // The pool has to exist before the native side can publish into it.
+      final ready = await PageTextureSlots.ensure(_pageSlotCount, width, height);
+      if (!ready) return;
+    }
+    final slot = await PageTextureSlots.forToken(token);
+    if (slot == null || _tokens[key] != token) {
+      return;
+    }
+    _pageTextures[key] = slot;
+    _bump();
+  }
+
   int upgradeStampFor(String diskCacheKey, int page) {
     if (!_enhancedPages.contains(page)) return 0;
     return _stamps[_keyOf(diskCacheKey)] ?? 0;
@@ -555,7 +669,7 @@ class AcnetUpscaler {
   }
 
   /// Enhanced pages waiting for their swap into the reader.
-  final List<({int page, AcnetPixels pixels})> _landingQueue = [];
+  final List<({int page, String key, AcnetPixels pixels})> _landingQueue = [];
 
   bool _landingDrainScheduled = false;
 
@@ -568,8 +682,8 @@ class AcnetUpscaler {
   /// stall (measured: 16 UI stalls of up to 33 ms inside a 0.5 s window, 20.5%
   /// janky frames for that window). Draining the queue with a delay between
   /// entries keeps each copy in its own frame with drawn frames in between.
-  void _queueLandingSwap(int page, AcnetPixels pixels) {
-    _landingQueue.add((page: page, pixels: pixels));
+  void _queueLandingSwap(int page, String key, AcnetPixels pixels) {
+    _landingQueue.add((page: page, key: key, pixels: pixels));
     unawaited(_drainLandingQueue());
   }
 
@@ -580,13 +694,19 @@ class AcnetUpscaler {
       while (_landingQueue.isNotEmpty) {
         await Future<void>.delayed(const Duration(milliseconds: 32));
         final landing = _landingQueue.removeAt(0);
-        // Build the image before announcing it, so the rebuild that consumes it
-        // is a cheap clone instead of a copy.
-        try {
-          await landing.pixels.image();
-        } catch (_) {
-          // A page that cannot be materialised keeps its soft image.
-          continue;
+        // When the page already has an external texture the reader draws that
+        // instead, and materialising a ui.Image would be a 12~15 MB copy on the
+        // UI isolate for nothing (measured: 13 UI stalls up to 56 ms at the
+        // swap, 5.6% janky for that window).
+        if (!_pageTextures.containsKey(landing.key)) {
+          // Build the image before announcing it, so the rebuild that consumes
+          // it is a cheap clone instead of a copy.
+          try {
+            await landing.pixels.image();
+          } catch (_) {
+            // A page that cannot be materialised keeps its soft image.
+            continue;
+          }
         }
         _enhancedPages.add(landing.page);
         upgraded.value = upgraded.value + 1;
@@ -960,6 +1080,9 @@ class AcnetUpscaler {
       return null;
     }
     final usedNcnn = _useNcnn;
+    // Identifies this pass to the native side; the reader later looks the token
+    // up to find the external texture the pass was published into.
+    final token = _allocateToken(key);
     AcnetJob buildJob({String? ncnnParam, String? ncnnBin}) => AcnetJob(
           modelPath: modelPath,
           rgba: source.rgba,
@@ -970,6 +1093,7 @@ class AcnetUpscaler {
           capWidth: _outputWidthCap,
           pixelBudget: _pixelBudget,
           maxSourcePixels: _maxPixels,
+          token: token,
         );
 
     final job = buildJob(
@@ -1047,7 +1171,12 @@ class AcnetUpscaler {
     // made it show a stale, soft page for a whole scroll. The queue only spaces
     // out a burst of completions so their image builds do not pile into one
     // frame (see _queueLandingSwap).
-    _queueLandingSwap(page, pixels);
+    // Publish the external texture first: the swap below then only has to
+    // rebuild the entry, and _drainLandingQueue can skip materialising a
+    // ui.Image for a page that is drawn from its texture.
+    unawaited(_publishPageTexture(
+        key, token, pixels.width, pixels.height));
+    _queueLandingSwap(page, key, pixels);
     _ratio.remove(key);
     _bump();
     Log.info(

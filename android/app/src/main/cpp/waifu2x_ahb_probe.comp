@@ -1,0 +1,47 @@
+// Readout probe for the C2 external-texture path.
+//
+// Writes a GPU-computed pattern straight into an AHardwareBuffer-backed storage
+// image, which the reader then samples through an EGLImage. This isolates the
+// "Vulkan writes the buffer" half of the zero-copy chain from ACNet's own
+// output layout; once it verifies, the same dispatch reads the packed RGBA
+// page instead of generating a pattern.
+//
+// Origin: written for VeneraX. No third-party code.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) writeonly uniform image2D dst_image;
+
+layout(push_constant) uniform parameter {
+    int w;
+    int h;
+    int phase;
+} p;
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= p.w || g.y >= p.h) return;
+
+    // Four quadrants so orientation is readable from a screenshot:
+    // top-left red, top-right green, bottom-left blue, bottom-right grey.
+    int qx = (g.x * 2) / p.w;
+    int qy = (g.y * 2) / p.h;
+    vec3 color;
+    if (qx == 0 && qy == 0) {
+        color = vec3(1.0, 0.0, 0.0);
+    } else if (qx == 1 && qy == 0) {
+        color = vec3(0.0, 1.0, 0.0);
+    } else if (qx == 0 && qy == 1) {
+        color = vec3(0.0, 0.0, 1.0);
+    } else {
+        color = vec3(0.5, 0.5, 0.5);
+    }
+    // Parity stripes keyed on `phase` prove the buffer is rewritten live
+    // instead of being a stale still.
+    if (((g.x + g.y) / 16) % 2 == p.phase) {
+        color *= 0.5;
+    }
+    imageStore(dst_image, g, vec4(color, 1.0));
+}

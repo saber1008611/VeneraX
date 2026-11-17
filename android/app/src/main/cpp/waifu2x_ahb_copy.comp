@@ -1,0 +1,37 @@
+// Copies ncnn's packed RGBA8888 GPU buffer (the fused post-processing output)
+// straight into an AHardwareBuffer-backed storage image.
+//
+// This is the zero-copy hop: the ACNet result never goes back to the CPU. The
+// GL side samples the very same AHardwareBuffer through an EGLImage, so the
+// reader can draw the page with Flutter's Texture widget without materialising a
+// ui.Image or uploading a fresh texture.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) readonly buffer Src {
+    uint src_data[];
+} src;
+
+layout(binding = 1, rgba8) writeonly uniform image2D dst_image;
+
+layout(push_constant) uniform P {
+    int width;
+    int height;
+    int base;  // offset into src_data, in 32-bit words
+} p;
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= p.width || g.y >= p.height) {
+        return;
+    }
+    uint packed = src.src_data[p.base + g.y * p.width + g.x];
+    vec4 color = vec4(
+        float(packed & 0xffu),
+        float((packed >> 8) & 0xffu),
+        float((packed >> 16) & 0xffu),
+        float((packed >> 24) & 0xffu)) / 255.0;
+    imageStore(dst_image, g, color);
+}

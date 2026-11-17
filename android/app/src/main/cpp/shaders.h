@@ -32,6 +32,12 @@ static const uint32_t waifu2x_fused_postproc_luma_fp32_spv[] =
 ;
 // SY <--
 
+// C2: readout probe that writes into an AHardwareBuffer-backed storage image
+// (see flutter_texture.cpp / waifu2x_ahb_probe.comp).
+static const uint32_t waifu2x_ahb_probe_spv[] =
+#include "waifu2x_ahb_probe.inc"
+;
+
 // TTA preproc shader (placeholder - not commonly used)
 static const char waifu2x_preproc_tta_comp_data[] = R"(
 #version 450
@@ -130,5 +136,10 @@ void main() {
     top_blob_data[out_pixel_idx * 4 + gz] = v;
 }
 )";
+
+// C2: packed RGBA buffer -> AHardwareBuffer storage image copy.
+static const uint32_t waifu2x_ahb_copy_spv[] =
+#include "waifu2x_ahb_copy.inc"
+;
 
 #endif

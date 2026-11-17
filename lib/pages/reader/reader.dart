@@ -40,6 +40,7 @@ import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/pages/reader/banded_page.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_warmup.dart';
+import 'package:venera/foundation/reader_texture.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
@@ -451,6 +452,14 @@ class _ReaderState extends State<Reader>
     // 开章后先让 GPU 空一下（见 AcnetUpscaler.holdAfterOpen 的注释）。
     if (AcnetUpscaler.instance.isEnabled) {
       AcnetUpscaler.holdAfterOpen();
+    }
+    // The C2 pool has to exist before the first page lands, otherwise every
+    // page upscaled while the pool is empty falls back to the bitmap path.
+    if (AcnetUpscaler.instance.isEnabled) {
+      final view = WidgetsBinding.instance.platformDispatcher.views.first;
+      final pageWidth = (view.physicalSize.width * 0.72).round();
+      unawaited(AcnetUpscaler.instance
+          .preparePageTextures(pageWidth, (pageWidth * 1.58).round()));
     }
     SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
     _uiWatchLastUs = _uiWatch.elapsedMicroseconds;

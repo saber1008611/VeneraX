@@ -47,6 +47,10 @@ set(FUSED_POSTPROC_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/waifu2x_fused_postproc.co
 # 3-channel fused shaders do not apply to it.
 set(FUSED_PREPROC_LUMA_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/waifu2x_fused_preproc_luma.comp")
 set(FUSED_POSTPROC_LUMA_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/waifu2x_fused_postproc_luma.comp")
+# C2: readout probe that writes into an AHardwareBuffer-backed image.
+set(AHB_PROBE_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/waifu2x_ahb_probe.comp")
+# C2: GPU buffer -> AHardwareBuffer copy used for zero-copy page textures.
+set(AHB_COPY_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/waifu2x_ahb_copy.comp")
 
 set(FUSED_SHADER_OUTPUTS
     "${GENERATED_SHADER_DIR}/waifu2x_fused_preproc_fp16.inc"
@@ -57,6 +61,8 @@ set(FUSED_SHADER_OUTPUTS
     "${GENERATED_SHADER_DIR}/waifu2x_fused_postproc_luma_fp16.inc"
     "${GENERATED_SHADER_DIR}/waifu2x_fused_preproc_luma_fp32.inc"
     "${GENERATED_SHADER_DIR}/waifu2x_fused_postproc_luma_fp32.inc"
+    "${GENERATED_SHADER_DIR}/waifu2x_ahb_probe.inc"
+    "${GENERATED_SHADER_DIR}/waifu2x_ahb_copy.inc"
 )
 
 add_custom_command(
@@ -69,7 +75,9 @@ add_custom_command(
     COMMAND "${GLSLC_EXECUTABLE}" -g -fshader-stage=compute --target-env=vulkan1.0 -DFUSED_FP16=1 -mfmt=c "${FUSED_POSTPROC_LUMA_SHADER}" -o "${GENERATED_SHADER_DIR}/waifu2x_fused_postproc_luma_fp16.inc"
     COMMAND "${GLSLC_EXECUTABLE}" -g -fshader-stage=compute --target-env=vulkan1.0 -mfmt=c "${FUSED_PREPROC_LUMA_SHADER}" -o "${GENERATED_SHADER_DIR}/waifu2x_fused_preproc_luma_fp32.inc"
     COMMAND "${GLSLC_EXECUTABLE}" -g -fshader-stage=compute --target-env=vulkan1.0 -mfmt=c "${FUSED_POSTPROC_LUMA_SHADER}" -o "${GENERATED_SHADER_DIR}/waifu2x_fused_postproc_luma_fp32.inc"
-    DEPENDS "${FUSED_PREPROC_SHADER}" "${FUSED_POSTPROC_SHADER}"
+    COMMAND "${GLSLC_EXECUTABLE}" -g -fshader-stage=compute --target-env=vulkan1.0 -mfmt=c "${AHB_PROBE_SHADER}" -o "${GENERATED_SHADER_DIR}/waifu2x_ahb_probe.inc"
+    COMMAND "${GLSLC_EXECUTABLE}" -g -fshader-stage=compute --target-env=vulkan1.0 -mfmt=c "${AHB_COPY_SHADER}" -o "${GENERATED_SHADER_DIR}/waifu2x_ahb_copy.inc"
+    DEPENDS "${FUSED_PREPROC_SHADER}" "${FUSED_POSTPROC_SHADER}" "${AHB_PROBE_SHADER}" "${AHB_COPY_SHADER}"
             "${FUSED_PREPROC_LUMA_SHADER}" "${FUSED_POSTPROC_LUMA_SHADER}"
     VERBATIM
 )
@@ -78,6 +86,8 @@ add_custom_target(venera-acnet-shaders DEPENDS ${FUSED_SHADER_OUTPUTS})
 add_library(venera_acnet SHARED
     waifu2x.cpp
     acnet_ffi.cpp
+    flutter_texture.cpp
+    ahb_vulkan_probe.cpp
 )
 add_dependencies(venera_acnet venera-acnet-shaders)
 

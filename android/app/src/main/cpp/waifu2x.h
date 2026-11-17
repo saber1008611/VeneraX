@@ -103,4 +103,13 @@ private:
   // SY <--
 };
 
+
+// C2 zero-copy: the upscale worker hands the packed RGBA8888 GPU buffer to the
+// texture layer, so a page can be published as a Flutter external texture
+// without going through the CPU.
+typedef void (*PageTextureSink)(long long token, void* vkbuffer, size_t offset,
+                                int width, int height);
+void set_page_texture_sink(PageTextureSink sink);
+void set_page_texture_token(long long token);
+
 #endif // WAIFU2X_H

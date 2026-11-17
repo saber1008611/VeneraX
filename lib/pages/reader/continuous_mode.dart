@@ -1436,6 +1436,22 @@ class _ContinuousModeState extends State<_ContinuousMode>
       width = double.infinity;
     }
     Widget imageOf(String key, int page) {
+      // Vertical scrolling only: the texture path needs a bounded width to work
+      // out the page height from its aspect ratio.
+      final textureSlot = _pageTextureFromKey(key, context, page,
+          chapter: entry.chapter);
+      if (textureSlot != null) {
+        return PageTextureView(slot: textureSlot);
+      }
+      if (readerTexturePages && width != null) {
+        final pixels = _enhancedPixelsFromKey(key, context, page);
+        if (pixels != null) {
+          return EnhancedPageTexture(
+            pageKey: '$key#$page',
+            pixels: pixels,
+          );
+        }
+      }
       final bands = _enhancedBandsOf(key, page);
       if (bands != null) {
         return BandedPage(

@@ -58,6 +58,8 @@ class MainActivity : FlutterFragmentActivity() {
 
     private var notificationRouteHandler: ((String) -> Unit)? = null
 
+    private var readerTextures: ReaderTextures? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -81,6 +83,12 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
         handleNotificationRoute(intent)
+    }
+
+    override fun onDestroy() {
+        readerTextures?.releaseAll()
+        readerTextures = null
+        super.onDestroy()
     }
 
     // 从通知点击带来的 Intent 中取出目标路由并交给 Flutter。已订阅则直接分发，
@@ -141,6 +149,10 @@ class MainActivity : FlutterFragmentActivity() {
             "venera/reader_tiles",
             ReaderTileViewFactory(flutterEngine.dartExecutor.binaryMessenger),
         )
+        // C2 experiment: page images drawn into a Flutter external texture.
+        readerTextures = ReaderTextures(flutterEngine.renderer)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/reader_texture")
+            .also { readerTextures?.attach(it) }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/openlist")
             .setMethodCallHandler { call, result ->
                 if (call.method != "invoke") {

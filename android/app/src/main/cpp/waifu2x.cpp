@@ -4,6 +4,7 @@
 #include "command.h"
 #include "cpu.h"
 #include <algorithm>
+#include <atomic>
 #include <android/log.h>
 #include <chrono>
 #include <condition_variable>
@@ -376,6 +377,13 @@ int derive_prepadding_from_param(const std::string &parampath, int fallback) {
 }
 
 } // namespace
+
+namespace {
+PageTextureSink g_page_texture_sink = nullptr;
+std::atomic<long long> g_page_texture_token{0};
+}  // namespace
+void set_page_texture_sink(PageTextureSink sink) { g_page_texture_sink = sink; }
+void set_page_texture_token(long long token) { g_page_texture_token.store(token); }
 
 Waifu2x::Waifu2x(int gpuid, bool _tta_mode, int _num_threads,
                  int _precision_mode, bool _fp16_arithmetic) {
@@ -1226,7 +1234,15 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
         return -1;
       std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
-    ncnn::VkCompute download(vkdev);
+    // C2: publish the packed GPU buffer as an external texture before the CPU
+  // readback below, so the reader never has to materialise a ui.Image.
+  if (g_page_texture_sink != nullptr && !output_gpu.empty())
+  {
+    g_page_texture_sink(g_page_texture_token.load(), (void*)output_gpu.buffer(),
+                        output_gpu.buffer_offset(), target_w, target_h);
+  }
+
+  ncnn::VkCompute download(vkdev);
     download.record_clone(output_gpu, packed_output, opt);
     const int download_result = download.submit_and_wait();
     if (download_result != 0) {
