@@ -437,6 +437,17 @@ void Waifu2x::set_tilesize(int requested) {
          heap_budget_mb, is_arm_gpu ? 1 : 0);
   }
 
+  // SY --> 2026-11-16：tile 边长改成运行时可钉住（debug.waifu2x.tile_size）。
+  // 本机单块 tile 的 submit_and_wait 是 ~40ms 的固定开销，页时基本由「提交次数」
+  // 决定；tile 越大块数越少，提交次数随之下降。给个属性就能免重建做 A/B。
+  const int tile_prop = scroll_yield_prop("debug.waifu2x.tile_size", 0);
+  if (tile_prop > 0) {
+    tilesize = std::clamp(tile_prop, 32, 512);
+    LOGD("Tile size forced to %d by prop", tilesize);
+    return;
+  }
+  // SY <--
+
   tilesize = std::clamp(requested, 32, tile_size_cap);
   if (tilesize != requested) {
     LOGD("Tile size %d clamped to %d (cap=%d)", requested, tilesize,
@@ -1095,7 +1106,17 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
       batch_size++;
 
       const bool is_last_tile = xi == xtiles - 1 && yi == ytiles - 1;
-      if (batch_size >= batch_target || is_last_tile) {
+      // SY --> 2026-11-17：滚动让路要能在「批量还没攒够」时就断掉。
+      // 之前只在攒够 batch_target 块之后才检查暂停位，用户刚开始滑时若正好在跑
+      // 一批 4 块（tile256 实测 110ms），合成线程要等这一整批做完 —— 实测那种帧
+      // 的 raster 相位是 45~52ms（idle 也 38~45ms，说明在等 GPU）。
+      // 现在每块之后都看一眼暂停位：一旦要停就地把这一小块提交掉再去等，
+      // 最坏阻塞从「一整批」降到「一块」。
+      const bool pause_requested =
+          (ui_busy_ptr && ui_busy_ptr->load()) ||
+          interaction_full_stop(continuous_mode, last_interaction_ms.load());
+      if (batch_size >= batch_target || is_last_tile ||
+          (pause_requested && batch_size > 0)) {
         bool paused_before_submit = false;
         while ((ui_busy_ptr && ui_busy_ptr->load()) ||
              interaction_full_stop(continuous_mode, last_interaction_ms.load())) {
@@ -1104,7 +1125,7 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
             return -1;
           std::this_thread::sleep_for(std::chrono::milliseconds(8));
         }
-        if (paused_before_submit) {
+        if (paused_before_submit && arm_batch_prop <= 0) {
           // SY --> Komiho Phase11: 同上，退一步而非清零
           batch_target = std::max(1, batch_target - 1);
           // SY <--
@@ -1122,6 +1143,13 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
           return -1;
         }
         completed_tiles += batch_size;
+        // SY --> 2026-11-16：每次提交记一行，用来分辨页时里「固定提交开销」与
+        // 「每块增量」各占多少（debug.waifu2x.submit_log=0 可关）。
+        if (scroll_yield_prop("debug.waifu2x.submit_log", 1) != 0) {
+          LOGD("submit %lldus batch=%d done=%d/%d", static_cast<long long>(submit_us),
+               batch_size, completed_tiles, tile_count);
+        }
+        // SY <--
         if (progress_ptr)
           progress_ptr->store(completed_tiles * 99 / tile_count);
         command.reset();
@@ -1131,14 +1159,25 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
         batch_size = 0;
 
         const int previous_batch_target = batch_target;
-        if ((ui_busy_ptr && ui_busy_ptr->load()) ||
+        if (arm_batch_prop > 0) {
+          // SY --> 2026-11-16：显式给了 debug.waifu2x.arm_batch 就固定住批量。
+          // 本机实测单块 tile 的 submit_and_wait 就要 ~40ms（固定开销远大于每块
+          // 增量），自适应把 40ms 当成「太慢」→ batch 被永久压到 1，等于每块都付
+          // 一次 40ms 的 vkQueueSubmit+fence。固定成 4 块先量清楚摊销能省多少。
+          batch_target = std::min(arm_batch_prop, batch_capacity);
+          // SY <--
+        } else if ((ui_busy_ptr && ui_busy_ptr->load()) ||
             interaction_full_stop(continuous_mode, last_interaction_ms.load())) {
           // SY --> Komiho Phase11: 同上，退一步而非清零
           batch_target = std::max(1, batch_target - 1);
           // SY <--
-        } else if (submit_us >= shrink_threshold_us && batch_target > 1) {
+        } else if (batch_size > 0 && submit_us / batch_size >= shrink_threshold_us &&
+                   batch_target > 1) {
+          // SY --> 2026-11-16：按「每块」比较，而不是按整批。
+          // 实测 submit 时间与批量近似线性（tile256：batch1 27.8ms / batch2 61.5ms /
+          // batch4 110ms），整批比较会把「批量大」误判成「太慢」，批量永远长不回去。
           batch_target = std::max(1, batch_target / 2);
-        } else if (submit_us <= grow_threshold_us &&
+        } else if (batch_size > 0 && submit_us / batch_size <= grow_threshold_us &&
                    batch_target < batch_capacity) {
           batch_target++;
         }
