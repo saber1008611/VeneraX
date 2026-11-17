@@ -63,12 +63,16 @@ class AppPageRoute<T> extends PageRoute<T> with _AppRouteTransitionMixin {
     this.enableIOSGesture = true,
     this.preventRebuild = true,
     this.keepsShellBar = false,
+    this.instantTransition = false,
   }) {
     assert(opaque);
   }
 
   /// Builds the primary contents of the route.
   final WidgetBuilder builder;
+
+  @override
+  final bool instantTransition;
 
   /// Keep the shell's floating bar visible while this route is on top.
   ///
@@ -108,8 +112,14 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
   @protected
   Widget buildContent(BuildContext context);
 
+  /// Skip the push animation entirely. A full-screen page image costs the
+  /// raster thread a lot per frame, and a 240ms transform over it is exactly
+  /// the "opening a chapter stutters" window, so the reader opts out.
+  bool get instantTransition => false;
+
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 240);
+  Duration get transitionDuration =>
+      instantTransition ? Duration.zero : const Duration(milliseconds: 240);
 
   @override
   Color? get barrierColor => null;
@@ -212,6 +222,9 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
+    if (instantTransition) {
+      return child;
+    }
     PageTransitionsBuilder builder;
     if (App.isAndroid) {
       // #194: some systems force the back gesture on with no animation of

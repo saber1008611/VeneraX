@@ -874,7 +874,7 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage>
                       text: "Read".tl,
                       onClick: () {
                         final c = selectedItems.keys.first as FavoriteItem;
-                        App.rootContext.to(
+                        App.rootContext.toReader(
                           () => ReaderWithLoading(
                             id: c.id,
                             sourceKey: c.sourceKey,
@@ -1070,7 +1070,7 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage>
                   ),
                 );
               } else {
-                App.mainNavigatorKey?.currentContext?.to(
+                App.mainNavigatorKey?.currentContext?.toReader(
                   () => ReaderWithLoading(id: c.id, sourceKey: c.sourceKey),
                 );
               }

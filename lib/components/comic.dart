@@ -289,7 +289,7 @@ class ComicTile extends StatelessWidget {
               if (local != null) {
                 local.read();
               } else {
-                navigatorContext.to(
+                navigatorContext.toReader(
                   () => ReaderWithLoading(
                     id: comic.id,
                     sourceKey: comic.sourceKey,

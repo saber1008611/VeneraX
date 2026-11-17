@@ -352,7 +352,7 @@ abstract mixin class _ComicPageActions {
       history!.cover = comic.cover;
     }
     App.rootContext
-        .to(
+        .toReader(
           () => Reader(
             type: comic.comicType,
             cid: comic.id,

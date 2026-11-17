@@ -32,7 +32,7 @@ class _ImageFavoritesItemState extends State<_ImageFavoritesItem> {
   }
 
   void goReaderPage(ImageFavoritesComic comic, int ep, int page) {
-    App.rootContext.to(
+    App.rootContext.toReader(
       () => ReaderWithLoading(
         id: comic.id,
         sourceKey: comic.sourceKey,
@@ -321,7 +321,7 @@ class _ImageFavoritesGridItem extends StatelessWidget {
   final bool multiSelectMode;
 
   void goReaderPage() {
-    App.rootContext.to(
+    App.rootContext.toReader(
       () => ReaderWithLoading(
         id: comic.id,
         sourceKey: comic.sourceKey,

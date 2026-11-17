@@ -207,7 +207,7 @@ class LocalComic with HistoryMixin implements Comic {
         }
       }
     }
-    App.rootContext.to(
+    App.rootContext.toReader(
       () => Reader(
         type: comicType,
         cid: id,

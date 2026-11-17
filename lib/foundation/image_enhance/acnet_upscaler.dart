@@ -491,6 +491,21 @@ class AcnetUpscaler {
       busy = false;
     });
   }
+  /// Holds the GPU for a moment right after a chapter is opened.
+  ///
+  /// 2026-11-17: 用户日常用法是「进阅读器 2~3 秒后就开始滑」。实测这个窗口最惨：
+  /// 开章瞬间既要解码/上传首页，超分又在全速跑，二者抢 GPU，滚动起手那几帧的
+  /// raster 相位 45~52ms（idle 38~45ms，说明在等 GPU）。开章后先按住一小会儿，
+  /// 让首页落地、也让人先看清；等页面停下来再开始算，反而更快看到清晰页。
+  static void holdAfterOpen([int ms = 2500]) {
+    _scrollIdleTimer?.cancel();
+    busy = true;
+    _scrollIdleTimer = Timer(Duration(milliseconds: ms), () {
+      _scrollIdleTimer = null;
+      busy = false;
+    });
+  }
+
   /// Called when the reader goes away, so the queue does not stay paused.
   static void resumeAfterScroll() {
     _scrollIdleTimer?.cancel();
@@ -537,6 +552,49 @@ class AcnetUpscaler {
     _swapPending = false;
     Log.info('Swap', 'swap page=$_currentPage');
     upgraded.value = upgraded.value + 1;
+  }
+
+  /// Enhanced pages waiting for their swap into the reader.
+  final List<({int page, AcnetPixels pixels})> _landingQueue = [];
+
+  bool _landingDrainScheduled = false;
+
+  /// Swaps landed pages one at a time instead of all at once.
+  ///
+  /// Handing a landed page to the reader costs 17~36 ms on the UI isolate: the
+  /// provider copies its 12~15 MB of RGBA into a [ui.Image] the first time it
+  /// is asked for. When several pages complete while the reader is scrolling,
+  /// the swaps used to land in the same frame, stacking those copies into one
+  /// stall (measured: 16 UI stalls of up to 33 ms inside a 0.5 s window, 20.5%
+  /// janky frames for that window). Draining the queue with a delay between
+  /// entries keeps each copy in its own frame with drawn frames in between.
+  void _queueLandingSwap(int page, AcnetPixels pixels) {
+    _landingQueue.add((page: page, pixels: pixels));
+    unawaited(_drainLandingQueue());
+  }
+
+  Future<void> _drainLandingQueue() async {
+    if (_landingDrainScheduled) return;
+    _landingDrainScheduled = true;
+    try {
+      while (_landingQueue.isNotEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 32));
+        final landing = _landingQueue.removeAt(0);
+        // Build the image before announcing it, so the rebuild that consumes it
+        // is a cheap clone instead of a copy.
+        try {
+          await landing.pixels.image();
+        } catch (_) {
+          // A page that cannot be materialised keeps its soft image.
+          continue;
+        }
+        _enhancedPages.add(landing.page);
+        upgraded.value = upgraded.value + 1;
+        _bump();
+      }
+    } finally {
+      _landingDrainScheduled = false;
+    }
   }
 
   static bool get _paused => busy || _foregroundPauses > 0;
@@ -714,7 +772,25 @@ class AcnetUpscaler {
     // The first reader open is also the first moment both the model and a GPU
     // context exist, so measure the device here. It costs one page of work and
     // only runs until a tier is stored.
-    if (tier == AcnetTier.unknown) unawaited(benchmarkDevice());
+    if (tier == AcnetTier.unknown) unawaited(_benchmarkWhenQuiet());
+  }
+
+  /// Runs [benchmarkDevice] once the reader is quiet.
+  ///
+  /// 2026-11-17: 以前在开章 600ms 就同步跑（800x1100 跑两遍 ≈ 两页的 GPU 工作），
+  /// 正好撞在「进阅读器 2~3 秒后就开始滑」的窗口上，是开头那几帧的主要争用来源。
+  /// 现在等静止（`!_paused`）再跑，最多等 30s；用户一直在滑就干脆不算。
+  Future<void> _benchmarkWhenQuiet() async {
+    for (var i = 0; i < 60; i++) {
+      if (_paused) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        continue;
+      }
+      final result = await benchmarkDevice();
+      if (result != null) return;
+      await Future.delayed(const Duration(milliseconds: 2000));
+    }
+    Log.info('AcnetUpscaler', 'Benchmark given up: never went quiet');
   }
 
   /// Measured speed of this device, or [AcnetTier.unknown] before the first
@@ -967,11 +1043,11 @@ class AcnetUpscaler {
     unawaited(_writeCachePng(cacheFile, pixels));
     _done.add(key);
     _stamps[key] = (_stamps[key] ?? 0) + 1;
-    // Swap the moment the page is ready, even mid-scroll: waiting for the view
-    // to settle made the reader show a stale, soft page for the whole scroll,
-    // which felt worse than the frame it costs.
-    _enhancedPages.add(page);
-    upgraded.value = upgraded.value + 1;
+    // Hand the page to the reader right away — waiting for the view to settle
+    // made it show a stale, soft page for a whole scroll. The queue only spaces
+    // out a burst of completions so their image builds do not pile into one
+    // frame (see _queueLandingSwap).
+    _queueLandingSwap(page, pixels);
     _ratio.remove(key);
     _bump();
     Log.info(

@@ -328,6 +328,9 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     );
 
     return BlurEffect(
+      // See the bottom bar: the surface is already 92% opaque, so the blur
+      // only costs a backdrop snapshot and a filter pass per frame.
+      blur: 0,
       child: Container(
         padding: EdgeInsets.only(top: context.padding.top),
         decoration: BoxDecoration(
@@ -970,6 +973,11 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     }
 
     return BlurEffect(
+      // The bar is 92% opaque, so the backdrop blur behind it is nearly
+      // invisible — but BackdropFilter still costs a backdrop snapshot plus a
+      // filter pass on every frame the bar is on screen, and the bars are on
+      // screen exactly when the reader opens (the entry stutter window).
+      blur: 0,
       child: Container(
         decoration: BoxDecoration(
           color: context.colorScheme.surface.toOpacity(0.92),

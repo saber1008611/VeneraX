@@ -448,6 +448,10 @@ class _ReaderState extends State<Reader>
     // copy through the provider key (see ReaderImageProvider.enhanceStamp).
     AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);
     AcnetUpscaler.instance.resetSession();
+    // 开章后先让 GPU 空一下（见 AcnetUpscaler.holdAfterOpen 的注释）。
+    if (AcnetUpscaler.instance.isEnabled) {
+      AcnetUpscaler.holdAfterOpen();
+    }
     SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
     _uiWatchLastUs = _uiWatch.elapsedMicroseconds;
     _uiWatchTimer = Timer.periodic(const Duration(milliseconds: 4), (_) {

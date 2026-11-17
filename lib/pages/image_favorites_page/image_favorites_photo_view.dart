@@ -237,7 +237,7 @@ class _ImageFavoritesPhotoViewState extends State<ImageFavoritesPhotoView> {
             var comic = widget.comic;
             var ep = images[currentPage].ep;
             var page = images[currentPage].page;
-            App.rootContext.to(
+            App.rootContext.toReader(
               () => ReaderWithLoading(
                 id: comic.id,
                 sourceKey: comic.sourceKey,

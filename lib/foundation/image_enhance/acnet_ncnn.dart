@@ -132,7 +132,10 @@ class AcnetNcnn {
     try {
       // precision 1 = FP32. The ACNet weights are tiny so FP16 buys nothing,
       // and Mali/Immortalis renders visible artifacts with it.
-      final ret = _init(param, bin, 1, 0, 192, continuous ? 1 : 0);
+      // 256 是请求值，原生按显存预算 clamp（ARM 128 / 中低端 128~192）。
+      // 实测同一页 192→256 把提交次数从 28 降到 15，页时 p50 940ms→567ms、
+      // p90 1350ms→624ms，画质不变。
+      final ret = _init(param, bin, 1, 0, 256, continuous ? 1 : 0);
       _initialized = ret == 0;
       _loadedParamPath = _initialized ? paramPath : null;
       if (!_initialized) {

@@ -17,10 +17,21 @@ extension Navigation on BuildContext {
   Future<T?> to<T>(
     Widget Function() builder, {
     bool keepsShellBar = false,
+    bool instant = false,
   }) {
     return Navigator.of(this).push<T>(AppPageRoute(
-        builder: (context) => builder(), keepsShellBar: keepsShellBar));
+        builder: (context) => builder(),
+        keepsShellBar: keepsShellBar,
+        instantTransition: instant));
   }
+
+  /// Push the reader without a page transition.
+  ///
+  /// The push animation transforms a full-screen page image for 240ms, which
+  /// costs the raster thread a stutter right when a chapter opens — the window
+  /// every reader complains about. Every entry point into the reader uses this.
+  Future<T?> toReader<T>(Widget Function() builder) =>
+      to<T>(builder, instant: true);
 
   Future<void> toReplacement<T>(Widget Function() builder) {
     return Navigator.of(this).pushReplacement(AppPageRoute(
