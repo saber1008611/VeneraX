@@ -28,6 +28,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -103,6 +104,9 @@ struct TextureTarget {
     GLuint ahb_texture = 0;
     int ahb_width = 0;
     int ahb_height = 0;
+    // Set when the buffer was (re)allocated, so the GL side knows it has
+    // to import it again. GL work happens only on the presenting thread.
+    bool ahb_needs_import = true;
     std::mutex lock;
 };
 
@@ -141,19 +145,19 @@ bool LoadAhbInterop() {
 // (Re)allocates the AHardwareBuffer + EGLImage + GL texture for `width` x
 // `height`. CPU write is only requested so the stand-in fill below can prove
 // the import; the Vulkan writer needs GPU sampled/framebuffer usage only.
-bool EnsureAhbTarget(TextureTarget* target, int width, int height) {
+bool EnsureAhbBuffer(TextureTarget* target, int width, int height) {
     if (target->ahb != nullptr && target->ahb_width == width &&
         target->ahb_height == height) {
         return true;
     }
-    if (!LoadAhbInterop()) {
+    if (!GetAhbApi().ok()) {
         return false;
     }
-    if (target->ahb_image != EGL_NO_IMAGE_KHR && fp_eglDestroyImageKHR) {
-        fp_eglDestroyImageKHR(target->display, target->ahb_image);
-        target->ahb_image = EGL_NO_IMAGE_KHR;
-    }
     if (target->ahb != nullptr) {
+        if (target->ahb_image != EGL_NO_IMAGE_KHR && fp_eglDestroyImageKHR) {
+            fp_eglDestroyImageKHR(target->display, target->ahb_image);
+            target->ahb_image = EGL_NO_IMAGE_KHR;
+        }
         GetAhbApi().release(target->ahb);
         target->ahb = nullptr;
     }
@@ -170,12 +174,34 @@ bool EnsureAhbTarget(TextureTarget* target, int width, int height) {
         LOGE("AHardwareBuffer_allocate failed: %d", alloc_result);
         return false;
     }
+    target->ahb_width = width;
+    target->ahb_height = height;
+    target->ahb_needs_import = true;
+    return true;
+}
+
+// Imports the buffer as a GL texture. Must run on a thread with the target's
+// EGL context current: calling this from the upscale worker deadlocked against
+// venera_acnet_init and froze the reader (ANR 2026-11-17 15:21).
+bool EnsureAhbGlTexture(TextureTarget* target) {
+    if (target->ahb == nullptr) {
+        return false;
+    }
+    if (!target->ahb_needs_import && target->ahb_image != EGL_NO_IMAGE_KHR &&
+        target->ahb_texture != 0) {
+        return true;
+    }
+    if (!LoadAhbInterop()) {
+        return false;
+    }
+    if (target->ahb_image != EGL_NO_IMAGE_KHR && fp_eglDestroyImageKHR) {
+        fp_eglDestroyImageKHR(target->display, target->ahb_image);
+        target->ahb_image = EGL_NO_IMAGE_KHR;
+    }
     EGLClientBuffer client_buffer =
         fp_eglGetNativeClientBufferANDROID(target->ahb);
     if (client_buffer == nullptr) {
         LOGE("eglGetNativeClientBufferANDROID returned null");
-        GetAhbApi().release(target->ahb);
-        target->ahb = nullptr;
         return false;
     }
     const EGLint image_attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
@@ -184,8 +210,6 @@ bool EnsureAhbTarget(TextureTarget* target, int width, int height) {
         client_buffer, image_attrs);
     if (target->ahb_image == EGL_NO_IMAGE_KHR) {
         LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
-        GetAhbApi().release(target->ahb);
-        target->ahb = nullptr;
         return false;
     }
     if (target->ahb_texture == 0) {
@@ -203,11 +227,17 @@ bool EnsureAhbTarget(TextureTarget* target, int width, int height) {
         LOGE("glEGLImageTargetTexture2DOES failed: 0x%x", gl_error);
         return false;
     }
-    target->ahb_width = width;
-    target->ahb_height = height;
-    LOGI("AHB target %dx%d ready (texture=%u)", width, height,
-         target->ahb_texture);
+    target->ahb_needs_import = false;
+    LOGI("AHB target %dx%d ready (texture=%u)", target->ahb_width,
+         target->ahb_height, target->ahb_texture);
     return true;
+}
+
+bool EnsureAhbTarget(TextureTarget* target, int width, int height) {
+    if (!EnsureAhbBuffer(target, width, height)) {
+        return false;
+    }
+    return EnsureAhbGlTexture(target);
 }
 
 // Fills the AHardwareBuffer from the CPU with a pattern whose orientation is
@@ -712,7 +742,7 @@ Java_io_github_kyosee_venera_ReaderTextures_nativeAhbProbeVulkan(
         return env->NewStringUTF("vulkan device not initialised");
     }
     const uint32_t queue_family = vkdev->info.compute_queue_family_index();
-    void* queue = vkdev->acquire_queue(queue_family);
+    auto queue = vkdev->acquire_queue(queue_family);
     if (queue == nullptr) {
         return env->NewStringUTF("no vulkan compute queue");
     }
@@ -720,6 +750,7 @@ Java_io_github_kyosee_venera_ReaderTextures_nativeAhbProbeVulkan(
     const int result = VeneraAhbWriteWithVulkan(
         device, queue, queue_family, target->ahb, target->width, target->height, phase,
         waifu2x_ahb_probe_spv, sizeof(waifu2x_ahb_probe_spv), error, sizeof(error));
+    vkdev->reclaim_queue(queue_family, queue);
     if (result != 0) {
         snprintf(message, sizeof(message), "vulkan write failed: %s", error);
         LOGE("%s", message);
@@ -815,17 +846,28 @@ void OnPageTexture(long long token, void* buffer, size_t offset, int width, int 
     }
     slot->busy.store(true);
     bool ok = false;
-    if (slot->target != nullptr &&
-        eglMakeCurrent(slot->target->display, slot->target->surface, slot->target->surface,
-                       slot->target->context)) {
-        if (EnsureAhbTarget(slot->target, width, height)) {
+    if (slot->target != nullptr) {
+        if (EnsureAhbBuffer(slot->target, width, height)) {
             char error[192];
             const uint32_t size_bytes = static_cast<uint32_t>(width) * height * 4u;
-            const int result = VeneraAhbCopyPackedBuffer(
-                vkdev->vkdevice(), vkdev->acquire_queue(vkdev->info.compute_queue_family_index()),
-                vkdev->info.compute_queue_family_index(), slot->target->ahb, width, height, buffer,
-                size_bytes, static_cast<uint32_t>(offset), waifu2x_ahb_copy_spv,
-                sizeof(waifu2x_ahb_copy_spv), error, sizeof(error));
+            const uint32_t queue_family = vkdev->info.compute_queue_family_index();
+            const auto copy_start = std::chrono::steady_clock::now();
+            auto queue = vkdev->acquire_queue(queue_family);
+            int result = -1;
+            if (queue != nullptr) {
+                result = VeneraAhbCopyPackedBuffer(
+                    vkdev->vkdevice(), queue, queue_family, slot->target->ahb, width, height,
+                    buffer, size_bytes, static_cast<uint32_t>(offset), waifu2x_ahb_copy_spv,
+                    sizeof(waifu2x_ahb_copy_spv), error, sizeof(error));
+                vkdev->reclaim_queue(queue_family, queue);
+            } else {
+                snprintf(error, sizeof(error), "no vulkan compute queue");
+            }
+            const auto copy_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - copy_start).count();
+            if (copy_us >= 5000) {
+                LOGI("page texture copy token=%lld took %.1fms", token, copy_us / 1000.0);
+            }
             ok = result == 0;
             if (!ok) {
                 LOGE("page texture copy failed: %s", error);
@@ -895,7 +937,21 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPresent(JNIEnv*, jclas
     if (!eglMakeCurrent(target->display, target->surface, target->surface, target->context)) {
         return JNI_FALSE;
     }
-    return DrawFrame(target, 1, target->ahb_texture) ? JNI_TRUE : JNI_FALSE;
+    const auto import_start = std::chrono::steady_clock::now();
+    if (!EnsureAhbGlTexture(target)) {
+        return JNI_FALSE;
+    }
+    const auto import_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - import_start).count();
+    const auto draw_start = std::chrono::steady_clock::now();
+    const bool drawn = DrawFrame(target, 1, target->ahb_texture);
+    const auto draw_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - draw_start).count();
+    if (import_us >= 5000 || draw_us >= 5000) {
+        LOGI("slot %d present import=%.1fms draw=%.1fms", (int)index,
+             import_us / 1000.0, draw_us / 1000.0);
+    }
+    return drawn ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -936,9 +992,7 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPutPixels(JNIEnv* env,
     }
     slot->busy.store(true);
     bool ok = false;
-    if (eglMakeCurrent(slot->target->display, slot->target->surface, slot->target->surface,
-                       slot->target->context) &&
-        EnsureAhbTarget(slot->target, width, height)) {
+    if (EnsureAhbBuffer(slot->target, width, height)) {
         const jsize length = env->GetArrayLength(pixels);
         jbyte* src = env->GetByteArrayElements(pixels, nullptr);
         if (src != nullptr && length >= width * height * 4) {

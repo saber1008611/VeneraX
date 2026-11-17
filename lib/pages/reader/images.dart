@@ -414,7 +414,16 @@ PageTextureSlot? _pageTextureFromKey(
   }
   // No texture yet: a page restored from an earlier session is decoded into
   // one off the platform thread, and the rebuild that follows draws it.
-  AcnetUpscaler.instance.requestCacheTexture(diskKey);
+  //
+  // Only for the pages around the one on screen. The sliver builds its whole
+  // cache extent (and, at a chapter start, often the whole chapter), so asking
+  // for every built page decoded 23 PNGs into an eight-slot pool in the first
+  // second: 23 dropped frames of ~48 ms each on the opening burst. A page this
+  // far away gains nothing from being in a slot it will be evicted from before
+  // the reader reaches it, and it asks again when it comes close.
+  if (chapterNumber == reader.chapter && (page - reader.page).abs() <= 2) {
+    AcnetUpscaler.instance.requestCacheTexture(diskKey);
+  }
   return null;
 }
 

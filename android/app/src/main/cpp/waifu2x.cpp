@@ -1234,20 +1234,23 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
         return -1;
       std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
-    // C2: publish the packed GPU buffer as an external texture before the CPU
-  // readback below, so the reader never has to materialise a ui.Image.
-  if (g_page_texture_sink != nullptr && !output_gpu.empty())
-  {
-    g_page_texture_sink(g_page_texture_token.load(), (void*)output_gpu.buffer(),
-                        output_gpu.buffer_offset(), target_w, target_h);
-  }
-
   ncnn::VkCompute download(vkdev);
     download.record_clone(output_gpu, packed_output, opt);
     const int download_result = download.submit_and_wait();
     if (download_result != 0) {
       LOGE("Fused download failed: result=%d", download_result);
       return -1;
+    }
+    // C2: publish the finished page into an external texture. This has to
+    // happen after submit_and_wait: before it the buffer content is not
+    // there yet, and submitting our own copy while ncnn's command buffer is
+    // still pending deadlocked the worker (upscaling stalled at 1 in
+    // progress, ANR on the UI thread).
+    if (g_page_texture_sink != nullptr && !output_gpu.empty())
+    {
+      g_page_texture_sink(g_page_texture_token.load(),
+                          (void*)output_gpu.buffer(),
+                          output_gpu.buffer_offset(), target_w, target_h);
     }
   }
 

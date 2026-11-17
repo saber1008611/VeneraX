@@ -260,6 +260,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     reader._imageViewController = this;
     _anchorChapter = reader.chapter;
     _anchorPage = reader.page;
+    // The sliver builds its cache extent before the first scroll event settles;
+    // without a hint here every row it builds is treated as a visible page and
+    // outranks the one actually on screen.
+    ImageLoadQueue.noteVisible(reader.eid, reader.page);
     if (reader.images != null) {
       _continuousChapterImages[reader.chapter] = reader.images!;
     }
@@ -1153,6 +1157,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
     _lastCacheAroundChapter = current.chapter;
     _lastCacheAroundPage = current.page;
+    ImageLoadQueue.noteVisible(
+      reader.widget.chapters?.ids.elementAtOrNull(current.chapter - 1) ?? '0',
+      current.page,
+    );
     final now = DateTime.now();
     final previous = _lastCacheAroundAt;
     _lastCacheAroundAt = now;
@@ -1206,6 +1214,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   void cacheImages(int current) {
     final previousPage = _lastPrefetchPage;
     _lastPrefetchPage = current;
+    ImageLoadQueue.noteVisible(reader.eid, current);
     if (current >= 1 && current <= reader.maxPage) {
       _scheduleIdlePrecache(
         _ContinuousReaderEntry.image(
@@ -1421,10 +1430,36 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// needs to rebuild for it; see the note in [ReaderState._onPageEnhanced].
   Widget _buildImageEntry(_ContinuousReaderEntry entry) {
     if (!AcnetUpscaler.instance.isEnabled) return _buildImageEntryBody(entry);
-    return ValueListenableBuilder<int>(
-      valueListenable: AcnetUpscaler.instance.upgraded,
-      builder: (context, _, __) => _buildImageEntryBody(entry),
+    return _PageUpgradeWatcher(
+      stampOf: () => _entryUpgradeStamp(entry),
+      builder: () => _buildImageEntryBody(entry),
     );
+  }
+
+  /// How far this entry's picture has moved from the raw scan.
+  ///
+  /// A landing bumps the shared [AcnetUpscaler.upgraded] notifier, and every
+  /// entry that is built (the sliver keeps a screen and a half of them alive)
+  /// used to rebuild on it. When five pages landed together that was five full
+  /// passes over the cache extent: measured 13 UI stalls of up to 62 ms in one
+  /// second, 15.8% janky frames for the landing window. The stamp changes only
+  /// for the page that actually landed, so the rest keep their built subtree.
+  int _entryUpgradeStamp(_ContinuousReaderEntry entry) {
+    final key = entry.imageKey;
+    if (key == null) return 0;
+    final eid = reader.widget.chapters?.ids.elementAtOrNull(
+          entry.chapter - 1,
+        ) ??
+        '0';
+    final diskKey = ImageDownloader.imageCacheKey(
+      key,
+      reader.type.comicSource?.key,
+      reader.cid,
+      eid,
+    );
+    final upscaler = AcnetUpscaler.instance;
+    return upscaler.upgradeStampFor(diskKey, entry.page) * 2 +
+        (upscaler.textureFor(diskKey) != null ? 1 : 0);
   }
 
   Widget _buildImageEntryBody(_ContinuousReaderEntry entry) {
@@ -2644,4 +2679,49 @@ class _ProgressPainter extends CustomPainter {
         oldDelegate.backgroundColor != backgroundColor ||
         oldDelegate.color != color;
   }
+}
+
+/// Rebuilds one page only when that page's enhanced copy changes.
+class _PageUpgradeWatcher extends StatefulWidget {
+  const _PageUpgradeWatcher({required this.stampOf, required this.builder});
+
+  final int Function() stampOf;
+
+  final Widget Function() builder;
+
+  @override
+  State<_PageUpgradeWatcher> createState() => _PageUpgradeWatcherState();
+}
+
+class _PageUpgradeWatcherState extends State<_PageUpgradeWatcher> {
+  late int _stamp;
+
+  @override
+  void initState() {
+    super.initState();
+    _stamp = widget.stampOf();
+    AcnetUpscaler.instance.upgraded.addListener(_onUpgraded);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PageUpgradeWatcher oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _stamp = widget.stampOf();
+  }
+
+  @override
+  void dispose() {
+    AcnetUpscaler.instance.upgraded.removeListener(_onUpgraded);
+    super.dispose();
+  }
+
+  void _onUpgraded() {
+    if (!mounted) return;
+    final stamp = widget.stampOf();
+    if (stamp == _stamp) return;
+    setState(() => _stamp = stamp);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder();
 }

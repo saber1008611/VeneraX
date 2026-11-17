@@ -7,6 +7,7 @@ import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/js_engine.dart';
 import 'package:venera/foundation/perf_probe.dart';
+import 'package:venera/network/image_load_queue.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
@@ -216,6 +217,7 @@ class ReaderImageProvider
           sourceKey,
           cid,
           eid,
+          priority: ImageLoadQueue.priorityFor(eid, page),
         )) {
           checkStop();
           chunkEvents.add(

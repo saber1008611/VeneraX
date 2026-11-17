@@ -394,6 +394,7 @@ abstract class ImageDownloader {
       // rate-limit one of them and retry it seconds later.
       Duration? retryDelay;
       final waitStart = DateTime.now();
+      var slotWaitMs = 0;
       final slot = ImageLoadQueue.request(priority);
       try {
         // Bounded: when all four slots sit in long timeouts, waiting here
@@ -405,11 +406,15 @@ abstract class ImageDownloader {
           onTimeout: () => throw const ImageLoadCancelled(),
         );
         final waitedMs = DateTime.now().difference(waitStart).inMilliseconds;
+        slotWaitMs = waitedMs;
         if (waitedMs > 3000) {
           Log.info(
             "图片",
-            "排队 ${waitedMs}ms 才拿到槽（在途 ${ImageLoadQueue.running}，"
-            "排队 ${ImageLoadQueue.pending}）：$imageKey",
+            "排队 ${waitedMs}ms 才拿到槽（在途 ${ImageLoadQueue.running}"
+            "（页 ${ImageLoadQueue.runningPage} / 预载 ${ImageLoadQueue.runningPreload}），"
+            "排队 ${ImageLoadQueue.pending}"
+            "（页 ${ImageLoadQueue.pendingPage} / 预载 ${ImageLoadQueue.pendingPreload}））："
+            "$imageKey",
           );
         }
         configs['headers'] ??= {'user-agent': webUA};
@@ -568,8 +573,12 @@ abstract class ImageDownloader {
         if (tookMs > 3000) {
           Log.info(
             "图片",
-            "一次取图耗时 ${tookMs}ms（在途 ${ImageLoadQueue.running}，"
-            "排队 ${ImageLoadQueue.pending}）：$imageKey",
+            "一次取图耗时 ${tookMs}ms（排队 ${slotWaitMs}ms + 网络 "
+            "${tookMs - slotWaitMs}ms；在途 ${ImageLoadQueue.running}"
+            "（页 ${ImageLoadQueue.runningPage} / 预载 ${ImageLoadQueue.runningPreload}），"
+            "排队 ${ImageLoadQueue.pending}"
+            "（页 ${ImageLoadQueue.pendingPage} / 预载 ${ImageLoadQueue.pendingPreload}））："
+            "$imageKey",
           );
         }
         ImageLoadQueue.cancel(slot);

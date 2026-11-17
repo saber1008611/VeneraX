@@ -445,6 +445,10 @@ class _ReaderState extends State<Reader>
   @override
   void initState() {
     WidgetsBinding.instance.addObserver(this);
+    // Queue priority is process-wide: a reader opened in gallery mode must not
+    // inherit the chapter the previous continuous reader left behind, or every
+    // gallery page whose chapter does not match would be demoted to preload.
+    ImageLoadQueue.noteVisible(null, 0);
     // An enhanced page lands asynchronously; rebuilding swaps in the sharp
     // copy through the provider key (see ReaderImageProvider.enhanceStamp).
     AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);

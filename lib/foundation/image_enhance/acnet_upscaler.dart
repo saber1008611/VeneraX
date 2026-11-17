@@ -721,6 +721,18 @@ class AcnetUpscaler {
   Future<void> _drainLandingQueue() async {
     if (_landingDrainScheduled) return;
     _landingDrainScheduled = true;
+    // A landing hands the reader a new multi-megapixel texture. Doing that
+    // while the model is still submitting compute tiles makes the two fight
+    // for the GPU: measured 841 ms of raster stall inside 38 frames and 25%
+    // janky for the landing window, with the raster thread idle waiting on
+    // the GPU most of it. Holding the tile loop per landing cut that to
+    // 17%, but with several pages landing in a row the model got the GPU back
+    // between them and the later batches stalled again (920 ms raster, 47
+    // slow frames). Hold it for the whole drain instead, and keep holding
+    // two frames after each swap so the rebuild is drawn before inference
+    // resumes.
+    final ncnn = AcnetNcnn.instance;
+    var holding = false;
     try {
       while (_landingQueue.isNotEmpty) {
         await Future<void>.delayed(const Duration(milliseconds: 32));
@@ -730,8 +742,16 @@ class AcnetUpscaler {
         // waits: measured 7.1% janky in the batch where two pages landed 2.5 s
         // after opening, against 0.33% in the ones that landed while idle.
         if (_paused) {
+          if (holding) {
+            holding = false;
+            ncnn?.setUiBusy(_paused);
+          }
           await Future<void>.delayed(const Duration(milliseconds: 120));
           continue;
+        }
+        if (!holding) {
+          ncnn?.setUiBusy(true);
+          holding = true;
         }
         final landing = _landingQueue.removeAt(0);
         // When the page already has an external texture the reader draws that
@@ -751,8 +771,12 @@ class AcnetUpscaler {
         _enhancedPages.add(landing.page);
         upgraded.value = upgraded.value + 1;
         _bump();
+        // Give the raster thread the next two frames for the rebuild while
+        // the tile loop stays parked.
+        await Future<void>.delayed(const Duration(milliseconds: 32));
       }
     } finally {
+      if (holding) ncnn?.setUiBusy(_paused);
       _landingDrainScheduled = false;
     }
   }
