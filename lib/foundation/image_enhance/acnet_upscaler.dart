@@ -323,6 +323,7 @@ class AcnetUpscaler {
       if (!_done.contains(key)) {
         _done.add(key);
         _stamps[key] = (_stamps[key] ?? 0) + 1;
+        _cacheTextureMissing.remove(key);
       }
       return bytes;
     } catch (_) {
@@ -451,16 +452,43 @@ class AcnetUpscaler {
     if (!isEnabled || !PageTextureSlots.isAvailable) return;
     final key = _keyOf(diskCacheKey);
     if (_pageTextures.containsKey(key)) return;
+    // A page whose PNG has not been written yet (still upscaling, or a page
+    // this session has not reached) is asked again on every rebuild; without
+    // this guard each ask spun up another wait loop and a disk stat.
+    if (_cacheTextureMissing.contains(key)) return;
+    if (_cacheTextureWant.contains(key)) return;
+    _cacheTextureWant.add(key);
+    unawaited(_startCacheTextureFill(key));
+  }
+
+  /// Keys waiting for a decode into a slot, whether or not scrolling is active.
+  final Set<String> _cacheTextureWant = {};
+
+  /// Keys whose enhanced PNG is not on disk yet; cleared when a page lands.
+  final Set<String> _cacheTextureMissing = {};
+
+  Future<void> _startCacheTextureFill(String key) async {
+    // Decoding a 3.7MP page and copying it into a slot is cheap next to a
+    // dropped frame, but doing it mid-scroll showed up as 1.3~1.7% drops; the
+    // page keeps its bitmap until the reader comes to rest.
+    while (_paused) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      if (!_cacheTextureWant.contains(key)) return;
+    }
+    if (!_cacheTextureWant.remove(key)) return;
+    if (_pageTextures.containsKey(key)) return;
     if (!_cacheTexturePending.add(key)) return;
-    unawaited(_fillTextureFromCache(key, width, height));
+    unawaited(_fillTextureFromCache(key, 0, 0));
   }
 
   Future<void> _fillTextureFromCache(String key, int width, int height) async {
     try {
       final file = File('$_cacheDir/$key.png');
       final exists = await file.exists();
-      Log.info('ReaderTexture', 'cache fill $key exists=$exists');
-      if (!exists) return;
+      if (!exists) {
+        _cacheTextureMissing.add(key);
+        return;
+      }
       final token = _allocateToken(key);
       final ok = await PageTextureSlots.putPixels(token, file.path, width, height);
       Log.info('ReaderTexture', 'cache fill $key put=$ok token=$token');
@@ -1321,7 +1349,7 @@ class AcnetUpscaler {
   // outside the window: measured jank right after an upscale went 3.53% -> 7.02%
   // and even the "clean" windows went 0.52% -> 3.29%. Keeping 6 costs memory but
   // keeps the decode off the scroll path.
-  static const int _pixelCacheSize = 6;
+  static const int _pixelCacheSize = 3;
 
   /// Pixels of an enhanced page, if it is still in memory.
   AcnetPixels? peekPixels(String diskCacheKey) =>

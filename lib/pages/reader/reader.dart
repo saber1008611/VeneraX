@@ -455,11 +455,15 @@ class _ReaderState extends State<Reader>
     }
     // The C2 pool has to exist before the first page lands, otherwise every
     // page upscaled while the pool is empty falls back to the bitmap path.
+    // Creating it after the first frame keeps six EGL targets out of the frame
+    // that lays the reader out, which is where the opening 1~2% came from.
     if (AcnetUpscaler.instance.isEnabled) {
       final view = WidgetsBinding.instance.platformDispatcher.views.first;
       final pageWidth = (view.physicalSize.width * 0.72).round();
-      unawaited(AcnetUpscaler.instance
-          .preparePageTextures(pageWidth, (pageWidth * 1.58).round()));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(AcnetUpscaler.instance
+            .preparePageTextures(pageWidth, (pageWidth * 1.58).round()));
+      });
     }
     SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
     _uiWatchLastUs = _uiWatch.elapsedMicroseconds;

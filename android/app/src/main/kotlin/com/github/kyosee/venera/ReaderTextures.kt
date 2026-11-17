@@ -22,37 +22,6 @@ class ReaderTextures(private val registry: TextureRegistry) {
         @JvmStatic
         external fun nativeCreate(surface: Surface, width: Int, height: Int): Long
 
-        @JvmStatic
-        external fun nativeDrawTest(handle: Long): Boolean
-
-        @JvmStatic
-        external fun nativeBlitRgba(
-            handle: Long,
-            pixels: ByteArray,
-            width: Int,
-            height: Int,
-        ): Boolean
-
-        @JvmStatic
-        external fun nativeBlitAhbRgba(
-            handle: Long,
-            pixels: ByteArray,
-            width: Int,
-            height: Int,
-        ): Boolean
-
-        @JvmStatic
-        external fun nativePrepareAhb(handle: Long, width: Int, height: Int): Boolean
-
-        @JvmStatic
-        external fun nativePresentAhb(handle: Long): Boolean
-
-        @JvmStatic
-        external fun nativeDrawAhbStandIn(handle: Long, width: Int, height: Int): Boolean
-
-        @JvmStatic
-        external fun nativeAhbProbeVulkan(handle: Long, phase: Int): String
-
         external fun nativeRelease(handle: Long)
 
         @JvmStatic
@@ -95,68 +64,6 @@ class ReaderTextures(private val registry: TextureRegistry) {
         channel.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
-                    "create" -> {
-                        val width = call.argument<Int>("width") ?: 0
-                        val height = call.argument<Int>("height") ?: 0
-                        if (width <= 0 || height <= 0) {
-                            result.error("invalid_size", "width/height must be > 0", null)
-                            return@setMethodCallHandler
-                        }
-                        result.success(create(width, height))
-                    }
-
-                    "resize" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        val width = call.argument<Int>("width") ?: 0
-                        val height = call.argument<Int>("height") ?: 0
-                        result.success(resize(handle, width, height))
-                    }
-
-                    "drawTest" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        result.success(drawTest(handle))
-                    }
-
-                    "blit" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        val pixels = call.argument<ByteArray>("pixels")
-                        val width = call.argument<Int>("width") ?: 0
-                        val height = call.argument<Int>("height") ?: 0
-                        result.success(blit(handle, pixels, width, height))
-                    }
-
-                    "blitAhb" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        val pixels = call.argument<ByteArray>("pixels")
-                        val width = call.argument<Int>("width") ?: 0
-                        val height = call.argument<Int>("height") ?: 0
-                        result.success(blitAhb(handle, pixels, width, height))
-                    }
-
-                    "prepareAhb" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        val width = call.argument<Int>("width") ?: 0
-                        val height = call.argument<Int>("height") ?: 0
-                        result.success(prepareAhb(handle, width, height))
-                    }
-
-                    "presentAhb" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        result.success(presentAhb(handle))
-                    }
-
-                    "drawAhbStandIn" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        val width = call.argument<Int>("width") ?: 0
-                        val height = call.argument<Int>("height") ?: 0
-                        result.success(drawAhbStandIn(handle, width, height))
-                    }
-
-                    "probeVulkan" -> {
-                        val handle = call.argument<String>("handle")?.toLongOrNull()
-                        val phase = call.argument<Int>("phase") ?: 0
-                        result.success(probeVulkan(handle, phase))
-                    }
 
                     "createPageSlots" -> {
                         val count = call.argument<Int>("count") ?: 0
@@ -257,93 +164,6 @@ class ReaderTextures(private val registry: TextureRegistry) {
             android.util.Log.e("ReaderTexture", "putPagePixels failed: ${t.message}")
             false
         }
-    }
-
-    private fun create(width: Int, height: Int): Map<String, Any> {
-        val producer = registry.createSurfaceProducer()
-        producer.setSize(width, height)
-        val surface = producer.surface
-            ?: throw IllegalStateException("producer surface is null")
-        val handle = nativeCreate(surface, width, height)
-        if (handle == 0L) {
-            producer.release()
-            throw IllegalStateException("nativeCreate failed")
-        }
-        entries[handle] = Entry(producer, handle, width, height)
-        return mapOf(
-            "textureId" to producer.id(),
-            "handle" to handle.toString(),
-        )
-    }
-
-    private fun resize(handle: Long?, width: Int, height: Int): Boolean {
-        val entry = entries[handle] ?: return false
-        if (width <= 0 || height <= 0) return false
-        if (entry.width == width && entry.height == height) return true
-        // The producer recreates its buffers when the size changes, so the EGL
-        // window has to be rebuilt against the new Surface.
-        nativeRelease(entry.handle)
-        entry.producer.setSize(width, height)
-        val surface = entry.producer.surface ?: return false
-        val newHandle = nativeCreate(surface, width, height)
-        if (newHandle == 0L) return false
-        entries.remove(entry.handle)
-        entry.handle = newHandle
-        entry.width = width
-        entry.height = height
-        entries[newHandle] = entry
-        return true
-    }
-
-    private fun drawTest(handle: Long?): Boolean {
-        val entry = entries[handle] ?: return false
-        val ok = nativeDrawTest(entry.handle)
-        entry.producer.scheduleFrame()
-        return ok
-    }
-
-    private fun blit(handle: Long?, pixels: ByteArray?, width: Int, height: Int): Boolean {
-        val entry = entries[handle] ?: return false
-        if (pixels == null) return false
-        val ok = nativeBlitRgba(entry.handle, pixels, width, height)
-        entry.producer.scheduleFrame()
-        return ok
-    }
-
-    private fun blitAhb(handle: Long?, pixels: ByteArray?, width: Int, height: Int): Boolean {
-        val entry = entries[handle] ?: return false
-        if (pixels == null) return false
-        val ok = nativeBlitAhbRgba(entry.handle, pixels, width, height)
-        entry.producer.scheduleFrame()
-        return ok
-    }
-
-    private fun probeVulkan(handle: Long?, phase: Int): String {
-        val entry = entries[handle] ?: return "unknown handle"
-        val message = nativeAhbProbeVulkan(entry.handle, phase)
-        entry.producer.scheduleFrame()
-        return message
-    }
-
-    private fun prepareAhb(handle: Long?, width: Int, height: Int): Boolean {
-        val entry = entries[handle] ?: return false
-        if (width <= 0 || height <= 0) return false
-        return nativePrepareAhb(entry.handle, width, height)
-    }
-
-    private fun presentAhb(handle: Long?): Boolean {
-        val entry = entries[handle] ?: return false
-        val ok = nativePresentAhb(entry.handle)
-        entry.producer.scheduleFrame()
-        return ok
-    }
-
-    private fun drawAhbStandIn(handle: Long?, width: Int, height: Int): Boolean {
-        val entry = entries[handle] ?: return false
-        if (width <= 0 || height <= 0) return false
-        val ok = nativeDrawAhbStandIn(entry.handle, width, height)
-        entry.producer.scheduleFrame()
-        return ok
     }
 
     private fun release(handle: Long?) {
