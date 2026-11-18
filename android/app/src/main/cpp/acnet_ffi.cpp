@@ -26,9 +26,11 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -54,6 +56,18 @@ std::atomic<int> g_ui_busy{0};
 std::atomic<bool> g_abort{false};
 std::atomic<long long> g_last_interaction{0};
 
+// Source-pixel budget for the full-resolution 2x pass. Above it the source is
+// area-downscaled first so the temporary 2x image stays bounded. Overridable
+// for testing: `setprop debug.acnet.fullres_budget <pixels>`.
+int64_t fullres_pixel_budget() {
+  char value[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.acnet.fullres_budget", value) > 0) {
+    const long long parsed = std::strtoll(value, nullptr, 10);
+    if (parsed > 0) return parsed;
+  }
+  return 8000000;
+}
+
 void disable_llvm_openmp_affinity() {
   // The prebuilt ncnn statically links LLVM OpenMP, whose affinity probing
   // aborts the process on some vendor kernels the first time a CPU resize
@@ -71,6 +85,61 @@ void disable_llvm_openmp_affinity() {
 
 __attribute__((constructor)) void venera_acnet_env_guard() {
   disable_llvm_openmp_affinity();
+}
+
+// Area-averaging downscale. The bicubic resize in ncnn keeps a fixed four-tap
+// support when shrinking, so halftone dots fold into a low-frequency beat
+// pattern before the 2x model sees them.
+void resize_area_rgba(const unsigned char* src, int src_width, int src_height,
+                      unsigned char* dst, int dst_width, int dst_height) {
+  std::vector<std::vector<float>> x_weights(dst_width);
+  std::vector<int> x_begin(dst_width);
+  const double scale_x = src_width / static_cast<double>(dst_width);
+  for (int dx = 0; dx < dst_width; ++dx) {
+    const double start = dx * scale_x;
+    const double end = (dx + 1) * scale_x;
+    const int first = std::max(0, static_cast<int>(std::floor(start)));
+    const int last = std::min(src_width, static_cast<int>(std::ceil(end)));
+    x_begin[dx] = first;
+    x_weights[dx].resize(last - first);
+    for (int sx = first; sx < last; ++sx) {
+      const double overlap =
+          std::min(end, sx + 1.0) - std::max(start, static_cast<double>(sx));
+      x_weights[dx][sx - first] = static_cast<float>(overlap / scale_x);
+    }
+  }
+
+  const double scale_y = src_height / static_cast<double>(dst_height);
+  for (int dy = 0; dy < dst_height; ++dy) {
+    const double start_y = dy * scale_y;
+    const double end_y = (dy + 1) * scale_y;
+    const int first_y = std::max(0, static_cast<int>(std::floor(start_y)));
+    const int last_y = std::min(src_height, static_cast<int>(std::ceil(end_y)));
+    unsigned char* dst_row = dst + static_cast<size_t>(dy) * dst_width * 4;
+    for (int dx = 0; dx < dst_width; ++dx) {
+      float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      const float* wx = x_weights[dx].data();
+      for (int sy = first_y; sy < last_y; ++sy) {
+        const float wy = static_cast<float>(
+            (std::min(end_y, sy + 1.0) -
+             std::max(start_y, static_cast<double>(sy))) /
+            scale_y);
+        const unsigned char* src_row =
+            src + static_cast<size_t>(sy) * src_width * 4 + x_begin[dx] * 4;
+        for (int i = 0; i < static_cast<int>(x_weights[dx].size()); ++i) {
+          const float weight = wy * wx[i];
+          sum[0] += src_row[i * 4] * weight;
+          sum[1] += src_row[i * 4 + 1] * weight;
+          sum[2] += src_row[i * 4 + 2] * weight;
+          sum[3] += src_row[i * 4 + 3] * weight;
+        }
+      }
+      for (int c = 0; c < 4; ++c) {
+        dst_row[dx * 4 + c] = static_cast<unsigned char>(
+            std::clamp(sum[c] + 0.5f, 0.0f, 255.0f));
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -156,9 +225,9 @@ int venera_acnet_progress() { return g_progress.load(); }
 
 /// Upscales `in` (packed RGBA, width*height*4 bytes) into `out`, which must hold
 /// at least out_stride * out_height bytes for the size reported back through
-/// out_width/out_height. max_out_width caps the result (0 = no cap): when the
-/// 2x result would be wider, the *input* is scaled down first so no pixels are
-/// inferred only to be thrown away.
+/// out_width/out_height. max_out_width caps the result (0 = no cap): inference
+/// always runs at the source resolution, then the 2x result is area-downscaled
+/// so halftone dots never sit at the model input's Nyquist limit.
 ///
 /// Returns 0 on success, negative on failure/abort.
 int venera_acnet_process(const unsigned char* in, int width, int height,
@@ -173,59 +242,88 @@ int venera_acnet_process(const unsigned char* in, int width, int height,
   if (g_abort.load()) return -2;
   g_progress.store(0);
 
-  // Decide the working size: the model is fixed at 2x, so the only lever for a
-  // capped output is the input size.
-  int work_width = width;
-  int work_height = height;
-  if (max_out_width > 0 && max_out_width < width * 2) {
-    const double factor = max_out_width / (double)(width * 2);
-    work_width = (int)std::lround(width * factor);
-    work_height = (int)std::lround(height * factor);
-    if (work_width < 1) work_width = 1;
-    if (work_height < 1) work_height = 1;
+  const int scale = g_waifu2x->scale;
+  const int full_model_w = width * scale;
+  const int full_model_h = height * scale;
+  int final_w = full_model_w;
+  int final_h = full_model_h;
+  if (max_out_width > 0 && max_out_width < full_model_w) {
+    final_w = max_out_width;
+    final_h = (int)std::lround(height * final_w / static_cast<double>(width));
+    if (final_h < 1) final_h = 1;
   }
 
-  std::vector<unsigned char> scaled;
-  const unsigned char* work_pixels = in;
-  if (work_width != width || work_height != height) {
-    ncnn::Mat src = ncnn::Mat::from_pixels(in, ncnn::Mat::PIXEL_RGBA, width,
-                                           height);
-    ncnn::Mat dst;
-    ncnn::resize_bicubic(src, dst, work_width, work_height);
-    if (dst.empty()) return -3;
-    scaled.resize((size_t)work_width * work_height * 4);
-    dst.to_pixels(scaled.data(), ncnn::Mat::PIXEL_RGBA);
-    work_pixels = scaled.data();
+  // The full-resolution pass keeps the whole 2x image in a temporary buffer
+  // before area-downscaling it to final_w/final_h. That buffer, the packed
+  // input and the Vulkan output all scale with the source pixels, so a 12 MP
+  // page would need ~190 MB of GPU memory plus ~190 MB of CPU scratch. Above
+  // this budget the source is area-downscaled first (still anti-aliased, which
+  // is what keeps halftone dots from folding). The cap is far below 2x the
+  // reduced width, so the reported output size does not change.
+  const int64_t full_res_pixel_budget = fullres_pixel_budget();
+  int model_width = width;
+  int model_height = height;
+  std::vector<unsigned char> downscaled_in;
+  const unsigned char* model_pixels = in;
+  if (final_w < full_model_w &&
+      (int64_t)width * height > full_res_pixel_budget) {
+    const double ratio = std::sqrt(
+        full_res_pixel_budget / static_cast<double>((int64_t)width * height));
+    int sw = std::max(1, (int)std::lround(width * ratio));
+    int sh = std::max(1, (int)std::lround(height * ratio));
+    const int min_w = (final_w + 1) / 2;
+    if (sw < min_w) {
+      sh = std::max(1, (int)std::lround(sh * static_cast<double>(min_w) / sw));
+      sw = min_w;
+    }
+    downscaled_in.resize((size_t)sw * sh * 4);
+    resize_area_rgba(in, width, height, downscaled_in.data(), sw, sh);
+    model_pixels = downscaled_in.data();
+    model_width = sw;
+    model_height = sh;
+    LOGI("source %dx%d over budget, inferring at %dx%d", width, height, sw, sh);
   }
-
-  const int out_w = work_width * g_waifu2x->scale;
-  const int out_h = work_height * g_waifu2x->scale;
-  if (out_width != nullptr) *out_width = out_w;
-  if (out_height != nullptr) *out_height = out_h;
-  if (out_stride < out_w * 4) return -4;
+  const int model_w = model_width * scale;
+  const int model_h = model_height * scale;
+  if (out_width != nullptr) *out_width = final_w;
+  if (out_height != nullptr) *out_height = final_h;
+  if (out_stride < final_w * 4) return -4;
 
   bool input_has_alpha = false;
-  for (int i = 0; i < work_width * work_height; i++) {
-    if (work_pixels[(size_t)i * 4 + 3] != 255) {
+  for (int i = 0; i < width * height; i++) {
+    if (in[(size_t)i * 4 + 3] != 255) {
       input_has_alpha = true;
       break;
     }
   }
 
+  std::vector<unsigned char> full;
+  unsigned char* model_out = out;
+  int model_stride = out_stride;
+  if (final_w != model_w || final_h != model_h) {
+    full.resize((size_t)model_w * model_h * 4);
+    model_out = full.data();
+    model_stride = model_w * 4;
+  }
+
   int ret = -1;
   if (!g_abort.load() && g_waifu2x->has_gpu_pipeline()) {
-    ncnn::Mat packed(work_width, work_height, (size_t)4u, 1);
+    ncnn::Mat packed(model_width, model_height, (size_t)4u, 1);
     if (packed.empty()) return -5;
-    memcpy(packed.data, work_pixels, (size_t)work_width * work_height * 4);
-    ret = g_waifu2x->process_gpu(packed, out, out_stride, input_has_alpha,
-                                 &g_progress);
+    memcpy(packed.data, model_pixels, (size_t)model_width * model_height * 4);
+    ret = g_waifu2x->process_gpu(packed, model_out, model_stride,
+                                 input_has_alpha, &g_progress);
   }
   if (ret != 0 && !g_abort.load()) {
     LOGI("fused Vulkan path unavailable (ret=%d), using staged CPU path", ret);
-    ncnn::Mat planar = ncnn::Mat::from_pixels(work_pixels, ncnn::Mat::PIXEL_RGBA,
-                                              work_width, work_height);
-    ret = g_waifu2x->process(planar, out, out_stride, input_has_alpha, lock,
-                             &g_progress);
+    ncnn::Mat planar = ncnn::Mat::from_pixels(model_pixels,
+                                              ncnn::Mat::PIXEL_RGBA,
+                                              model_width, model_height);
+    ret = g_waifu2x->process(planar, model_out, model_stride, input_has_alpha,
+                             lock, &g_progress);
+  }
+  if (ret == 0 && model_out != out) {
+    resize_area_rgba(model_out, model_w, model_h, out, final_w, final_h);
   }
   return ret;
 }

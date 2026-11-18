@@ -53,6 +53,7 @@ class ReaderImageProvider
     this.comicCover = '',
     this.chapterTitle = '',
     this.enhanceStamp = 0,
+    this.preferRaw = false,
   });
 
   final String imageKey;
@@ -93,6 +94,13 @@ class ReaderImageProvider
   /// Part of [key] on purpose: an enhanced page is a different image than its
   /// original, so the in-memory cache must not keep serving the blurred one.
   final int enhanceStamp;
+
+  /// Draw the original page even when an enhanced copy exists.
+  ///
+  /// This is not just a different cache key: the reader's raw fallback must not
+  /// let [loadImage] materialise the enhanced RGBA pixels, or a fling would
+  /// still pay the 17~36 ms UI-isolate copy the fallback is meant to avoid.
+  final bool preferRaw;
 
   @override
   final bool enableResize;
@@ -146,9 +154,14 @@ class ReaderImageProvider
     // 同一协议里 upscaled 从 13 页涨到 22 页——因为缓存 PNG 还没落盘时 load() 会
     // 再入队一次，等于把一页算两遍。滑动期 burst 掉帧两者无差别（2.22% vs 2.41%），
     // 所以保留内存像素路径。
-    if (upscaler.isEnabled) {
+    if (upscaler.isEnabled && !preferRaw) {
       final pixels = upscaler.peekPixels(diskCacheKey);
-      if (pixels != null) {
+      // The raw path copies 12~15 MB into a ui.Image on the UI isolate. A page
+      // the reader has not reached keeps the soft original until its external
+      // texture lands or the cache writer hands over the JPEG, which the engine
+      // decodes off this thread.
+      if (pixels != null &&
+          (pixels.hasEncoded || upscaler.mayMaterializeRaw(page))) {
         PerfProbe.hit('imgPix');
         return OneFrameImageStreamCompleter(
           _imageFromPixels(pixels),
@@ -178,7 +191,7 @@ class ReaderImageProvider
   Future<Uint8List> load(chunkEvents, checkStop) async {
     final bytes = await _loadRaw(chunkEvents, checkStop);
     final upscaler = AcnetUpscaler.instance;
-    if (!upscaler.isEnabled) {
+    if (!upscaler.isEnabled || preferRaw) {
       return bytes;
     }
     // Enhancement never gates display (mihon-webdav does the same): show the
@@ -362,7 +375,8 @@ class ReaderImageProvider
   String get key =>
       "$imageKey@$sourceKey@$cid@$eid@$enableResize@w$decodeMaxWidth"
       "${translationKey == null ? '' : '@tr:$translated'}"
-      "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}";
+      "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
+      "${preferRaw ? '~raw' : ''}";
 
   /// [key] carries resize/translation state that never reaches the disk entry,
   /// so it cannot double as the eviction key.

@@ -148,9 +148,8 @@ class _ReaderImagesState extends State<_ReaderImages> {
         var cp = reader.widget.chapters?.ids.elementAtOrNull(
           reader.chapter - 1,
         );
-        final pageLoadTimeout = WebDavLibrarySource.isCloudLibrarySourceKey(
-          reader.type.sourceKey,
-        )
+        final pageLoadTimeout =
+            WebDavLibrarySource.isCloudLibrarySourceKey(reader.type.sourceKey)
             ? _readerCloudLibraryPageLoadTimeout
             : (AcnetUpscaler.instance.isEnabled
                   ? _readerPageLoadTimeoutWithUpscaling
@@ -158,7 +157,9 @@ class _ReaderImagesState extends State<_ReaderImages> {
         var res = _loadedImages != null
             ? Res(_loadedImages)
             : await AcnetUpscaler.suspendForForeground(
-                () => reader.type.comicSource!
+                () => reader
+                    .type
+                    .comicSource!
                     .loadComicPages!(reader.widget.cid, cp)
                     .timeout(
                       pageLoadTimeout,
@@ -166,8 +167,8 @@ class _ReaderImagesState extends State<_ReaderImages> {
                         Log.warning(
                           "Reader",
                           "Chapter page list timed out after "
-                          "${pageLoadTimeout.inSeconds}s "
-                          "(upscaling=${AcnetUpscaler.instance.isEnabled}).",
+                              "${pageLoadTimeout.inSeconds}s "
+                              "(upscaling=${AcnetUpscaler.instance.isEnabled}).",
                         );
                         return const Res.error("Network error");
                       },
@@ -311,7 +312,9 @@ ImageProvider _createImageProviderFromKey(
   BuildContext context,
   int page, {
   int? chapter,
-}) {  var reader = context.reader;
+  bool preferRaw = false,
+}) {
+  var reader = context.reader;
   final chapterNumber = chapter ?? reader.chapter;
   final eid =
       reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
@@ -349,15 +352,17 @@ ImageProvider _createImageProviderFromKey(
       translationConfig.mode,
     );
   }
-  final enhanceStamp = AcnetUpscaler.instance.upgradeStampFor(
-    ImageDownloader.imageCacheKey(
-      imageKey,
-      reader.type.comicSource?.key,
-      reader.cid,
-      eid,
-    ),
-    page,
-  );
+  final enhanceStamp = preferRaw
+      ? 0
+      : AcnetUpscaler.instance.upgradeStampFor(
+          ImageDownloader.imageCacheKey(
+            imageKey,
+            reader.type.comicSource?.key,
+            reader.cid,
+            eid,
+          ),
+          page,
+        );
   return ReaderImageProvider(
     imageKey,
     reader.type.comicSource?.key,
@@ -365,6 +370,7 @@ ImageProvider _createImageProviderFromKey(
     eid,
     page,
     enhanceStamp: enhanceStamp,
+    preferRaw: preferRaw,
     enableResize: reader
         .mode
         .isContinuous, // For continuous mode, we need to resize the image to improve performance
@@ -409,7 +415,10 @@ PageTextureSlot? _pageTextureFromKey(
   final slot = AcnetUpscaler.instance.textureFor(diskKey);
   if (slot != null) {
     // Keep this slot from being recycled while the page is on screen.
-    AcnetUpscaler.instance.noteVisibleTexture(diskKey);
+    AcnetUpscaler.instance.noteVisibleTexture(
+      diskKey,
+      current: page == reader.page && chapterNumber == reader.chapter,
+    );
     return slot;
   }
   // No texture yet: a page restored from an earlier session is decoded into
@@ -422,30 +431,9 @@ PageTextureSlot? _pageTextureFromKey(
   // far away gains nothing from being in a slot it will be evicted from before
   // the reader reaches it, and it asks again when it comes close.
   if (chapterNumber == reader.chapter && (page - reader.page).abs() <= 2) {
-    AcnetUpscaler.instance.requestCacheTexture(diskKey);
+    AcnetUpscaler.instance.requestCacheTexture(diskKey, page: page);
   }
   return null;
-}
-
-AcnetPixels? _enhancedPixelsFromKey(
-  String imageKey,
-  BuildContext context,
-  int page, {
-  int? chapter,
-}) {
-  final reader = context.reader;
-  if (!AcnetUpscaler.instance.isEnabled) return null;
-  final chapterNumber = chapter ?? reader.chapter;
-  final eid =
-      reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
-  final diskKey = ImageDownloader.imageCacheKey(
-    imageKey,
-    reader.type.comicSource?.key,
-    reader.cid,
-    eid,
-  );
-  if (AcnetUpscaler.instance.upgradeStampFor(diskKey, page) == 0) return null;
-  return AcnetUpscaler.instance.peekPixels(diskKey);
 }
 
 ImageProvider _createImageProvider(int page, BuildContext context) {
@@ -482,19 +470,21 @@ void _preDownloadImage(
   var cid = reader.cid;
   var eid = reader.eid;
   var sourceKey = reader.type.comicSource?.key;
-  ImageDownloader.loadComicImage(
+  final stream = ImageDownloader.loadComicImage(
     imageKey,
     sourceKey,
     cid,
     eid,
     priority: priority,
   );
+  unawaited(_learnImageSize(imageKey, stream));
 }
 
 void _preDownloadImageEntry(
   _ContinuousReaderEntry entry,
-  BuildContext context,
-) {
+  BuildContext context, {
+  int priority = ImageLoadQueue.preload,
+}) {
   final imageKey = entry.imageKey;
   if (imageKey == null || imageKey.startsWith("file://")) {
     return;
@@ -502,13 +492,39 @@ void _preDownloadImageEntry(
   final reader = context.reader;
   final eid =
       reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
-  ImageDownloader.loadComicImage(
+  final stream = ImageDownloader.loadComicImage(
     imageKey,
     reader.type.comicSource?.key,
     reader.cid,
     eid,
-    priority: ImageLoadQueue.preload,
+    priority: priority,
   );
+  unawaited(_learnImageSize(imageKey, stream));
+}
+
+/// Reads the encoded header of a preloaded page and remembers its size.
+///
+/// Continuous mode lays an undecoded page out at 300 px until the codec
+/// reports the image. By the time the download lands the page has a known
+/// height, so it never grows under the viewport (the same reservation mihon
+/// gets from `knownAspectRatio`). Only the header is parsed; no pixels are
+/// decoded here.
+Future<void> _learnImageSize(
+  String pageKey,
+  Stream<ImageDownloadProgress> stream,
+) async {
+  if (ComicImage.knownPageSize(pageKey) != null) return;
+  try {
+    await for (final event in stream) {
+      final bytes = event.imageBytes;
+      if (bytes == null) continue;
+      final size = ImageHeaderSize.parse(bytes);
+      if (size != null) ComicImage.rememberPageSize(pageKey, size);
+      return;
+    }
+  } catch (_) {
+    // The normal image path reports failures; the size is only an optimisation.
+  }
 }
 
 /// Decodes [entry]'s page into the image cache and hands the provider back.
@@ -531,4 +547,3 @@ Future<ImageProvider?> _precacheImageEntry(
   await precacheImage(provider, context);
   return provider;
 }
-

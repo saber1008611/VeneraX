@@ -1271,11 +1271,11 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   title: "\u8d85\u5206\u753b\u8d28".tl,
                   settingKey: "readerAcnetQuality",
                   optionTranslation: {
-                    "balanced": "\u5e73\u8861\uff08\u7ea6 3.0 MP\uff09".tl,
-                    "sharp": "\u6e05\u6670\uff08\u7ea6 3.7 MP\uff09".tl,
+                    "balanced": "\u5e73\u8861\uff08\u5185\u5b58\u4e0a\u9650 8 MP\uff09".tl,
+                    "sharp": "\u6e05\u6670\uff08\u5185\u5b58\u4e0a\u9650 16 MP\uff09".tl,
                   },
                   help:
-                      "\u8d85\u5206\u8f93\u51fa\u4fdd\u7559\u591a\u5c11\u50cf\u7d20\u3002\u6e05\u6670\u6863\u57fa\u672c\u4fdd\u7559\u6a21\u578b\u7684\u5168\u90e8\u7ec6\u8282\uff1b\u5e73\u8861\u6863\u4f1a\u538b\u7f29\u5230\u7ea6 3 MP\uff0c\u7ffb\u9875\u7a0d\u5feb\u4e00\u70b9\uff0c\u4f46\u7ec6\u8282\u4f1a\u5c11\u4e00\u4e9b\u3002"
+                      "\u8d85\u5206\u8f93\u51fa\u4e0d\u518d\u6309\u5c4f\u5e55\u5bbd\u5ea6\u622a\u65ad\uff1b\u8fd9\u91cc\u53ea\u9650\u5236\u5f02\u5e38\u5927\u9875\u7684\u5185\u5b58\u4e0a\u9650\u3002\u5e38\u89c4\u9875\u9762\u4fdd\u7559\u6a21\u578b\u5b8c\u6574\u7684 2\u00d7 \u7ed3\u679c\u3002"
                           .tl,
                   onChanged: () {
                     widget.onChanged?.call("readerAcnetQuality");

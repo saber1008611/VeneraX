@@ -136,10 +136,16 @@ class AcnetNcnn {
     try {
       // precision 1 = FP32. The ACNet weights are tiny so FP16 buys nothing,
       // and Mali/Immortalis renders visible artifacts with it.
-      // 256 是请求值，原生按显存预算 clamp（ARM 128 / 中低端 128~192）。
-      // 实测同一页 192→256 把提交次数从 28 降到 15，页时 p50 940ms→567ms、
-      // p90 1350ms→624ms，画质不变。
-      final ret = _init(param, bin, 1, 0, 256, continuous ? 1 : 0);
+      //
+      // Tile edge 96, not 256. Since 4.10.7 inference runs at the source
+      // resolution, so a 1500x2357 page is ~60 tiles at 256 and one fused
+      // batch blocks the GPU for 55~109ms; a scroll that starts mid-page then
+      // waits 8~16 frames (measured: p99 48.6ms, 3.9% drops). At 96 the same
+      // page has ~4x the tiles but each submit is ~10~22ms, which brought the
+      // same scroll to p99 13.9ms / 1.2% drops. The page is only ~20% slower
+      // once cool sleep is scaled down with the batch. The native side still
+      // clamps to its heap budget (ARM 128 / low-end 128~192).
+      final ret = _init(param, bin, 1, 0, 96, continuous ? 1 : 0);
       _initialized = ret == 0;
       _loadedParamPath = _initialized ? paramPath : null;
       if (!_initialized) {
@@ -151,10 +157,11 @@ class AcnetNcnn {
         'Model ready (tilesize=${_tilesize()}, '
         'fused=${usesGpuPipeline ? 'yes' : 'no'})',
       );
-      // Give the compositor a slice of the GPU between dispatches: without it a
-      // single fused batch holds the GPU for tens of milliseconds, which shows
-      // up as 30 ms raster frames even when the Dart side is idle.
-      setCoolSleepMs(12);
+      // Give the compositor a slice of the GPU between dispatches. A 96px
+      // batch is ~10~20ms, so 3ms keeps roughly the same 15~20% yield that
+      // 12ms gave to the old 256px batches without multiplying the smaller
+      // batch count into seconds of extra page time.
+      setCoolSleepMs(3);
       return true;
     } finally {
       malloc.free(param);
@@ -167,39 +174,37 @@ class AcnetNcnn {
   /// frames the user is looking at.
   bool get uiBusy => _getUiBusy() != 0;
 
+  /// These setters intentionally do not check [_initialized].
+  ///
+  /// The model is loaded in the worker isolate, so the UI isolate's instance
+  /// never calls [ensureLoaded] (the benchmark only runs once per device).
+  /// The native side keeps these flags in globals that are safe before the
+  /// model exists, and the worker polls them. Guarding on a UI-isolate
+  /// `_initialized` silently disabled every yield: the model kept running at
+  /// full speed during scroll and while a page was being presented.
+
   /// Refreshes the native "user interacted just now" timestamp. While it is
   /// recent the tile loop sleeps a few milliseconds between batches so the
   /// compositor keeps its slice of the GPU.
-  void touch() {
-    if (_initialized) _touch();
-  }
+  void touch() => _touch();
 
   /// Gap inserted between fused batches (0 = full speed).
-  void setCoolSleepMs(int ms) {
-    if (_initialized) _setCoolSleepMs(ms < 0 ? 0 : ms);
-  }
+  void setCoolSleepMs(int ms) => _setCoolSleepMs(ms < 0 ? 0 : ms);
 
-  void setUiBusy(bool busy) {
-    if (_initialized) _setUiBusy(busy ? 1 : 0);
-  }
+  void setUiBusy(bool busy) => _setUiBusy(busy ? 1 : 0);
 
   /// Continuous (webtoon) readers keep enhancing between tiles while scrolling;
   /// paged readers stop outright.
-  void setContinuous(bool continuous) {
-    if (_initialized) _setContinuous(continuous ? 1 : 0);
-  }
+  void setContinuous(bool continuous) => _setContinuous(continuous ? 1 : 0);
 
   /// Asks the running pass to stop; the next [upscale] clears the flag.
-  void requestAbort() {
-    if (_initialized) _abort(1);
-  }
+  void requestAbort() => _abort(1);
 
   /// Runs one page and returns RGBA pixels, or throws [AcnetException] when the
   /// native pass fails (the caller then falls back to ONNX Runtime).
   ///
-  /// [maxOutputWidth] caps the result the same way the ORT path does: when the
-  /// 2x output would be wider, the native side scales the *input* down first so
-  /// no pixel is inferred only to be thrown away.
+  /// [maxOutputWidth] is a memory guard for unusually large pages, never a
+  /// display-width cap: normal pages keep the full 2x result.
   AcnetResult upscale(
     Uint8List rgba,
     int width,
@@ -210,14 +215,14 @@ class AcnetNcnn {
   }) {
     if (!_initialized) throw AcnetException('native library not ready');
 
-    // Predict the exact output size the C side will produce so the row pitch
-    // matches and the buffer can be read back without de-padding.
+    // The model is fully convolutional and always returns 2x the source. A cap
+    // here only protects memory on unusually large pages; it is not tied to the
+    // display width.
     final cap = maxOutputWidth ?? 0;
-    final factor = cap > 0 && cap < width * 2 ? cap / (width * 2) : 1.0;
-    final workWidth = (width * factor).round().clamp(1, width);
-    final workHeight = (height * factor).round().clamp(1, height);
-    final outWidth = workWidth * 2;
-    final outHeight = workHeight * 2;
+    final outWidth = cap > 0 && cap < width * 2 ? cap : width * 2;
+    final outHeight = outWidth == width * 2
+        ? height * 2
+        : (height * outWidth / width).round();
 
     _abort(0);
     if (token != 0) {

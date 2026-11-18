@@ -1,6 +1,15 @@
 part of 'reader.dart';
 
 class ComicImage extends StatefulWidget {
+  /// Height / width reserved before a page's own size is known.
+  ///
+  /// A 300 px placeholder made a cold chapter look like twenty short rows: the
+  /// sliver's two-screen cache extent built and downloaded all of them in the
+  /// first frame. Comic pages are usually portrait (the common 1200x1885 scan
+  /// is 1.57), so reserving that shape keeps the window to roughly four pages
+  /// until the codec or the header probe reports the real size.
+  static const double unknownPageAspectRatio = 1.5;
+
   /// Modified from flutter Image
   ComicImage({
     required ImageProvider image,
@@ -27,9 +36,10 @@ class ComicImage extends StatefulWidget {
     this.onInit,
     this.onDispose,
     this.widePageSplit = WidePageSplit.off,
-  })  : image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
-        assert(cacheWidth == null || cacheWidth > 0),
-        assert(cacheHeight == null || cacheHeight > 0);
+    this.pageKey,
+  }) : image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
+       assert(cacheWidth == null || cacheWidth > 0),
+       assert(cacheHeight == null || cacheHeight > 0);
 
   final ImageProvider image;
 
@@ -71,7 +81,34 @@ class ComicImage extends StatefulWidget {
   /// unbounded [width], as in the vertical continuous reader.
   final WidePageSplit widePageSplit;
 
+  /// Stable identity of the page, independent of the provider instance.
+  ///
+  /// The reader swaps an entry from the raw scan to the enhanced copy by
+  /// changing the provider (and from an external texture back to a bitmap when
+  /// a slot is recycled). Both replace the widget state, so the decoded size
+  /// of the new provider is not known for a frame. Keeping the last size under
+  /// this key lets the page keep its height instead of falling back to the
+  /// default placeholder.
+  final String? pageKey;
+
   static void clear() => _ComicImageState.clear();
+
+  /// The size already known for [pageKey], if any.
+  ///
+  /// Continuous mode asks this before an image has been decoded so a page
+  /// keeps the height it will eventually occupy instead of falling back to the
+  /// placeholder and growing under the viewport.
+  static Size? knownPageSize(String pageKey) =>
+      _ComicImageState._pageSizes[pageKey];
+
+  /// Records [size] for [pageKey] before the first decode finishes.
+  ///
+  /// The reader learns it from the encoded header while preloading the page,
+  /// which is much earlier than the codec reports the decoded image.
+  static void rememberPageSize(String pageKey, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+    _ComicImageState._pageSizes[pageKey] = size;
+  }
 
   @override
   State<ComicImage> createState() => _ComicImageState();
@@ -91,14 +128,41 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
 
   static final Map<int, Size> _cache = {};
 
-  static clear() => _cache.clear();
+  /// Last decoded size per [ComicImage.pageKey].
+  static final Map<String, Size> _pageSizes = {};
+
+  static clear() {
+    _cache.clear();
+    _pageSizes.clear();
+  }
 
   /// Whether the page is laid out as two stacked halves.
   bool get isShownSplit {
-    final size = _cache[widget.image.hashCode];
+    final size = _displayedSize;
     return size != null &&
         widget.width == double.infinity &&
         widget.widePageSplit.appliesTo(size);
+  }
+
+  /// The size of the image the page should be laid out at.
+  ///
+  /// Normally this is the decoded size recorded for the provider's key. When
+  /// the provider key changes (an enhanced copy replaces the raw scan) the new
+  /// key has no entry yet, while [gaplessPlayback] keeps the previous image on
+  /// screen. Falling back to the image that is still drawn keeps the page at
+  /// its current height; without it the entry used the 300 px placeholder for
+  /// a frame and the scroll view visibly jumped when the sharp copy landed.
+  Size? get _displayedSize {
+    final cached = _cache[widget.image.hashCode];
+    if (cached != null) return cached;
+    final pageKey = widget.pageKey;
+    if (pageKey != null) {
+      final known = _pageSizes[pageKey];
+      if (known != null) return known;
+    }
+    final info = _imageInfo;
+    if (info == null) return null;
+    return Size(info.image.width.toDouble(), info.image.height.toDouble());
   }
 
   @override
@@ -167,7 +231,8 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   }
 
   void _updateInvertColors() {
-    _invertColors = MediaQuery.maybeInvertColorsOf(context) ??
+    _invertColors =
+        MediaQuery.maybeInvertColorsOf(context) ??
         SemanticsBinding.instance.accessibilityFeatures.invertColors;
   }
 
@@ -176,13 +241,14 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
       context: _scrollAwareContext,
       imageProvider: widget.image,
     );
-    final ImageStream newStream =
-        provider.resolve(createLocalImageConfiguration(
-      context,
-      size: widget.width != null && widget.height != null
-          ? Size(widget.width!, widget.height!)
-          : null,
-    ));
+    final ImageStream newStream = provider.resolve(
+      createLocalImageConfiguration(
+        context,
+        size: widget.width != null && widget.height != null
+            ? Size(widget.width!, widget.height!)
+            : null,
+      ),
+    );
     _updateSourceStream(newStream);
   }
 
@@ -223,8 +289,9 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
 
   void _replaceImage({required ImageInfo? info}) {
     final ImageInfo? oldImageInfo = _imageInfo;
-    SchedulerBinding.instance
-        .addPostFrameCallback((_) => oldImageInfo?.dispose());
+    SchedulerBinding.instance.addPostFrameCallback(
+      (_) => oldImageInfo?.dispose(),
+    );
     _imageInfo = info;
   }
 
@@ -329,12 +396,12 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   /// picks which.
   Widget _buildSplitHalves(ui.Image image, double width, double height) {
     Widget half(Alignment side) => _buildRawImage(
-          image,
-          width: width,
-          height: height / 2,
-          fit: BoxFit.cover,
-          alignment: side,
-        );
+      image,
+      width: width,
+      height: height / 2,
+      fit: BoxFit.cover,
+      alignment: side,
+    );
     final rightFirst = widget.widePageSplit == WidePageSplit.rightFirst;
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -364,20 +431,16 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
               children: [
                 Expanded(
                   child: Center(
-                    child: Text(
-                      _lastException.toString(),
-                      maxLines: 3,
-                    ),
+                    child: Text(_lastException.toString(), maxLines: 3),
                   ),
                 ),
-                const SizedBox(
-                  height: 4,
-                ),
+                const SizedBox(height: 4),
                 MouseRegion(
                   cursor: SystemMouseCursors.click,
                   child: Listener(
                     onPointerDown: (details) {
-                      GlobalState.find<_ReaderGestureDetectorState>().ignoreNextTap();
+                      GlobalState.find<_ReaderGestureDetectorState>()
+                          .ignoreNextTap();
                       setState(() {
                         _loadingProgress = null;
                         _lastException = null;
@@ -396,9 +459,7 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                const SizedBox(
-                  height: 16,
-                ),
+                const SizedBox(height: 16),
               ],
             ),
           ),
@@ -406,95 +467,102 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
       );
     }
 
-    return LayoutBuilder(builder: (context, constrains) {
-      var width = widget.width;
-      var height = widget.height;
+    return LayoutBuilder(
+      builder: (context, constrains) {
+        var width = widget.width;
+        var height = widget.height;
 
-      if (_imageInfo != null) {
-        // Record the height and the width of the image
-        _cache[widget.image.hashCode] = Size(_imageInfo!.image.width.toDouble(),
-            _imageInfo!.image.height.toDouble());
-      }
-
-      Size? cacheSize = _cache[widget.image.hashCode];
-      final split = isShownSplit;
-      if (cacheSize != null) {
-        if (width == double.infinity) {
-          final layoutSize = widget.widePageSplit.layoutSize(cacheSize);
-          width = constrains.maxWidth;
-          height = width * layoutSize.height / layoutSize.width;
-        } else if (height == double.infinity) {
-          height = constrains.maxHeight;
-          width = height * cacheSize.width / cacheSize.height;
-        }
-      } else {
-        if (width == double.infinity) {
-          width = constrains.maxWidth;
-          height = 300;
-        } else if (height == double.infinity) {
-          height = constrains.maxHeight;
-          width = 300;
-        }
-      }
-
-      if (_imageInfo != null) {
-        // build image
-        final image = _imageInfo!.image;
-        // Split pages always come through the width branch above, so both
-        // dimensions are known here.
-        Widget paint(ui.Image image) => split
-            ? _buildSplitHalves(image, width!, height!)
-            : _buildRawImage(
-                image,
-                width: width,
-                height: height,
-                fit: widget.fit,
-                alignment: widget.alignment,
-              );
-        Widget result = ImageEnhanceShader.instance.isEnabled
-            ? EnhancedComicImage(image: image, builder: paint)
-            : paint(image);
-
-        if (!widget.excludeFromSemantics) {
-          result = Semantics(
-            container: widget.semanticLabel != null,
-            image: true,
-            label: widget.semanticLabel ?? '',
-            child: result,
+        if (_imageInfo != null) {
+          // Record the height and the width of the image
+          _cache[widget.image.hashCode] = Size(
+            _imageInfo!.image.width.toDouble(),
+            _imageInfo!.image.height.toDouble(),
           );
+          final pageKey = widget.pageKey;
+          if (pageKey != null) {
+            _pageSizes[pageKey] = _cache[widget.image.hashCode]!;
+          }
         }
-        result = SizedBox(
-          width: width,
-          height: height,
-          child: Center(
-            child: result,
-          ),
-        );
-        return result;
-      } else {
-        // build progress
-        return SizedBox(
-          width: width,
-          height: height,
-          child: Center(
-            child: SizedBox(
-              width: 24,
-              height: 24,
-              child: CircularProgressIndicator(
-                strokeWidth: 3,
-                backgroundColor: context.colorScheme.surfaceContainer,
-                value: (_loadingProgress != null &&
-                        _loadingProgress!.expectedTotalBytes != null &&
-                        _loadingProgress!.expectedTotalBytes! != 0)
-                    ? _loadingProgress!.cumulativeBytesLoaded /
-                        _loadingProgress!.expectedTotalBytes!
-                    : 0,
+
+        Size? cacheSize = _displayedSize;
+        final split = isShownSplit;
+        if (cacheSize != null) {
+          if (width == double.infinity) {
+            final layoutSize = widget.widePageSplit.layoutSize(cacheSize);
+            width = constrains.maxWidth;
+            height = width * layoutSize.height / layoutSize.width;
+          } else if (height == double.infinity) {
+            height = constrains.maxHeight;
+            width = height * cacheSize.width / cacheSize.height;
+          }
+        } else {
+          if (width == double.infinity) {
+            width = constrains.maxWidth;
+            height = width * ComicImage.unknownPageAspectRatio;
+          } else if (height == double.infinity) {
+            height = constrains.maxHeight;
+            width = height / ComicImage.unknownPageAspectRatio;
+          }
+        }
+
+        if (_imageInfo != null) {
+          // build image
+          final image = _imageInfo!.image;
+          // Split pages always come through the width branch above, so both
+          // dimensions are known here.
+          Widget paint(ui.Image image) => split
+              ? _buildSplitHalves(image, width!, height!)
+              : _buildRawImage(
+                  image,
+                  width: width,
+                  height: height,
+                  fit: widget.fit,
+                  alignment: widget.alignment,
+                );
+          Widget result = ImageEnhanceShader.instance.isEnabled
+              ? EnhancedComicImage(image: image, builder: paint)
+              : paint(image);
+
+          if (!widget.excludeFromSemantics) {
+            result = Semantics(
+              container: widget.semanticLabel != null,
+              image: true,
+              label: widget.semanticLabel ?? '',
+              child: result,
+            );
+          }
+          result = SizedBox(
+            width: width,
+            height: height,
+            child: Center(child: result),
+          );
+          return result;
+        } else {
+          // build progress
+          return SizedBox(
+            width: width,
+            height: height,
+            child: Center(
+              child: SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(
+                  strokeWidth: 3,
+                  backgroundColor: context.colorScheme.surfaceContainer,
+                  value:
+                      (_loadingProgress != null &&
+                          _loadingProgress!.expectedTotalBytes != null &&
+                          _loadingProgress!.expectedTotalBytes! != 0)
+                      ? _loadingProgress!.cumulativeBytesLoaded /
+                            _loadingProgress!.expectedTotalBytes!
+                      : 0,
+                ),
               ),
             ),
-          ),
-        );
-      }
-    });
+          );
+        }
+      },
+    );
   }
 
   @override
@@ -502,10 +570,15 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
     super.debugFillProperties(description);
     description.add(DiagnosticsProperty<ImageStream>('stream', _imageStream));
     description.add(DiagnosticsProperty<ImageInfo>('pixels', _imageInfo));
-    description.add(DiagnosticsProperty<ImageChunkEvent>(
-        'loadingProgress', _loadingProgress));
+    description.add(
+      DiagnosticsProperty<ImageChunkEvent>('loadingProgress', _loadingProgress),
+    );
     description.add(DiagnosticsProperty<int>('frameNumber', _frameNumber));
-    description.add(DiagnosticsProperty<bool>(
-        'wasSynchronouslyLoaded', _wasSynchronouslyLoaded));
+    description.add(
+      DiagnosticsProperty<bool>(
+        'wasSynchronouslyLoaded',
+        _wasSynchronouslyLoaded,
+      ),
+    );
   }
 }

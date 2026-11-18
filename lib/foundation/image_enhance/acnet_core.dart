@@ -42,7 +42,6 @@ class AcnetJob {
     this.ncnnParamPath,
     this.ncnnBinPath,
     this.encodedSource,
-    this.capWidth = 0,
     this.pixelBudget = 0,
     this.maxSourcePixels = 0,
     this.token = 0,
@@ -70,12 +69,9 @@ class AcnetJob {
   /// queue was draining.
   final Uint8List? encodedSource;
 
-  /// Pages at least this wide are left alone: the reader never draws them
-  /// wider than the panel.
-  final int capWidth;
-
-  /// Pixel budget for the 2x output; wider results are scaled back inside the
-  /// worker so no work goes into pixels the decoder would throw away.
+  /// Memory guard for the 2x output. This is not a display-width cap: a page
+  /// keeps the full 2x result unless that would allocate an unreasonable
+  /// bitmap (a 12 MP source would otherwise become 48 MP).
   final int pixelBudget;
 
   /// Pages above this many source pixels are left alone (`0` disables).
@@ -96,7 +92,6 @@ class AcnetJob {
     pad: pad,
     ncnnParamPath: ncnnParamPath,
     ncnnBinPath: ncnnBinPath,
-    capWidth: capWidth,
     pixelBudget: pixelBudget,
     maxSourcePixels: maxSourcePixels,
   );
@@ -393,7 +388,9 @@ class AcnetWorker {
         } else {
           completer.complete(
             AcnetUpscaleResult(
-              rgba: message.rgba,
+              // materialize() hands over the worker's buffer without copying
+              // 35 MB through the isolate boundary on the UI thread.
+              rgba: message.rgba?.materialize().asUint8List(),
               sourceWidth: message.sourceWidth,
               sourceHeight: message.sourceHeight,
               outputWidth: message.outputWidth,
@@ -497,7 +494,7 @@ class _WorkReply {
     int outputHeight,
   ) => _WorkReply(
     id,
-    rgba: rgba,
+    rgba: TransferableTypedData.fromList([rgba]),
     sourceWidth: sourceWidth,
     sourceHeight: sourceHeight,
     outputWidth: outputWidth,
@@ -516,7 +513,7 @@ class _WorkReply {
       );
 
   final int id;
-  final Uint8List? rgba;
+  final TransferableTypedData? rgba;
   final String? error;
   final int sourceWidth;
   final int sourceHeight;
@@ -602,23 +599,14 @@ void _acnetWorkerMain(SendPort replyTo) {
         replyTo.send(_WorkReply.skipped(message.id, width, height));
         return;
       }
-      final capWidth = job.capWidth;
-      if (capWidth > 0 && width >= capWidth) {
-        replyTo.send(_WorkReply.skipped(message.id, width, height));
-        return;
-      }
       final doubleWidth = width * 2;
       final doubleHeight = height * 2;
-      var outputCap = capWidth;
       final doublePixels = doubleWidth * doubleHeight;
+      int? maxOutputWidth;
       if (job.pixelBudget > 0 && doublePixels > job.pixelBudget) {
         final ratio = math.sqrt(job.pixelBudget / doublePixels);
-        final budgeted = (doubleWidth * ratio).round();
-        if (outputCap <= 0 || budgeted < outputCap) outputCap = budgeted;
+        maxOutputWidth = (doubleWidth * ratio).round();
       }
-      final maxOutputWidth = outputCap > 0 && doubleWidth > outputCap
-          ? outputCap
-          : null;
       final scaledJob = job.withSource(rgba, width, height);
 
       final ncnn = job.ncnnParamPath == null ? null : AcnetNcnn.instance;
@@ -683,7 +671,13 @@ void _acnetWorkerMain(SendPort replyTo) {
         var outHeight = result.height;
         if (maxOutputWidth != null && outWidth > maxOutputWidth) {
           final outH = (outHeight * (maxOutputWidth / outWidth)).round();
-          outRgba = _downscaleRgba(outRgba, outWidth, outHeight, maxOutputWidth, outH);
+          outRgba = _downscaleRgba(
+            outRgba,
+            outWidth,
+            outHeight,
+            maxOutputWidth,
+            outH,
+          );
           outWidth = maxOutputWidth;
           outHeight = outH;
         }
@@ -767,9 +761,8 @@ Uint8List encodePngRgba(Uint8List rgba, int width, int height) {
 
 /// Bilinear downscale of straight RGBA pixels.
 ///
-/// Runs in the worker isolate: the reader draws these pages at display size, so
-/// carrying the full 2x bitmap into the image cache only costs texture memory
-/// and raster bandwidth.
+/// Used only for the memory guard on unusually large pages: normal pages keep
+/// the model output at full 2x, independent of the display width.
 Uint8List _downscaleRgba(
   Uint8List src,
   int w,

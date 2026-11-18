@@ -74,7 +74,9 @@ class AcnetUpscaler {
   Future<void> prime(String diskCacheKey) async {
     if (!isEnabled) return;
     final key = _keyOf(diskCacheKey);
-    if (_done.contains(key) || _failed.contains(key) || _ratio.containsKey(key)) {
+    if (_done.contains(key) ||
+        _failed.contains(key) ||
+        _ratio.containsKey(key)) {
       return;
     }
     try {
@@ -99,6 +101,18 @@ class AcnetUpscaler {
   /// Pages above this many pixels are left untouched: a 2x pass would need
   /// >48 MB of output pixels and several seconds of CPU for little gain.
   static const int _maxPixels = 12000000;
+
+  /// Memory guard for the 2x output. This is deliberately not a display-width
+  /// cap: a normal page keeps the model's full 2x result even when that is
+  /// wider than the panel. Only pathological pages are downscaled here.
+  int get _outputPixelBudget {
+    switch (appdata.settings['readerAcnetQuality']) {
+      case 'balanced':
+        return 8 * 1000 * 1000;
+      default:
+        return 16 * 1000 * 1000;
+    }
+  }
 
   /// Cache directory cap; oldest files are dropped once it is exceeded.
   static const int _cacheLimitBytes = 400 * 1024 * 1024;
@@ -171,6 +185,10 @@ class AcnetUpscaler {
   /// the page on screen moves somewhere else.
   AcnetUpscaleRequest? _activeRequest;
 
+  /// Last gap handed to the native tile loop (see the distance-based governor
+  /// in [_pump]). Kept so the change is logged only when it actually moves.
+  int _coolSleepMs = 3;
+
   /// When the last pass was interrupted, so preemption cannot happen twice in a
   /// row while the reader is scrolling.
   DateTime? _lastPreempt;
@@ -178,7 +196,9 @@ class AcnetUpscaler {
   /// Tells the queue which page is on screen; it and the next one go first.
   void setCurrentPage(int page) {
     if (page == _currentPage) return;
+    _currentTextureKey = null;
     _currentPage = page;
+    _rawFallbackPages.removeWhere((_, p) => (p - page).abs() > 1);
     // The user is reading this page right now, so it may show the enhanced
     // copy. While the view moves the page only becomes current for an instant,
     // so nothing is admitted until the view settles (see [busy]).
@@ -190,8 +210,7 @@ class AcnetUpscaler {
     // [AcnetTier.boostWindow]).
     final lastBoosted = page + boostWindow;
     for (final request in _queue) {
-      final next =
-          request.page >= page && request.page <= lastBoosted ? 1 : 0;
+      final next = request.page >= page && request.page <= lastBoosted ? 1 : 0;
       if (request.priority != next) {
         request.priority = next;
         changed = true;
@@ -221,7 +240,9 @@ class AcnetUpscaler {
       return;
     }
     final key = _keyOf(cacheKey);
-    if (_done.contains(key) || _failed.contains(key) || _inflight.contains(key)) {
+    if (_done.contains(key) ||
+        _failed.contains(key) ||
+        _inflight.contains(key)) {
       return;
     }
     if (_queue.any((request) => request.key == key)) return;
@@ -260,6 +281,7 @@ class AcnetUpscaler {
     // Page numbers restart with the chapter, so the pages admitted for the
     // enhanced copy do too.
     _enhancedPages.clear();
+    _rawFallbackPages.clear();
     _sessionProcessed = 0;
     _sessionBatch = 0;
     final active = _activeRequest;
@@ -279,14 +301,15 @@ class AcnetUpscaler {
   bool _shouldPreempt(AcnetUpscaleRequest active, int page) {
     final last = _lastPreempt;
     if (last != null &&
-        DateTime.now().difference(last) <
-            const Duration(milliseconds: 1200)) {
+        DateTime.now().difference(last) < const Duration(milliseconds: 1200)) {
       return false;
     }
     // A page that is being admitted to the screen, or the one just after it,
     // is about to be looked at: never take the worker away from it.
     if (active.page >= page - 1) return false;
-    return _queue.any((request) => request.page == page && request.priority > 0);
+    return _queue.any(
+      (request) => request.page == page && request.priority > 0,
+    );
   }
 
   /// Stops the pass in flight when the page it is working on stopped mattering.
@@ -386,63 +409,225 @@ class AcnetUpscaler {
 
   /// C2 zero-copy bookkeeping: the token handed to the native side for the
   /// latest pass of a page, and the external texture the pass was published to.
-  /// How many external textures the reader may hold at once. A tablet has
-  /// room for a dozen 14.8MB pages, and the pool is what lets a page be
-  /// redrawn without decoding anything.
-  static const int _pageSlotCount = 8;
+  /// How many external textures the reader may hold at once. Full 2x pages are
+  /// much larger than the old display-sized ones, and each slot also owns a
+  /// triple-buffered SurfaceProducer, so the pool is the dominant graphics
+  /// cost. Four slots still cover the page on screen and its immediate
+  /// neighbours; the fifth only helped preloading pages the user had not
+  /// reached yet.
+  static const int _pageSlotCount = 4;
 
   int _nextToken = 1;
   final Map<String, int> _tokens = {};
   final Map<String, PageTextureSlot> _pageTextures = {};
 
-  int _allocateToken(String key) {
+  /// Slot index -> page key currently stored in that slot.
+  ///
+  /// The native pool reuses an old slot for a new page. Without an owner map
+  /// the Dart side keeps the old key's [PageTextureSlot] and draws whatever
+  /// page later landed in that slot, which is the "enhanced page is a
+  /// different picture" bug. Every mapped slot is pinned; a slot is only
+  /// released when its owner is explicitly evicted below.
+  final Map<int, String> _slotOwners = {};
+
+  /// When each texture was last seen in a built page. Only recently visible
+  /// pages are protected from eviction.
+  final Map<String, DateTime> _textureLastSeen = {};
+
+  /// Page number for each mapped texture, so the eviction pass can protect the
+  /// pages around the one on screen even when they have not rebuilt recently.
+  final Map<String, int> _texturePages = {};
+
+  /// The page currently on screen; its texture is never evicted.
+  String? _currentTextureKey;
+
+  /// Whether the raw-RGBA fallback may run for [page].
+  ///
+  /// Building a [ui.Image] from the model's RGBA costs 33~48 ms on the UI
+  /// isolate. Only the page on screen and its immediate neighbours are worth
+  /// that; anything further away waits for its external texture or for the
+  /// cache writer's JPEG (which the engine decodes off the UI thread).
+  bool mayMaterializeRaw(int page) => (page - _currentPage).abs() <= 1;
+
+  /// Whether drawing [diskCacheKey] while scrolling would materialise its
+  /// raw RGBA buffer on the UI isolate.
+  ///
+  /// Pages with an external texture never reach this path. A page with a
+  /// ui.Image already built, or with encoded JPEG bytes, can swap immediately:
+  /// the first is a cheap clone and the second is decoded by the engine off the
+  /// UI thread. Only a page whose pixels are still raw RGBA and which is close
+  /// enough to be materialised needs the raw scan during a fling.
+  bool needsRawWhileScrolling(String diskCacheKey, int page) {
+    if (!isEnabled) return false;
+    final key = _keyOf(diskCacheKey);
+    if (_rawFallbackPages[key] != null &&
+        _pixels.containsKey(key) &&
+        mayMaterializeRaw(page)) {
+      return true;
+    }
+    final pixels = _pixels[key];
+    if (pixels == null || pixels.hasEncoded || pixels.hasImage) return false;
+    return mayMaterializeRaw(page);
+  }
+
+  /// Serializes slot reservation between the upscale queue and cache fills.
+  Future<void> _slotReservation = Future.value();
+
+  static const Duration _textureVisibleWindow = Duration(seconds: 2);
+
+  int _allocateToken(String key, {int page = 0}) {
     final token = _nextToken++;
+    _dropTextureMapping(key);
     _tokens[key] = token;
-    _pageTextures.remove(key);
+    if (page > 0) _texturePages[key] = page;
     return token;
+  }
+
+  void _dropTextureMapping(String key, {bool notify = false}) {
+    final slot = _pageTextures.remove(key);
+    _tokens.remove(key);
+    _textureLastSeen.remove(key);
+    _texturePages.remove(key);
+    if (slot != null && _slotOwners[slot.index] == key) {
+      _slotOwners.remove(slot.index);
+    }
+    if (_currentTextureKey == key) _currentTextureKey = null;
+    if (notify) {
+      upgraded.value = upgraded.value + 1;
+      _bump();
+    }
+  }
+
+  List<int> _ownedTokens() {
+    final tokens = <int>[];
+    for (final entry in _slotOwners.entries) {
+      final key = entry.value;
+      final slot = _pageTextures[key];
+      if (slot == null || slot.index != entry.key) continue;
+      final token = _tokens[key];
+      if (token != null) tokens.add(token);
+    }
+    return tokens;
+  }
+
+  Future<void> _pinOwnedSlots() async {
+    if (!PageTextureSlots.isAvailable) return;
+    await PageTextureSlots.pin(_ownedTokens());
+  }
+
+  Future<void> _adoptSlot(String key, int token, PageTextureSlot slot) async {
+    final previous = _slotOwners[slot.index];
+    if (previous != null && previous != key) {
+      _pageTextures.remove(previous);
+      _tokens.remove(previous);
+      _textureLastSeen.remove(previous);
+      if (_currentTextureKey == previous) _currentTextureKey = null;
+      // The old page may still be built and pointing at this texture id.
+      // Rebuild it now so it falls back to its own image instead of drawing
+      // the page that just took the slot.
+      upgraded.value = upgraded.value + 1;
+      _bump();
+    }
+    _slotOwners[slot.index] = key;
+    _pageTextures[key] = slot;
+    _tokens[key] = token;
+    await _pinOwnedSlots();
   }
 
   /// The external texture published for [diskCacheKey], or null when the page
   /// has to be drawn the classic way.
-  PageTextureSlot? textureFor(String diskCacheKey) =>
-      _pageTextures[_keyOf(diskCacheKey)];
-
-  /// Pages whose texture is on screen right now. They must not be recycled:
-  /// a slot is only eight deep, and handing a visible page's buffer to a new
-  /// page would show the wrong image until the next rebuild.
-  final Set<String> _visibleTextureKeys = {};
-  Timer? _pinTimer;
-
-  /// Records that [diskCacheKey] is being drawn from its external texture.
-  void noteVisibleTexture(String diskCacheKey) {
+  PageTextureSlot? textureFor(String diskCacheKey) {
     final key = _keyOf(diskCacheKey);
-    if (!_pageTextures.containsKey(key)) return;
-    _visibleTextureKeys.add(key);
-    _pinTimer ??= Timer(const Duration(milliseconds: 120), _flushPins);
+    final slot = _pageTextures[key];
+    if (slot == null) return null;
+    if (_slotOwners[slot.index] != key) {
+      _dropTextureMapping(key);
+      return null;
+    }
+    return slot;
   }
 
-  void _flushPins() {
-    _pinTimer = null;
-    if (_visibleTextureKeys.isEmpty) {
-      PageTextureSlots.pin(const []);
-      return;
+  /// Records that [diskCacheKey] is being drawn from its external texture.
+  void noteVisibleTexture(String diskCacheKey, {bool current = false}) {
+    final key = _keyOf(diskCacheKey);
+    final slot = _pageTextures[key];
+    if (slot == null || _slotOwners[slot.index] != key) return;
+    _textureLastSeen[key] = DateTime.now();
+    if (current) _currentTextureKey = key;
+  }
+
+  /// Ensures the next native publish has a writable slot.
+  ///
+  /// All mapped slots are pinned, so native cannot silently overwrite one.
+  /// When the pool is full we evict a page that is neither current nor
+  /// recently visible. If every slot belongs to such a page, this pass keeps
+  /// the bitmap path instead of showing a wrong texture.
+  Future<bool> _reserveTextureSlot(String key) async {
+    if (!PageTextureSlots.isAvailable) return false;
+    final previous = _slotReservation;
+    final gate = Completer<void>();
+    _slotReservation = gate.future;
+    try {
+      await previous;
+      if (_pageTextures.containsKey(key)) return true;
+      _slotOwners.removeWhere((index, owner) {
+        final slot = _pageTextures[owner];
+        return slot == null || slot.index != index;
+      });
+      if (_slotOwners.length < _pageSlotCount) {
+        await _pinOwnedSlots();
+        return true;
+      }
+      final cutoff = DateTime.now().subtract(_textureVisibleWindow);
+      String? victim;
+      DateTime? oldest;
+      var victimRank = 2;
+      for (final entry in _slotOwners.entries) {
+        final owner = entry.value;
+        if (owner == _currentTextureKey) continue;
+        // The pages around the one on screen are what the user can see (or is
+        // about to see). Their lastSeen is only refreshed when they rebuild, so
+        // a page that has been sitting still for a while would otherwise look
+        // stale and be recycled under the reader's eyes.
+        //
+        // The radius is one, not two: a four-slot pool must always keep one
+        // slot free for the page that is landing. Protecting current +-2
+        // would pin all four slots and the native sink would silently drop
+        // the next page, sending it back to the bitmap path.
+        final page = _texturePages[owner];
+        if (page != null && (page - _currentPage).abs() <= 1) continue;
+        final seen = _textureLastSeen[owner];
+        if (seen != null && seen.isAfter(cutoff)) continue;
+        // Pages ahead of the view are the ones the user is about to reach, so
+        // recycle pages already read first. A preloaded page has never been
+        // seen, which used to make it the oldest entry and the first victim
+        // the moment it landed.
+        final rank = (page != null && page < _currentPage) ? 0 : 1;
+        final age = seen ?? DateTime.fromMillisecondsSinceEpoch(0);
+        if (victim == null ||
+            rank < victimRank ||
+            (rank == victimRank && age.isBefore(oldest!))) {
+          victim = owner;
+          oldest = age;
+          victimRank = rank;
+        }
+      }
+      if (victim == null) return false;
+      _dropTextureMapping(victim, notify: true);
+      await _pinOwnedSlots();
+      return true;
+    } finally {
+      gate.complete();
     }
-    final tokens = <int>[];
-    for (final key in _visibleTextureKeys) {
-      final token = _tokens[key];
-      if (token != null) tokens.add(token);
-    }
-    _visibleTextureKeys.clear();
-    PageTextureSlots.pin(tokens);
   }
 
   /// Creates the external-texture pool before any page lands.
   ///
   /// The native sink can only copy an upscaled page into a slot that already
   /// exists, so a pool created on the first landing loses that first page and
-  /// every page upscaled while it is still empty. Sizing it from the display
-  /// keeps the buffers at about what the reader shows: a page is drawn into the
-  /// slot at display resolution, not at the (upscaled) bitmap resolution.
+  /// every page upscaled while it is still empty. The size here is only the
+  /// initial allocation; the native side grows a slot to the full 2x page when
+  /// the first result is published.
   Future<void> preparePageTextures(int width, int height) async {
     if (!isEnabled || width <= 0 || height <= 0) return;
     await PageTextureSlots.ensure(_pageSlotCount, width, height);
@@ -454,10 +639,16 @@ class AcnetUpscaler {
   /// Fills the external texture for [diskCacheKey] from the disk cache.
   ///
   /// A page upscaled in an earlier session has pixels on disk but no texture,
-  /// so the reader decodes a 3.7MP image and uploads 14.8MB of pixels on the
-  /// first draw. Decoding into the slot instead keeps that off the UI isolate.
+  /// so the reader decodes a full 2x image and uploads tens of MB of pixels on
+  /// the first draw. Decoding into the slot instead keeps that off the UI
+  /// isolate.
   /// Returns immediately; the reader picks the texture up on the next rebuild.
-  void requestCacheTexture(String diskCacheKey, {int width = 0, int height = 0}) {
+  void requestCacheTexture(
+    String diskCacheKey, {
+    int width = 0,
+    int height = 0,
+    int page = 0,
+  }) {
     if (!isEnabled || !PageTextureSlots.isAvailable) return;
     final key = _keyOf(diskCacheKey);
     if (_pageTextures.containsKey(key)) return;
@@ -467,7 +658,7 @@ class AcnetUpscaler {
     if (_cacheTextureMissing.contains(key)) return;
     if (_cacheTextureWant.contains(key)) return;
     _cacheTextureWant.add(key);
-    unawaited(_startCacheTextureFill(key));
+    unawaited(_startCacheTextureFill(key, page: page));
   }
 
   /// Keys waiting for a decode into a slot, whether or not scrolling is active.
@@ -476,21 +667,39 @@ class AcnetUpscaler {
   /// Keys whose enhanced PNG is not on disk yet; cleared when a page lands.
   final Set<String> _cacheTextureMissing = {};
 
-  Future<void> _startCacheTextureFill(String key) async {
-    // Decoding a 3.7MP page and copying it into a slot is cheap next to a
-    // dropped frame, but doing it mid-scroll showed up as 1.3~1.7% drops; the
-    // page keeps its bitmap until the reader comes to rest.
-    while (_paused) {
+  Future<void> _startCacheTextureFill(String key, {int page = 0}) async {
+    // Decoding a cached page into a slot runs on the platform executor and
+    // writes the AHardwareBuffer natively, so it does not touch the raster
+    // thread. Only a foreground task that needs the CPU (opening a chapter,
+    // fetching a list) still holds it back.
+    while (_foregroundPauses > 0) {
       await Future<void>.delayed(const Duration(milliseconds: 150));
       if (!_cacheTextureWant.contains(key)) return;
     }
     if (!_cacheTextureWant.remove(key)) return;
     if (_pageTextures.containsKey(key)) return;
     if (!_cacheTexturePending.add(key)) return;
-    unawaited(_fillTextureFromCache(key, 0, 0));
+    unawaited(_fillTextureFromCache(key, 0, 0, page: page));
   }
 
-  Future<void> _fillTextureFromCache(String key, int width, int height) async {
+  /// Serializes the reserve -> decode -> adopt sequence.
+  ///
+  /// Two fills that reserve the same free slot both hand it to the native
+  /// writer; the second one finds every slot pinned or busy and silently
+  /// fails, wasting a full-page decode. Fills are rare enough that running
+  /// them one at a time costs nothing.
+  Future<void> _cacheFillGate = Future.value();
+
+  Future<void> _fillTextureFromCache(
+    String key,
+    int width,
+    int height, {
+    int page = 0,
+  }) async {
+    final previous = _cacheFillGate;
+    final gate = Completer<void>();
+    _cacheFillGate = gate.future;
+    await previous;
     try {
       final file = File('$_cacheDir/$key.png');
       final exists = await file.exists();
@@ -498,34 +707,58 @@ class AcnetUpscaler {
         _cacheTextureMissing.add(key);
         return;
       }
-      final token = _allocateToken(key);
-      final ok = await PageTextureSlots.putPixels(token, file.path, width, height);
+      final token = _allocateToken(key, page: page);
+      if (!await _reserveTextureSlot(key)) {
+        _dropTextureMapping(key);
+        return;
+      }
+      final ok = await PageTextureSlots.putPixels(
+        token,
+        file.path,
+        width,
+        height,
+      );
       Log.info('ReaderTexture', 'cache fill $key put=$ok token=$token');
-      if (!ok) return;
+      if (!ok) {
+        _dropTextureMapping(key);
+        return;
+      }
       final slot = await PageTextureSlots.forToken(token);
-      if (slot == null || _tokens[key] != token) return;
-      _pageTextures[key] = slot;
+      if (slot == null || _tokens[key] != token) {
+        _dropTextureMapping(key);
+        return;
+      }
+      await _adoptSlot(key, token, slot);
       // Produce the slot's surface here instead of on the landing frame (see
       // _publishPageTexture).
       await PageTextureSlots.present(slot.index);
       _bump();
     } finally {
       _cacheTexturePending.remove(key);
+      gate.complete();
     }
   }
 
   Future<void> _publishPageTexture(
-      String key, int token, int width, int height) async {
+    String key,
+    int token,
+    int width,
+    int height,
+  ) async {
     if (!PageTextureSlots.isAvailable) {
       // The pool has to exist before the native side can publish into it.
-      final ready = await PageTextureSlots.ensure(_pageSlotCount, width, height);
+      final ready = await PageTextureSlots.ensure(
+        _pageSlotCount,
+        width,
+        height,
+      );
       if (!ready) return;
     }
     final slot = await PageTextureSlots.forToken(token);
     if (slot == null || _tokens[key] != token) {
       return;
     }
-    _pageTextures[key] = slot;
+    await _adoptSlot(key, token, slot);
     // Draw the page into the slot's surface now, while the model is not about
     // to rebuild the reader. Doing it from the Texture widget's first build
     // (the old path) put an EGL draw + eglSwapBuffers inside the frame that
@@ -546,23 +779,9 @@ class AcnetUpscaler {
   final Set<int> _enhancedPages = {};
 
   /// Runs queued pages one at a time, highest priority (lowest page) first.
-  Timer? _interactionTimer;
-
-  void _startInteractionHeartbeat() {
-    _interactionTimer ??= Timer.periodic(const Duration(milliseconds: 400), (_) {
-      AcnetNcnn.instance?.touch();
-    });
-  }
-
-  void _stopInteractionHeartbeat() {
-    _interactionTimer?.cancel();
-    _interactionTimer = null;
-  }
-
   Future<void> _pump() async {
     if (_pumping) return;
     _pumping = true;
-    _startInteractionHeartbeat();
     var wasPaused = false;
     try {
       while (_queue.isNotEmpty) {
@@ -587,6 +806,25 @@ class AcnetUpscaler {
         final request = _queue.removeAt(0);
         if (_done.contains(request.key) || _failed.contains(request.key)) {
           continue;
+        }
+        // Keep the pages the reader can reach at full speed; pages further
+        // down the chapter are background work. A larger gap between GPU
+        // batches lowers sustained inference load without delaying what is on
+        // screen (the distance is recomputed for every job, so scrolling
+        // immediately restores the fast cadence for the new window).
+        final ncnn = AcnetNcnn.instance;
+        if (ncnn != null) {
+          final distance = request.page - _currentPage;
+          final cool = distance <= 1 ? 3 : (distance <= 4 ? 5 : 8);
+          if (cool != _coolSleepMs) {
+            _coolSleepMs = cool;
+            Log.info(
+              'AcnetUpscaler',
+              'cool sleep $cool ms (page ${request.page}, '
+                  'current $_currentPage)',
+            );
+          }
+          ncnn.setCoolSleepMs(cool);
         }
         _activePage = request.page;
         _activeProgress = 0;
@@ -638,7 +876,6 @@ class AcnetUpscaler {
         }
       }
     } finally {
-      _stopInteractionHeartbeat();
       _pumping = false;
     }
   }
@@ -658,15 +895,27 @@ class AcnetUpscaler {
   /// Whether the user turned the feature on.
   bool get isEnabled => appdata.settings['enableReaderAcnetUpscale'] == true;
 
-
   static Timer? _scrollIdleTimer;
+
+  static Timer? _activeScrollTimer;
+  static bool _activelyScrolling = false;
+
+  /// Whether the view moved within the last [activeScrollMs].
+  ///
+  /// Deliberately shorter than [scrollQuietMs]: inference stays parked for
+  /// 1.5 s after the last movement, but the reader only needs the cheap raw
+  /// scan while the view is actually moving. Once it is still, the enhanced
+  /// copy can come back.
+  static const int activeScrollMs = 200;
+
+  static bool get activelyScrolling => _activelyScrolling;
 
   /// How long the view must stay still before the upscaler resumes.
   ///
   /// 2026-11-16: 600ms 时，一次滑动结束后 0.6s 就开始算下一页，而一页要 ~1.1s，
   /// 用户往往在下一页算到一半时又开始滑 ⇒ 每次恢复滑动都会撞上正在跑的 tile。
   /// 实测把窗口拉长可以显著减少「滑动中撞上超分」的次数（见 HANDOFF 第 12 节）。
-  static const int scrollQuietMs = 1500;
+  static const int scrollQuietMs = 900;
 
   static void notifyScrollActivity() {
     AcnetNcnn.instance?.touch();
@@ -676,7 +925,27 @@ class AcnetUpscaler {
       _scrollIdleTimer = null;
       busy = false;
     });
+    _activeScrollTimer?.cancel();
+    if (!_activelyScrolling) {
+      _activelyScrolling = true;
+      // Pages built ahead of the viewport chose their provider while the view
+      // was still; rebuild them now so pages without a warm texture drop to
+      // the raw scan instead of uploading a full enhanced bitmap mid-fling.
+      instance.upgraded.value = instance.upgraded.value + 1;
+    }
+    _activeScrollTimer = Timer(
+      const Duration(milliseconds: activeScrollMs),
+      () {
+        _activeScrollTimer = null;
+        if (!_activelyScrolling) return;
+        _activelyScrolling = false;
+        // Pages drawn from the raw scan while the view was moving can take
+        // their sharp copy back now.
+        instance.upgraded.value = instance.upgraded.value + 1;
+      },
+    );
   }
+
   /// Holds the GPU for a moment right after a chapter is opened.
   ///
   /// 2026-11-17: 用户日常用法是「进阅读器 2~3 秒后就开始滑」。实测这个窗口最惨：
@@ -696,6 +965,9 @@ class AcnetUpscaler {
   static void resumeAfterScroll() {
     _scrollIdleTimer?.cancel();
     _scrollIdleTimer = null;
+    _activeScrollTimer?.cancel();
+    _activeScrollTimer = null;
+    _activelyScrolling = false;
     busy = false;
   }
 
@@ -802,11 +1074,20 @@ class AcnetUpscaler {
         if (!_pageTextures.containsKey(landing.key)) {
           // Build the image before announcing it, so the rebuild that consumes
           // it is a cheap clone instead of a copy.
-          try {
-            await landing.pixels.image();
-          } catch (_) {
-            // A page that cannot be materialised keeps its soft image.
-            continue;
+          //
+          // Only pages the reader can already see are worth it. A page further
+          // away has not been built yet, and materialising it here copies
+          // 12~15 MB into a [ui.Image] on the UI isolate for nothing. Once its
+          // cache JPEG is written (also off the UI isolate) the encoded path
+          // takes over, so skipping this never leaves a page permanently soft.
+          final near = mayMaterializeRaw(landing.page);
+          if (near || landing.pixels.hasEncoded) {
+            try {
+              await landing.pixels.image();
+            } catch (_) {
+              // A page that cannot be materialised keeps its soft image.
+              continue;
+            }
           }
         }
         _enhancedPages.add(landing.page);
@@ -935,7 +1216,6 @@ class AcnetUpscaler {
   bool get _useNcnn =>
       !_ncnnDisabled && _ncnnParamPath != null && _ncnnBinPath != null;
 
-
   final Map<String, BandedPageData?> _bands = {};
 
   /// Bands of an enhanced page, or null when it has none yet.
@@ -984,9 +1264,6 @@ class AcnetUpscaler {
     _bands[key] = data;
     return data;
   }
-
-
-
 
   Future<void> warmup() async {
     final param = _ncnnParamPath;
@@ -1097,13 +1374,15 @@ class AcnetUpscaler {
     final measured = msPerMegapixel <= _fastMsPerMegapixel
         ? AcnetTier.fast
         : msPerMegapixel <= _midMsPerMegapixel
-            ? AcnetTier.mid
-            : AcnetTier.slow;
+        ? AcnetTier.mid
+        : AcnetTier.slow;
     appdata.settings['readerAcnetTier'] = measured.name;
     appdata.settings['readerAcnetBenchmarkMs'] = msPerMegapixel.round();
     Log.info(
       'AcnetUpscaler',
-      'Benchmark $outWidth' 'x' '$outHeight in ${tensMs}ms '
+      'Benchmark $outWidth'
+          'x'
+          '$outHeight in ${tensMs}ms '
           '(${msPerMegapixel.round()} ms/MP) -> ${measured.name}',
     );
     _bump();
@@ -1119,12 +1398,14 @@ class AcnetUpscaler {
   Future<AcnetWorker> _ensureWorker() {
     final existing = _worker;
     if (existing != null) return Future.value(existing);
-    return _spawning ??= AcnetWorker.spawn().then((worker) {
-      _worker = worker;
-      return worker;
-    }).whenComplete(() {
-      _spawning = null;
-    });
+    return _spawning ??= AcnetWorker.spawn()
+        .then((worker) {
+          _worker = worker;
+          return worker;
+        })
+        .whenComplete(() {
+          _spawning = null;
+        });
   }
 
   void _dropWorker() {
@@ -1175,136 +1456,142 @@ class AcnetUpscaler {
     if (!_inflight.add(key)) return null;
     final started = DateTime.now();
     try {
-    // Decoding stays here: `dart:ui` does it natively in ~25 ms, while a
-    // pure-Dart decoder in the worker measured 100 ms+ per page on desktop and
-    // more on a tablet, and that CPU competed with the frames being drawn.
-    // (The worker keeps an `encodedSource` path, but it is not used by default.)
-    final source = await _decode(bytes);
-    if (source == null) {
-      _markFailed(key);
-      return null;
-    }
-    final usedNcnn = _useNcnn;
-    // Identifies this pass to the native side; the reader later looks the token
-    // up to find the external texture the pass was published into.
-    final token = _allocateToken(key);
-    AcnetJob buildJob({String? ncnnParam, String? ncnnBin}) => AcnetJob(
-          modelPath: modelPath,
-          rgba: source.rgba,
-          width: source.width,
-          height: source.height,
-          ncnnParamPath: ncnnParam,
-          ncnnBinPath: ncnnBin,
-          capWidth: _outputWidthCap,
-          pixelBudget: _pixelBudget,
-          maxSourcePixels: _maxPixels,
-          token: token,
-        );
-
-    final job = buildJob(
-      ncnnParam: usedNcnn ? _ncnnParamPath : null,
-      ncnnBin: usedNcnn ? _ncnnBinPath : null,
-    );
-
-    void report(int done, int total) {
-      if (total <= 0) return;
-      final ratio = (done / total).clamp(0.0, 1.0);
-      _ratio[key] = ratio;
-      _activeProgress = ratio;
-      final percent = (ratio * 100).round();
-      if (percent == _lastReportedPercent) return;
-      final now = DateTime.now();
-      if (now.difference(_lastProgressBump) <
-          const Duration(milliseconds: 150)) {
-        return;
-      }
-      _lastReportedPercent = percent;
-      _lastProgressBump = now;
-      _bump();
-    }
-
-    late AcnetUpscaleResult result;
-    try {
-      result = await _runJob(job, report);
-      if (result.skipped) {
-        if (!_warnedTooLarge &&
-            result.sourceWidth * result.sourceHeight > _maxPixels) {
-          _warnedTooLarge = true;
-          Log.warning(
-            'AcnetUpscaler',
-            'Pages above $_maxPixels pixels are left as-is '
-            '(saw ${result.sourceWidth}x${result.sourceHeight}).',
-          );
-        }
+      // Decoding stays here: `dart:ui` does it natively in ~25 ms, while a
+      // pure-Dart decoder in the worker measured 100 ms+ per page on desktop and
+      // more on a tablet, and that CPU competed with the frames being drawn.
+      // (The worker keeps an `encodedSource` path, but it is not used by default.)
+      final source = await _decode(bytes);
+      if (source == null) {
         _markFailed(key);
         return null;
       }
-    } on AcnetException catch (e) {
-      // A preempted pass is not a failure: the queue puts the page back.
-      if (e.message == AcnetNcnn.abortMessage) rethrow;
+      final usedNcnn = _useNcnn;
+      // Identifies this pass to the native side; the reader later looks the token
+      // up to find the external texture the pass was published into.
+      final token = _allocateToken(key, page: page);
+      AcnetJob buildJob({String? ncnnParam, String? ncnnBin}) => AcnetJob(
+        modelPath: modelPath,
+        rgba: source.rgba,
+        width: source.width,
+        height: source.height,
+        ncnnParamPath: ncnnParam,
+        ncnnBinPath: ncnnBin,
+        pixelBudget: _outputPixelBudget,
+        maxSourcePixels: _maxPixels,
+        token: token,
+      );
+
+      final job = buildJob(
+        ncnnParam: usedNcnn ? _ncnnParamPath : null,
+        ncnnBin: usedNcnn ? _ncnnBinPath : null,
+      );
+
+      // Reserve a writable slot before the native sink starts copying. All
+      // mapped slots are pinned, so the sink cannot overwrite a page that is
+      // still on screen; if no safe victim exists this pass uses the bitmap
+      // path instead of showing another page's texture.
       if (usedNcnn) {
-        // The Vulkan pipeline is the fast path but some drivers reject the
-        // model outright; drop to ONNX Runtime for the rest of the session
-        // instead of failing every page.
-        Log.warning(
-          'AcnetUpscaler',
-          'ncnn/Vulkan failed (${e.message}); falling back to ONNX Runtime.',
-        );
-        _ncnnDisabled = true;
-        final ortJob = buildJob();
-        try {
-          result = await _runJob(ortJob, report);
-          if (result.skipped) {
-            _markFailed(key);
-            return null;
+        await _reserveTextureSlot(key);
+      }
+
+      void report(int done, int total) {
+        if (total <= 0) return;
+        final ratio = (done / total).clamp(0.0, 1.0);
+        _ratio[key] = ratio;
+        _activeProgress = ratio;
+        final percent = (ratio * 100).round();
+        if (percent == _lastReportedPercent) return;
+        final now = DateTime.now();
+        if (now.difference(_lastProgressBump) <
+            const Duration(milliseconds: 150)) {
+          return;
+        }
+        _lastReportedPercent = percent;
+        _lastProgressBump = now;
+        _bump();
+      }
+
+      late AcnetUpscaleResult result;
+      try {
+        result = await _runJob(job, report);
+        if (result.skipped) {
+          if (!_warnedTooLarge &&
+              result.sourceWidth * result.sourceHeight > _maxPixels) {
+            _warnedTooLarge = true;
+            Log.warning(
+              'AcnetUpscaler',
+              'Pages above $_maxPixels pixels are left as-is '
+                  '(saw ${result.sourceWidth}x${result.sourceHeight}).',
+            );
           }
-        } on AcnetException catch (e2) {
-          Log.error('AcnetUpscaler', e2.message);
           _markFailed(key);
           return null;
         }
-      } else {
-        Log.error('AcnetUpscaler', e.message);
-        _markFailed(key);
-        return null;
+      } on AcnetException catch (e) {
+        // A preempted pass is not a failure: the queue puts the page back.
+        if (e.message == AcnetNcnn.abortMessage) rethrow;
+        if (usedNcnn) {
+          // The Vulkan pipeline is the fast path but some drivers reject the
+          // model outright; drop to ONNX Runtime for the rest of the session
+          // instead of failing every page.
+          Log.warning(
+            'AcnetUpscaler',
+            'ncnn/Vulkan failed (${e.message}); falling back to ONNX Runtime.',
+          );
+          _ncnnDisabled = true;
+          final ortJob = buildJob();
+          try {
+            result = await _runJob(ortJob, report);
+            if (result.skipped) {
+              _markFailed(key);
+              return null;
+            }
+          } on AcnetException catch (e2) {
+            Log.error('AcnetUpscaler', e2.message);
+            _markFailed(key);
+            return null;
+          }
+        } else {
+          Log.error('AcnetUpscaler', e.message);
+          _markFailed(key);
+          return null;
+        }
       }
-    }
-    final pixels = AcnetPixels(
-      result.rgba!,
-      result.outputWidth,
-      result.outputHeight,
-    );
-    _rememberPixels(key, pixels);
-    // Persisting is off the critical path: the PNG only has to exist before the
-    // next app launch. Encoding it right when a page finishes put a 14 MB
-    // isolate copy plus a JPEG encode next to the landing swap; eight pages
-    // encoding at once left the raster thread idle ~700 ms during the landing
-    // window. Queue it and write once the reader is idle and no swap is
-    // pending (a burst still forces writes, see _pumpCacheWrites).
-    _pendingCacheWrites.add((file: cacheFile, pixels: pixels));
-    _kickCacheWrites();
-    _done.add(key);
-    _stamps[key] = (_stamps[key] ?? 0) + 1;
-    // Hand the page to the reader right away — waiting for the view to settle
-    // made it show a stale, soft page for a whole scroll. The queue only spaces
-    // out a burst of completions so their image builds do not pile into one
-    // frame (see _queueLandingSwap).
-    // Publish the external texture first: the swap below then only has to
-    // rebuild the entry, and _drainLandingQueue can skip materialising a
-    // ui.Image for a page that is drawn from its texture.
-    unawaited(_publishPageTexture(
-        key, token, pixels.width, pixels.height));
-    _queueLandingSwap(page, key, pixels);
-    _ratio.remove(key);
-    _bump();
-    Log.info(
-      'AcnetUpscaler',
-      'Upscaled ${result.sourceWidth}x${result.sourceHeight} -> '
-      '${result.outputWidth}x${result.outputHeight} in '
-      '${DateTime.now().difference(started).inMilliseconds} ms '
-      '(${pixels.rgba.lengthInBytes ~/ 1024} KB)',
-    );
-    return pixels;
+      final pixels = AcnetPixels(
+        result.rgba!,
+        result.outputWidth,
+        result.outputHeight,
+      );
+      _rememberPixels(key, page, pixels);
+      // Persisting is off the critical path: the PNG only has to exist before the
+      // next app launch. Encoding it right when a page finishes put a 14 MB
+      // isolate copy plus a JPEG encode next to the landing swap; eight pages
+      // encoding at once left the raster thread idle ~700 ms during the landing
+      // window. Queue it and write once the reader is idle and no swap is
+      // pending (a burst still forces writes, see _pumpCacheWrites).
+      _pendingCacheWrites.add((file: cacheFile, pixels: pixels));
+      _kickCacheWrites();
+      _done.add(key);
+      _stamps[key] = (_stamps[key] ?? 0) + 1;
+      // Hand the page to the reader right away — waiting for the view to settle
+      // made it show a stale, soft page for a whole scroll. The queue only spaces
+      // out a burst of completions so their image builds do not pile into one
+      // frame (see _queueLandingSwap).
+      // Publish the external texture first: the swap below then only has to
+      // rebuild the entry, and _drainLandingQueue can skip materialising a
+      // ui.Image for a page that is drawn from its texture.
+      unawaited(_publishPageTexture(key, token, pixels.width, pixels.height));
+      _queueLandingSwap(page, key, pixels);
+      _ratio.remove(key);
+      _bump();
+      Log.info(
+        'AcnetUpscaler',
+        'Upscaled ${result.sourceWidth}x${result.sourceHeight} -> '
+            '${result.outputWidth}x${result.outputHeight} in '
+            '${DateTime.now().difference(started).inMilliseconds} ms '
+            '(${pixels.rgba.lengthInBytes ~/ 1024} KB)',
+      );
+      return pixels;
     } catch (e, s) {
       // A preempted pass must reach the queue so the page can be put back;
       // marking it failed would leave it at the original resolution for good.
@@ -1332,8 +1619,25 @@ class AcnetUpscaler {
         () => _encodeCache(rgba, width, height, withBands),
         debugName: 'acnet-page-encode',
       );
+      // The JPEG already exists for the cache; hand it to the in-memory page
+      // too. The reader's bitmap fallback can then let the engine decode and
+      // upload it on its own threads instead of building a ui.Image from the
+      // raw RGBA on the UI isolate (measured 42~55 ms per page there).
+      pixels.attachEncoded(encoded.full);
       final key = file.uri.pathSegments.last.replaceAll('.png', '');
+      // A fill requested before this file existed was marked missing. Now the
+      // page is on disk, so let the reader ask for a texture again.
+      _cacheTextureMissing.remove(key);
       final dir = file.parent;
+      // A page that landed before its JPEG was ready was left on the soft
+      // original (the landing queue no longer materialises far pages). Now
+      // that the encoded fallback exists, ask the reader to rebuild that page
+      // so it can swap without touching the UI isolate's raw-image path.
+      if (!_pageTextures.containsKey(key) && !pixels.hasImage) {
+        _stamps[key] = (_stamps[key] ?? 0) + 1;
+        upgraded.value = upgraded.value + 1;
+        _bump();
+      }
       for (var i = 0; i < encoded.bands.length; i++) {
         await _writeCache(File('${dir.path}/$key.b$i.jpg'), encoded.bands[i]);
       }
@@ -1350,7 +1654,7 @@ class AcnetUpscaler {
       Log.info(
         'AcnetUpscaler',
         'cached page ${file.uri.pathSegments.last} in '
-        '${DateTime.now().difference(started).inMilliseconds} ms',
+            '${DateTime.now().difference(started).inMilliseconds} ms',
       );
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Could not persist enhanced page: $e');
@@ -1445,6 +1749,11 @@ class AcnetUpscaler {
   /// round trip.
   final Map<String, AcnetPixels> _pixels = <String, AcnetPixels>{};
   final List<String> _pixelOrder = <String>[];
+
+  /// Pages that arrived from the model as raw RGBA. They keep the two-layer
+  /// raw/sharp path for their visible lifetime so a stop always crossfades,
+  /// even after the landing queue has materialised the sharp ui.Image.
+  final Map<String, int> _rawFallbackPages = <String, int>{};
   // Each entry is ~14.8 MB of RGBA. Shrinking this to 3 (tried in 4.3.7) made
   // the reader fall back to decoding the enhanced PNG from disk for pages just
   // outside the window: measured jank right after an upscale went 3.53% -> 7.02%
@@ -1453,17 +1762,18 @@ class AcnetUpscaler {
   static const int _pixelCacheSize = 3;
 
   /// Pixels of an enhanced page, if it is still in memory.
-  AcnetPixels? peekPixels(String diskCacheKey) =>
-      _pixels[_keyOf(diskCacheKey)];
+  AcnetPixels? peekPixels(String diskCacheKey) => _pixels[_keyOf(diskCacheKey)];
 
-  void _rememberPixels(String key, AcnetPixels pixels) {
+  void _rememberPixels(String key, int page, AcnetPixels pixels) {
     if (_pixels.containsKey(key)) {
       _pixelOrder.remove(key);
     } else if (_pixelOrder.length >= _pixelCacheSize) {
       final evicted = _pixelOrder.removeAt(0);
       _pixels.remove(evicted)?.disposeImage();
+      _rawFallbackPages.remove(evicted);
     }
     _pixels[key] = pixels;
+    _rawFallbackPages[key] = page;
     _pixelOrder.add(key);
   }
 
@@ -1491,37 +1801,6 @@ class AcnetUpscaler {
       final worker = await _ensureWorker();
       return worker.upscale(job, onProgress: report);
     }
-  }
-
-
-  /// Pixel budget for the enhanced page, chosen by the reader setting.
-  ///
-  /// Everything above 2.4 MP is texture the panel can barely show (it is 1840 px
-  /// wide) but every extra pixel is decoded and uploaded again each time the
-  /// page scrolls into view, which is what made fast scrolling stutter.
-  int get _pixelBudget {
-    // Only real detail levels are offered: capping the output near the source
-    // resolution throws away most of what the model produced, which defeats
-    // the point of the feature.
-    switch (appdata.settings['readerAcnetQuality']) {
-      case 'balanced':
-        return 3000 * 1000;
-      default:
-        return 3700 * 1000;
-    }
-  }
-
-  /// Width in image pixels beyond which upscaling stops paying off: the reader
-  /// draws pages at most one display wide, so anything larger is carried around
-  /// as texture memory and raster bandwidth only — the thing that makes flinging
-  /// through a chapter stutter.
-  int get _outputWidthCap {
-    final view = ui.PlatformDispatcher.instance.implicitView;
-    final width = view?.physicalSize.width ?? 0;
-    if (width <= 0) return 0;
-    // Exactly the physical width: a 10% margin only added pixels the panel can
-    // never show, and every extra pixel costs decode + upload time.
-    return width.round();
   }
 
   Future<_Rgba?> _decode(Uint8List bytes) async {
@@ -1641,7 +1920,7 @@ class AcnetUpscaler {
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }
-        Log.info('AcnetUpscaler', 'Cache cleared');
+      Log.info('AcnetUpscaler', 'Cache cleared');
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Cache clear failed: $e');
     }
@@ -1730,10 +2009,50 @@ class AcnetPixels {
   ui.Image? _image;
   Future<ui.Image>? _building;
 
-  /// Whether the master image has already been built for this page.
-  bool get hasImage => _image != null;
+  /// JPEG bytes for this page, produced by the cache writer's isolate.
+  ///
+  /// A [ui.Image] handle is bound to the isolate that creates it, so the raw
+  /// RGBA copy cannot simply be moved to a worker. Encoded bytes can: the
+  /// engine decodes them on its IO thread and uploads on the raster thread,
+  /// leaving the UI isolate with only a small handle. This is the fallback
+  /// path for pages without an external texture.
+  Uint8List? _encoded;
+  ui.Image? _encodedImage;
+  Future<ui.Image>? _buildingEncoded;
 
-  Future<ui.Image> image() => _building ??= _buildImage();
+  /// Whether the master image has already been built for this page.
+  bool get hasImage => _image != null || _encodedImage != null;
+
+  /// Whether [image] can take the engine-decoded path.
+  bool get hasEncoded => _encoded != null;
+
+  /// Attaches JPEG bytes produced off the UI isolate (the cache writer).
+  void attachEncoded(Uint8List bytes) {
+    _encoded = bytes;
+  }
+
+  Future<ui.Image> image() {
+    final encoded = _encoded;
+    if (encoded != null) return _buildingEncoded ??= _buildEncoded(encoded);
+    return _building ??= _buildImage();
+  }
+
+  Future<ui.Image> _buildEncoded(Uint8List bytes) async {
+    final sw = Stopwatch()..start();
+    final codec = await ui.instantiateImageCodec(bytes);
+    try {
+      final frame = await codec.getNextFrame();
+      _encodedImage = frame.image;
+      Log.info(
+        'ImgBuild',
+        '${width}x$height encoded total=${sw.elapsedMilliseconds}ms '
+            'bytes=${bytes.lengthInBytes ~/ 1024}KB',
+      );
+      return frame.image;
+    } finally {
+      codec.dispose();
+    }
+  }
 
   Future<ui.Image> _buildImage() async {
     final sw = Stopwatch()..start();
@@ -1774,5 +2093,9 @@ class AcnetPixels {
     _image?.dispose();
     _image = null;
     _building = null;
+    _encodedImage?.dispose();
+    _encodedImage = null;
+    _buildingEncoded = null;
+    _encoded = null;
   }
 }

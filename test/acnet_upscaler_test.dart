@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
@@ -30,6 +31,38 @@ void main() {
     if (tempDir.existsSync()) {
       await tempDir.delete(recursive: true);
     }
+  });
+
+  test('AcnetPixels decodes the attached JPEG instead of raw RGBA', () async {
+    const w = 8;
+    const h = 6;
+    final rgba = Uint8List(w * h * 4);
+    for (var i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 40;
+      rgba[i + 1] = 120;
+      rgba[i + 2] = 200;
+      rgba[i + 3] = 255;
+    }
+    final pixels = AcnetPixels(rgba, w, h);
+    final jpeg = Uint8List.fromList(
+      img.encodeJpg(
+        img.Image.fromBytes(
+          width: w,
+          height: h,
+          bytes: rgba.buffer,
+          numChannels: 4,
+        ),
+        quality: 92,
+      ),
+    );
+    pixels.attachEncoded(jpeg);
+    expect(pixels.hasEncoded, isTrue);
+
+    final image = await pixels.image();
+    expect(image.width, w);
+    expect(image.height, h);
+    expect(pixels.hasImage, isTrue);
+    pixels.disposeImage();
   });
 
   test('upscales a page to 2x and caches the result', () async {    const w = 120;

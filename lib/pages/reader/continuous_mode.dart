@@ -179,6 +179,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// simpleperf profile of the reader).
   List<String> _entryKeyNames = const [];
 
+  /// Entry index by item key, rebuilt with [_entries].
+  ///
+  /// [SliverChildBuilderDelegate] wraps each child key in a salted
+  /// [ValueKey], so the lookup unwraps that first (see [_indexForKey]).
+  Map<GlobalKey, int> _itemIndexByKey = const {};
+
   /// Index into [_entries] that the last frame resolved to. A page is thousands
   /// of pixels tall while the probe moves a few hundred pixels per frame, so
   /// re-probing this entry first almost always answers the next frame without
@@ -209,6 +215,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _entryKeyNames = [
       for (final entry in _entries) '${entry.chapter}:${entry.page}',
     ];
+    _itemIndexByKey = {
+      for (var i = 0; i < _entries.length; i++)
+        _itemKeyFor(_entries[i].chapter, _entries[i].page): i,
+      for (var i = 0; i < _entries.length; i++)
+        if (_entries[i].isSeparator) _itemKeyFor(_entries[i].chapter, 0): i,
+    };
     _lastResolvedIndex = null;
     _lastCacheAroundChapter = -1;
     _lastCacheAroundPage = -1;
@@ -226,9 +238,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           chapter: chapter,
           page: i + 1,
           imageKey: images[i],
-          pairImageKey: merge && i + 1 < images.length
-              ? images[i + 1]
-              : null,
+          pairImageKey: merge && i + 1 < images.length ? images[i + 1] : null,
           pairPage: merge && i + 1 < images.length ? i + 2 : 0,
         ),
     ];
@@ -502,6 +512,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (images == null) {
       return;
     }
+    // The scaffold is rebuilt at most every 120 ms, but texture eviction and
+    // raw-image materialisation use this page number immediately. Waiting for
+    // the coalesced toolbar rebuild left `_currentPage` one or more pages
+    // behind during a fling, so a landing page could evict the page the reader
+    // had already reached. Keep the cheap bookkeeping in step with the scroll
+    // position; the toolbar rebuild stays coalesced.
+    AcnetUpscaler.instance.setCurrentPage(entry.page);
     // Only rebuild the scaffold when the logical location actually changes.
     // The scroll listener fires at sub-frame frequency; calling
     // readerScaffold.update() (a full setState on the toolbar/battery/clock/
@@ -530,13 +547,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// subtree on every page it passes.
   void _scheduleScaffoldUpdate() {
     _scaffoldUpdateTimer?.cancel();
-    _scaffoldUpdateTimer = Timer(
-      const Duration(milliseconds: 120),
-      () {
-        if (!mounted) return;
-        PerfProbe.sync('scaffold', context.readerScaffold.update);
-      },
-    );
+    _scaffoldUpdateTimer = Timer(const Duration(milliseconds: 120), () {
+      if (!mounted) return;
+      PerfProbe.sync('scaffold', context.readerScaffold.update);
+    });
   }
 
   /// Whether the geometry walk is already scheduled for the next frame, so
@@ -770,8 +784,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
         _ensureContinuousChapterLoaded(next);
       }
     }
-    // Near the start -> ensure previous chapter.
-    if (current.page <= edge + 1) {
+    // Near the start -> ensure previous chapter. At the very top of a chapter
+    // the pivot sits at offset 0; loading the previous chapter there makes its
+    // tail part of the reverse sliver, and the cache extent immediately builds
+    // and downloads those pages as preloads. On a cold open that put another
+    // chapter's tail in front of the visible page in the download queue
+    // (measured: 11 preloads waiting, 0 page-priority requests in flight).
+    // Wait until the reader actually moves upward into the reverse sliver.
+    final position = _scrollController.hasClients
+        ? _scrollController.position
+        : null;
+    final movedUp = position != null && position.pixels < -0.5;
+    if (current.page <= edge + 1 && (current.page > 1 || movedUp)) {
       final prev = reader.visibleChapterFrom(current.chapter, -1);
       if (prev != null) {
         _ensureContinuousChapterLoaded(prev);
@@ -1073,7 +1097,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
     });
   }
 
-
   /// The enhanced page as a stack of bands, or null when it has none yet.
   ///
   /// Bands keep every texture small: the page arrives one 256 px slice at a
@@ -1096,12 +1119,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return upscaler.enhancedBandsSync(diskKey);
   }
 
-
   Future<void> _precacheAheadIdle(_ContinuousReaderEntry current) async {
     if (!mounted) return;
-    if (AcnetUpscaler.busy) {
-      // Still inside the scroll-quiet window: try again once it closes, or the
-      // window after a fling would never be prepared at all.
+    if (AcnetUpscaler.activelyScrolling) {
+      // Only an actual movement is a reason to stay off the raster thread.
+      // `busy` also covers [AcnetUpscaler.holdAfterOpen], which parks the model
+      // for 2.5 s after opening a chapter; treating that as busy meant the
+      // first two or three pages were never warmed, so the first fling paid
+      // their texture uploads. The scroll-quiet window after a fling is a good
+      // time to do this work too.
       _scheduleIdlePrecache(current);
       return;
     }
@@ -1123,14 +1149,16 @@ class _ContinuousModeState extends State<_ContinuousMode>
     for (var i = idx + 1; i < _entries.length && decoded < window; i++) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
-      if (!mounted || AcnetUpscaler.busy) return;
+      if (!mounted || AcnetUpscaler.activelyScrolling) return;
       final provider = await _precacheImageEntry(entry, context);
       decoded++;
       // Decoding is only half of what a cold page costs: the texture upload
       // happens on the frame the page is first *drawn*, 24~26 ms of raster work
       // on the tablet. Pay it here, while nothing is moving, instead of in the
       // middle of the next fling. See [ImageTextureWarmer].
-      if (provider == null || !mounted || AcnetUpscaler.busy) continue;
+      if (provider == null || !mounted || AcnetUpscaler.activelyScrolling) {
+        continue;
+      }
       final warmMs = await ImageTextureWarmer.warm(provider);
       if (warmMs != null) {
         Log.info('ReaderWarmup', 'page=${entry.page} upload=${warmMs}ms');
@@ -1155,6 +1183,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
         current.page == _lastCacheAroundPage) {
       return;
     }
+    // The visible page is already downloading; this listener only learns its
+    // header size so its layout height is right before the codec finishes.
+    // The visible page must not start life as a preload. `loadComicImage`
+    // deduplicates streams by cache key, so if this call grabs the slot first
+    // the reader's own provider reuses a preload-priority download and the
+    // visible page waits behind every other preload. Ask for it at page
+    // priority; the provider then reuses that stream.
+    _preDownloadImageEntry(current, context, priority: ImageLoadQueue.page);
     _lastCacheAroundChapter = current.chapter;
     _lastCacheAroundPage = current.page;
     ImageLoadQueue.noteVisible(
@@ -1179,7 +1215,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
       if (_continuousCachedImages.add(
         '${entry.chapter}:${entry.page}:${entry.imageKey}',
       )) {
-        _preDownloadImageEntry(entry, context);
+        _preDownloadImageEntry(
+          entry,
+          context,
+          priority: ImageLoadQueue.priorityFor(
+            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+                '0',
+            entry.page,
+          ),
+        );
       }
       break;
     }
@@ -1195,9 +1239,25 @@ class _ContinuousModeState extends State<_ContinuousMode>
       remaining--;
       final cacheKey = '${entry.chapter}:${entry.page}:${entry.imageKey}';
       if (_continuousCachedImages.add(cacheKey)) {
-        _preDownloadImageEntry(entry, context);
+        _preDownloadImageEntry(
+          entry,
+          context,
+          priority: ImageLoadQueue.priorityFor(
+            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+                '0',
+            entry.page,
+          ),
+        );
       }
     }
+    // At the top of a chapter the previous chapter's last pages are directly
+    // above the viewport, so the old symmetric window downloaded them too.
+    // On a cold open that put another chapter's tail behind the visible page
+    // in the download queue (measured: 25 preloads waiting while page 1 was
+    // still loading). Readers move forward; the previous chapter can be
+    // fetched when the reader actually reaches that edge.
+    final anchor = idx >= 0 && idx < _entries.length ? _entries[idx] : null;
+    if (anchor != null && anchor.isImage && anchor.page <= 2) return;
     remaining = preCacheCount;
     for (var i = idx - 1; i >= 0 && remaining > 0; i--) {
       final entry = _entries[i];
@@ -1205,7 +1265,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
       remaining--;
       final cacheKey = '${entry.chapter}:${entry.page}:${entry.imageKey}';
       if (_continuousCachedImages.add(cacheKey)) {
-        _preDownloadImageEntry(entry, context);
+        _preDownloadImageEntry(
+          entry,
+          context,
+          priority: ImageLoadQueue.priorityFor(
+            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+                '0',
+            entry.page,
+          ),
+        );
       }
     }
   }
@@ -1216,6 +1284,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _lastPrefetchPage = current;
     ImageLoadQueue.noteVisible(reader.eid, current);
     if (current >= 1 && current <= reader.maxPage) {
+      _preDownloadImage(current, context, priority: ImageLoadQueue.page);
       _scheduleIdlePrecache(
         _ContinuousReaderEntry.image(
           chapter: reader.chapter,
@@ -1230,7 +1299,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
     for (int i = current + 1; i <= current + preCacheCount; i++) {
       if (i >= 1 && i <= reader.maxPage && _cachedPages.add(i)) {
-        _preDownloadImage(i, context);
+        _preDownloadImage(
+          i,
+          context,
+          priority: ImageLoadQueue.priorityFor(reader.eid, i),
+        );
       }
     }
   }
@@ -1447,10 +1520,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
   int _entryUpgradeStamp(_ContinuousReaderEntry entry) {
     final key = entry.imageKey;
     if (key == null) return 0;
-    final eid = reader.widget.chapters?.ids.elementAtOrNull(
-          entry.chapter - 1,
-        ) ??
-        '0';
+    final eid =
+        reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
     final diskKey = ImageDownloader.imageCacheKey(
       key,
       reader.type.comicSource?.key,
@@ -1458,8 +1529,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
       eid,
     );
     final upscaler = AcnetUpscaler.instance;
-    return upscaler.upgradeStampFor(diskKey, entry.page) * 2 +
-        (upscaler.textureFor(diskKey) != null ? 1 : 0);
+    // Pack the three independent signals into disjoint bits. The old
+    // `stamp * 2 + texture + 4` collided: (stamp 2, no texture, still) and
+    // (stamp 0, no texture, scrolling) both produced 4, so a page could keep
+    // its old provider across a scroll transition. The low bit is the scroll
+    // state, the next bit is the texture state, and the stamp owns the rest.
+    return upscaler.upgradeStampFor(diskKey, entry.page) * 4 +
+        (upscaler.textureFor(diskKey) != null ? 2 : 0) +
+        // Rebuild the page when a scroll starts or settles, so it can drop
+        // back to the raw scan while moving and take the sharp copy again
+        // once the view is still.
+        (AcnetUpscaler.activelyScrolling ? 1 : 0);
   }
 
   Widget _buildImageEntryBody(_ContinuousReaderEntry entry) {
@@ -1473,8 +1553,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
     Widget imageOf(String key, int page) {
       // Vertical scrolling only: the texture path needs a bounded width to work
       // out the page height from its aspect ratio.
-      final textureSlot = _pageTextureFromKey(key, context, page,
-          chapter: entry.chapter);
+      final textureSlot = _pageTextureFromKey(
+        key,
+        context,
+        page,
+        chapter: entry.chapter,
+      );
       if (textureSlot != null) {
         return PageTextureView(slot: textureSlot);
       }
@@ -1487,7 +1571,19 @@ class _ContinuousModeState extends State<_ContinuousMode>
           fit: BoxFit.contain,
         );
       }
-      return ComicImage(
+      final upscaler = AcnetUpscaler.instance;
+      final eid =
+          reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+      final diskKey = ImageDownloader.imageCacheKey(
+        key,
+        reader.type.comicSource?.key,
+        reader.cid,
+        eid,
+      );
+      Widget bitmap({required bool preferRaw}) => ComicImage(
+        // The image key is what the preloader knows the header size under, and
+        // it survives the raw -> enhanced provider swap unchanged.
+        pageKey: key,
         gaplessPlayback: true,
         // Pages are decoded close to their display size (the provider caps
         // them at the reader width), so the sampler almost never minifies and
@@ -1502,6 +1598,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           context,
           page,
           chapter: entry.chapter,
+          preferRaw: preferRaw,
         ),
         width: width,
         height: height,
@@ -1509,6 +1606,22 @@ class _ContinuousModeState extends State<_ContinuousMode>
         widePageSplit: _widePageSplit,
         onInit: (state) => imageStates.add(state),
         onDispose: (state) => imageStates.remove(state),
+      );
+      if (!upscaler.needsRawWhileScrolling(diskKey, page)) {
+        // Texture/encoded pages are cheap to swap: keep the enhanced copy
+        // visible during a fling instead of making every stop a visual change.
+        return bitmap(preferRaw: false);
+      }
+      final raw = bitmap(preferRaw: true);
+      final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
+      if (sharpStamp == 0) {
+        // The enhanced copy is not admitted yet; there is nothing to fade to.
+        return raw;
+      }
+      return _RawToSharpFade(
+        raw: raw,
+        sharp: bitmap(preferRaw: false),
+        showSharp: !AcnetUpscaler.activelyScrolling,
       );
     }
 
@@ -1574,7 +1687,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // layer for every visible entry. mihon-webdav records the same lesson
     // (ReaderPageImageView: a frame-level background layer left on every page
     // "会让条漫滚动掉帧" on high-DPI tablets because of the extra fill).
-    return KeyedSubtree(key: _itemKeyFor(entry.chapter, entry.page), child: content);
+    return KeyedSubtree(
+      key: _itemKeyFor(entry.chapter, entry.page),
+      child: content,
+    );
   }
 
   /// Applies the reader-wide "图片缩放" factor to a single (non-merged) page.
@@ -1657,6 +1773,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
       ? Axis.vertical
       : Axis.horizontal;
 
+  /// Entry index for a child key, or null when the child is no longer in
+  /// [_entries].
+  ///
+  /// SliverChildBuilderDelegate salts the key it hands back with a
+  /// `ValueKey<Key>`; unwrap that so the lookup still finds the entry's
+  /// GlobalKey after a chapter is prepended or appended.
+  int? _indexForKey(Key key) {
+    final raw = key is ValueKey<Key> ? key.value : key;
+    return _itemIndexByKey[raw];
+  }
+
   bool get _reverse => reader.mode == ReaderMode.continuousRightToLeft;
 
   /// Center-keyed scroll view used by both seamless and single-chapter modes.
@@ -1682,43 +1809,59 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final viewExtent = _axis == Axis.vertical
         ? reader.size.height
         : reader.size.width;
-    final cacheExtent = viewExtent * preCacheCount.clamp(2, 6).toDouble();
+    // mihon-webdav's webtoon viewer binds about two screens of extra layout
+    // space (its RecyclerView cache holds three holders). Four screens kept
+    // several more pages laid out, decoded and uploaded than a fling can reach
+    // before it stops; halving the window keeps the same prefetch distance for
+    // the page about to enter while cutting the offscreen work in half.
+    final cacheExtent =
+        viewExtent * (preCacheCount.clamp(2, 6) * 0.5).toDouble();
     // Page background painted once for the viewport instead of once per page:
     // see the note in [_buildImageEntry].
     return ColoredBox(
       color: reader.readerBackgroundColor,
       child: CustomScrollView(
-      controller: _scrollController,
-      center: _centerKey,
-      scrollDirection: _axis,
-      reverse: _reverse,
-      physics: _physics,
-      scrollBehavior: _scrollBehavior,
-      anchor: 0.0,
-      scrollCacheExtent: ScrollCacheExtent.pixels(cacheExtent),
-      slivers: [
-        // Leading sliver: entries before the pivot, in reverse so element 0 of
-        // the builder is the entry immediately above the pivot.
-        SliverList(
-          key: ValueKey('lead$_pivotGeneration'),
-          delegate: SliverChildBuilderDelegate(
-            (context, i) => _buildEntry(_entries[before - 1 - i]),
-            childCount: before,
-            addAutomaticKeepAlives: false,
-            addSemanticIndexes: false,
+        controller: _scrollController,
+        center: _centerKey,
+        scrollDirection: _axis,
+        reverse: _reverse,
+        physics: _physics,
+        scrollBehavior: _scrollBehavior,
+        anchor: 0.0,
+        scrollCacheExtent: ScrollCacheExtent.pixels(cacheExtent),
+        slivers: [
+          // Leading sliver: entries before the pivot, in reverse so element 0 of
+          // the builder is the entry immediately above the pivot.
+          SliverList(
+            key: ValueKey('lead$_pivotGeneration'),
+            delegate: SliverChildBuilderDelegate(
+              (context, i) => _buildEntry(_entries[before - 1 - i]),
+              childCount: before,
+              findChildIndexCallback: (key) {
+                final index = _indexForKey(key);
+                if (index == null || index >= before) return null;
+                return before - 1 - index;
+              },
+              addAutomaticKeepAlives: false,
+              addSemanticIndexes: false,
+            ),
           ),
-        ),
-        // Trailing sliver (the center): pivot entry and everything after it.
-        SliverList(
-          key: _centerKey,
-          delegate: SliverChildBuilderDelegate(
-            (context, i) => _buildEntry(_entries[before + i]),
-            childCount: afterCount,
-            addAutomaticKeepAlives: false,
-            addSemanticIndexes: false,
+          // Trailing sliver (the center): pivot entry and everything after it.
+          SliverList(
+            key: _centerKey,
+            delegate: SliverChildBuilderDelegate(
+              (context, i) => _buildEntry(_entries[before + i]),
+              childCount: afterCount,
+              findChildIndexCallback: (key) {
+                final index = _indexForKey(key);
+                if (index == null || index < before) return null;
+                return index - before;
+              },
+              addAutomaticKeepAlives: false,
+              addSemanticIndexes: false,
+            ),
           ),
-        ),
-      ],
+        ],
       ),
     );
   }
@@ -2678,6 +2821,42 @@ class _ProgressPainter extends CustomPainter {
         oldDelegate.value != value ||
         oldDelegate.backgroundColor != backgroundColor ||
         oldDelegate.color != color;
+  }
+}
+
+/// Crossfades a visible page from the raw scan to its enhanced copy.
+///
+/// The raw layer stays underneath, so there is no hard pop when the sharper
+/// bitmap becomes available. This path is only used for pages whose enhanced
+/// pixels are still raw RGBA and therefore cannot be swapped during a fling
+/// without a 17~36 ms UI-isolate materialisation.
+class _RawToSharpFade extends StatelessWidget {
+  const _RawToSharpFade({
+    required this.raw,
+    required this.sharp,
+    required this.showSharp,
+  });
+
+  final Widget raw;
+  final Widget sharp;
+  final bool showSharp;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      alignment: Alignment.topCenter,
+      children: [
+        raw,
+        IgnorePointer(
+          child: AnimatedOpacity(
+            opacity: showSharp ? 1 : 0,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+            child: sharp,
+          ),
+        ),
+      ],
+    );
   }
 }
 

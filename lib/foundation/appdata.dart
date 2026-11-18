@@ -369,9 +369,8 @@ class Appdata with Init, ChangeNotifier {
           !touchedForList.contains('comicListDisplayMode')) {
         settings['comicListDisplayMode'] = 'continuous';
       }
-      // Smooth is the default preset now: even the 2.4 MP output costs enough
-      // texture upload to stutter on a 144 Hz tablet, and the extra detail is
-      // barely visible while scrolling. An explicit choice survives.
+      // Sharp keeps the model's full 2x output; balanced only lowers the memory
+      // guard for unusually large pages. An explicit choice survives.
       final touchedForQuality = settings['touchedSettings'];
       if (touchedForQuality is List &&
           !touchedForQuality.contains('readerAcnetQuality')) {
@@ -618,7 +617,7 @@ class Settings with ChangeNotifier {
     // Native tiled surfaces bypass Flutter's image pipeline: Flutter has to
     // upload the whole page bitmap on its first paint, and that upload is the
     // one cost scheduling cannot hide.
-      // Pixel budget for a super-resolved page: standard/balanced/sharp.
+      // Memory guard for a super-resolved page: balanced/sharp.
       'readerAcnetQuality': 'sharp',
       // Banded rendering splits a page into 256 px strips so only the visible
       // ones are decoded. Kept behind a switch while it is measured against the
