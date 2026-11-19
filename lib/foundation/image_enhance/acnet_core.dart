@@ -31,6 +31,15 @@ const int acnetTile = 384;
 /// Context kept around every tile and cropped away afterwards, in input pixels.
 const int acnetPad = 16;
 
+/// Longest input edge handed to the model.
+///
+/// mihon-webdav uses the same 1600 default before its 2x pass
+/// (`realCuganMaxSizeWidth/Height`). A 1200x1885 scan therefore runs as
+/// 1019x1600 and produces 2038x3200 instead of 2400x3770: about 28% fewer
+/// pixels to infer and upload, while still wider than the tablet's 1840px
+/// panel. The resize runs in the worker isolate, not on the UI isolate.
+const int acnetMaxSourceDimension = 1600;
+
 class AcnetJob {
   const AcnetJob({
     required this.modelPath,
@@ -129,15 +138,13 @@ class AcnetException implements Exception {
 /// Opening the session costs about as much as upscaling a small page, so the
 /// worker keeps this alive for the whole reading session.
 class AcnetCore {
-  AcnetCore(
-    this.modelPath, {
-    int? intraOpThreads,
-  }) : _intraOpThreads =
-           intraOpThreads ??
-           // Four threads measured within 1% of eight (the tile loop is
-           // memory-bound), while eight competed with the UI thread for every
-           // core and showed up as dropped frames while scrolling.
-           math.max(1, math.min(4, Platform.numberOfProcessors));
+  AcnetCore(this.modelPath, {int? intraOpThreads})
+    : _intraOpThreads =
+          intraOpThreads ??
+          // Four threads measured within 1% of eight (the tile loop is
+          // memory-bound), while eight competed with the UI thread for every
+          // core and showed up as dropped frames while scrolling.
+          math.max(1, math.min(4, Platform.numberOfProcessors));
 
   final String modelPath;
 
@@ -250,8 +257,7 @@ class AcnetCore {
       final tileIn = Float32List(tile * tile);
       final outTile = tile * scale;
 
-      final totalTiles =
-          ((h + core - 1) ~/ core) * ((w + core - 1) ~/ core);
+      final totalTiles = ((h + core - 1) ~/ core) * ((w + core - 1) ~/ core);
       var doneTiles = 0;
 
       for (var y0 = 0; y0 < h; y0 += core) {
@@ -506,11 +512,7 @@ class _WorkReply {
 
   /// The page needs no work (already large enough, or over the pixel limit).
   factory _WorkReply.skipped(int id, int sourceWidth, int sourceHeight) =>
-      _WorkReply(
-        id,
-        sourceWidth: sourceWidth,
-        sourceHeight: sourceHeight,
-      );
+      _WorkReply(id, sourceWidth: sourceWidth, sourceHeight: sourceHeight);
 
   final int id;
   final TransferableTypedData? rgba;
@@ -599,6 +601,34 @@ void _acnetWorkerMain(SendPort replyTo) {
         replyTo.send(_WorkReply.skipped(message.id, width, height));
         return;
       }
+      // Match mihon-webdav's input cap before the 2x pass. The model is fully
+      // convolutional, so resizing here changes only the amount of work, not
+      // the model or the cache format.
+      final longest = math.max(width, height);
+      if (longest > acnetMaxSourceDimension) {
+        final ratio = acnetMaxSourceDimension / longest;
+        final scaledWidth = (width * ratio).round().clamp(1, width);
+        final scaledHeight = (height * ratio).round().clamp(1, height);
+        final sourceImage = img.Image.fromBytes(
+          width: width,
+          height: height,
+          bytes: rgba.buffer,
+          numChannels: 4,
+        );
+        final resized = img.copyResize(
+          sourceImage,
+          width: scaledWidth,
+          height: scaledHeight,
+          interpolation: img.Interpolation.linear,
+        );
+        Log.info(
+          'AcnetWorker',
+          'prescale ${width}x$height -> ${scaledWidth}x$scaledHeight',
+        );
+        rgba = resized.getBytes(order: img.ChannelOrder.rgba);
+        width = scaledWidth;
+        height = scaledHeight;
+      }
       final doubleWidth = width * 2;
       final doubleHeight = height * 2;
       final doublePixels = doubleWidth * doubleHeight;
@@ -633,7 +663,9 @@ void _acnetWorkerMain(SendPort replyTo) {
             maxOutputWidth: maxOutputWidth,
             token: job.token,
             onProgress: (done, total) {
-              if (total > 0) replyTo.send(_WorkProgress(message.id, done, total));
+              if (total > 0) {
+                replyTo.send(_WorkProgress(message.id, done, total));
+              }
             },
           );
           replyTo.send(
@@ -654,9 +686,7 @@ void _acnetWorkerMain(SendPort replyTo) {
 
       if (core == null || core!.modelPath != job.modelPath) {
         core?.close();
-        core = AcnetCore(
-          job.modelPath,
-        );
+        core = AcnetCore(job.modelPath);
       }
       final active = core!;
       final result = active.upscale(
@@ -763,13 +793,7 @@ Uint8List encodePngRgba(Uint8List rgba, int width, int height) {
 ///
 /// Used only for the memory guard on unusually large pages: normal pages keep
 /// the model output at full 2x, independent of the display width.
-Uint8List _downscaleRgba(
-  Uint8List src,
-  int w,
-  int h,
-  int outW,
-  int outH,
-) {
+Uint8List _downscaleRgba(Uint8List src, int w, int h, int outW, int outH) {
   final out = Uint8List(outW * outH * 4);
   final xRatio = w / outW;
   final yRatio = h / outH;

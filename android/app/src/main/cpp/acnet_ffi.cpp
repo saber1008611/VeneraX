@@ -325,6 +325,10 @@ int venera_acnet_process(const unsigned char* in, int width, int height,
   if (ret == 0 && model_out != out) {
     resize_area_rgba(model_out, model_w, model_h, out, final_w, final_h);
   }
+  // The Dart worker treats -2 as the normal preemption path. Returning -1
+  // made it log "Worker failed" and restart the native worker after every
+  // abort, throwing away the queue and the warmed-up Vulkan state.
+  if (g_abort.load()) return -2;
   return ret;
 }
 

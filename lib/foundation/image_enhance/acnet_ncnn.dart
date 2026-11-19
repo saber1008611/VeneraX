@@ -23,44 +23,42 @@ import 'package:venera/foundation/log.dart';
 /// caller can fall back to ORT.
 class AcnetNcnn {
   AcnetNcnn._(DynamicLibrary lib)
-      : _init = lib.lookupFunction<_InitNative, _InitDart>('venera_acnet_init'),
-        _ready = lib.lookupFunction<_Int0Native, _Int0Dart>('venera_acnet_ready'),
-        _hasPipeline = lib.lookupFunction<_Int0Native, _Int0Dart>(
-          'venera_acnet_has_gpu_pipeline',
-        ),
-        _tilesize = lib.lookupFunction<_Int0Native, _Int0Dart>(
-          'venera_acnet_tilesize',
-        ),
-        _setUiBusy = lib.lookupFunction<_FlagNative, _FlagDart>(
-          'venera_acnet_set_ui_busy',
-        ),
-        _getUiBusy = lib.lookupFunction<_Int0Native, _Int0Dart>(
-          'venera_acnet_get_ui_busy',
-        ),
-        _touch = lib.lookupFunction<_Void0Native, _Void0Dart>(
-          'venera_acnet_touch',
-        ),
-        _setCoolSleepMs = lib.lookupFunction<_FlagNative, _FlagDart>(
-          'venera_acnet_set_cool_sleep_ms',
-        ),
-        _setContinuous = lib.lookupFunction<_FlagNative, _FlagDart>(
-          'venera_acnet_set_continuous',
-        ),
-        _abort = lib.lookupFunction<_FlagNative, _FlagDart>(
-          'venera_acnet_abort',
-        ),
-        _setPageToken = lib.lookupFunction<_LongNative, _LongDart>(
-          'venera_acnet_set_page_token',
-        ),
-        _progress = lib.lookupFunction<_Int0Native, _Int0Dart>(
-          'venera_acnet_progress',
-        ),
-        _process = lib.lookupFunction<_ProcessNative, _ProcessDart>(
-          'venera_acnet_process',
-        ),
-        _destroy = lib.lookupFunction<_Void0Native, _Void0Dart>(
-          'venera_acnet_destroy',
-        );
+    : _init = lib.lookupFunction<_InitNative, _InitDart>('venera_acnet_init'),
+      _ready = lib.lookupFunction<_Int0Native, _Int0Dart>('venera_acnet_ready'),
+      _hasPipeline = lib.lookupFunction<_Int0Native, _Int0Dart>(
+        'venera_acnet_has_gpu_pipeline',
+      ),
+      _tilesize = lib.lookupFunction<_Int0Native, _Int0Dart>(
+        'venera_acnet_tilesize',
+      ),
+      _setUiBusy = lib.lookupFunction<_FlagNative, _FlagDart>(
+        'venera_acnet_set_ui_busy',
+      ),
+      _getUiBusy = lib.lookupFunction<_Int0Native, _Int0Dart>(
+        'venera_acnet_get_ui_busy',
+      ),
+      _touch = lib.lookupFunction<_Void0Native, _Void0Dart>(
+        'venera_acnet_touch',
+      ),
+      _setCoolSleepMs = lib.lookupFunction<_FlagNative, _FlagDart>(
+        'venera_acnet_set_cool_sleep_ms',
+      ),
+      _setContinuous = lib.lookupFunction<_FlagNative, _FlagDart>(
+        'venera_acnet_set_continuous',
+      ),
+      _abort = lib.lookupFunction<_FlagNative, _FlagDart>('venera_acnet_abort'),
+      _setPageToken = lib.lookupFunction<_LongNative, _LongDart>(
+        'venera_acnet_set_page_token',
+      ),
+      _progress = lib.lookupFunction<_Int0Native, _Int0Dart>(
+        'venera_acnet_progress',
+      ),
+      _process = lib.lookupFunction<_ProcessNative, _ProcessDart>(
+        'venera_acnet_process',
+      ),
+      _destroy = lib.lookupFunction<_Void0Native, _Void0Dart>(
+        'venera_acnet_destroy',
+      );
 
   static bool _triedToOpen = false;
   static AcnetNcnn? _instance;
@@ -137,15 +135,13 @@ class AcnetNcnn {
       // precision 1 = FP32. The ACNet weights are tiny so FP16 buys nothing,
       // and Mali/Immortalis renders visible artifacts with it.
       //
-      // Tile edge 96, not 256. Since 4.10.7 inference runs at the source
-      // resolution, so a 1500x2357 page is ~60 tiles at 256 and one fused
-      // batch blocks the GPU for 55~109ms; a scroll that starts mid-page then
-      // waits 8~16 frames (measured: p99 48.6ms, 3.9% drops). At 96 the same
-      // page has ~4x the tiles but each submit is ~10~22ms, which brought the
-      // same scroll to p99 13.9ms / 1.2% drops. The page is only ~20% slower
-      // once cool sleep is scaled down with the batch. The native side still
-      // clamps to its heap budget (ARM 128 / low-end 128~192).
-      final ret = _init(param, bin, 1, 0, 96, continuous ? 1 : 0);
+      // Tile edge 192, matching mihon-webdav. The old 96 was chosen while
+      // inference could keep submitting during a fling; with the reader now
+      // fully parking the native pass on scroll, the smaller tile only added
+      // fixed submit overhead (the source comment measured ~20% slower page
+      // times). The native side still clamps to its heap budget (ARM 128 /
+      // low-end 128~192).
+      final ret = _init(param, bin, 1, 0, 192, continuous ? 1 : 0);
       _initialized = ret == 0;
       _loadedParamPath = _initialized ? paramPath : null;
       if (!_initialized) {
@@ -155,7 +151,7 @@ class AcnetNcnn {
       Log.info(
         'AcnetNcnn',
         'Model ready (tilesize=${_tilesize()}, '
-        'fused=${usesGpuPipeline ? 'yes' : 'no'})',
+            'fused=${usesGpuPipeline ? 'yes' : 'no'})',
       );
       // Give the compositor a slice of the GPU between dispatches. A 96px
       // batch is ~10~20ms, so 3ms keeps roughly the same 15~20% yield that
@@ -247,8 +243,8 @@ class AcnetNcnn {
       );
       if (ret != 0) {
         throw AcnetException(
-        ret == -2 ? abortMessage : 'native pass failed (ret=$ret)',
-      );
+          ret == -2 ? abortMessage : 'native pass failed (ret=$ret)',
+        );
       }
       if (gotWidth.value != outWidth || gotHeight.value != outHeight) {
         throw AcnetException(
@@ -256,7 +252,9 @@ class AcnetNcnn {
           'expected ${outWidth}x$outHeight',
         );
       }
-      final bytes = Uint8List.fromList(output.asTypedList(outWidth * outHeight * 4));
+      final bytes = Uint8List.fromList(
+        output.asTypedList(outWidth * outHeight * 4),
+      );
       onProgress?.call(1, 1);
       return AcnetResult(bytes, outWidth, outHeight);
     } finally {

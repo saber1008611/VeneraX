@@ -891,11 +891,19 @@ int Waifu2x::process_gpu(const ncnn::Mat &packed_input, void *out_pixels,
   // 多块 tile 拖住，UI 更跟手、不卡。
   // SY --> 2026-09-23：改为可调（debug.waifu2x.arm_batch）；见上面 batch_capacity 处。
   int batch_target;
-  if (is_arm_gpu) {
+  const int batch_prop = scroll_yield_prop("debug.waifu2x.batch", 0);
+  if (batch_prop > 0) {
+    // Runtime override for A/B without rebuilding.
+    batch_target = std::min(batch_prop, batch_capacity);
+  } else if (is_arm_gpu) {
     batch_target = arm_batch_prop > 0 ? std::min(arm_batch_prop, batch_capacity)
                                       : 1;
   } else {
-    batch_target = std::min(2, batch_capacity);
+    // The reader fully parks the tile loop while scrolling, so the fixed
+    // submit cost dominates at idle. Starting at the heap-budget maximum cuts
+    // that overhead instead of paying it every two tiles. The adaptive loop can
+    // still shrink the batch if a submit becomes too slow.
+    batch_target = std::min(4, batch_capacity);
   }
   // SY <--
   LOGD("Fused Vulkan scheduling: heap_budget=%uMB batch_capacity=%d "

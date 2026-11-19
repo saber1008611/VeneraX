@@ -35,6 +35,7 @@ class ComicImage extends StatefulWidget {
     int? cacheHeight,
     this.onInit,
     this.onDispose,
+    this.onImageReady,
     this.widePageSplit = WidePageSplit.off,
     this.pageKey,
   }) : image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
@@ -77,6 +78,11 @@ class ComicImage extends StatefulWidget {
 
   final void Function(State<ComicImage> state)? onDispose;
 
+  /// Called once when the first frame of the current provider is ready.
+  /// Used by the layered raw -> enhanced swap to start its fade only after the
+  /// enhanced layer has pixels to show.
+  final VoidCallback? onImageReady;
+
   /// Cuts a landscape page into two stacked halves. Only takes effect with an
   /// unbounded [width], as in the vertical continuous reader.
   final WidePageSplit widePageSplit;
@@ -117,6 +123,7 @@ class ComicImage extends StatefulWidget {
 class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   ImageStream? _imageStream;
   ImageInfo? _imageInfo;
+  bool _readyNotified = false;
   ImageChunkEvent? _loadingProgress;
   bool _isListeningToStream = false;
   late bool _invertColors;
@@ -278,6 +285,15 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
       _frameNumber = _frameNumber == null ? 0 : _frameNumber! + 1;
       _wasSynchronouslyLoaded = _wasSynchronouslyLoaded | synchronousCall;
     });
+    if (!_readyNotified) {
+      _readyNotified = true;
+      final callback = widget.onImageReady;
+      if (callback != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) callback();
+        });
+      }
+    }
   }
 
   void _handleImageChunk(ImageChunkEvent event) {
@@ -302,6 +318,7 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
     if (_imageStream?.key == newStream.key) {
       return;
     }
+    _readyNotified = false;
 
     if (_isListeningToStream) {
       _imageStream!.removeListener(_getListener());

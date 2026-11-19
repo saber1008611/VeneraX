@@ -179,6 +179,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// simpleperf profile of the reader).
   List<String> _entryKeyNames = const [];
 
+  /// Pages whose raw scan has already been shown in this reader session.
+  /// Used to decide whether a later enhancement needs the layered transition
+  /// or can be painted directly on first appearance.
+  final Set<String> _rawShownKeys = <String>{};
+
+  void _noteRawShown(String key) {
+    if (!_rawShownKeys.add(key)) return;
+    if (_rawShownKeys.length > 64) {
+      _rawShownKeys.remove(_rawShownKeys.first);
+    }
+  }
+
   /// Entry index by item key, rebuilt with [_entries].
   ///
   /// [SliverChildBuilderDelegate] wraps each child key in a salted
@@ -1323,6 +1335,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   bool onScaleUpdate([double? scale]) {
+    if (AcnetUpscaler.instance.isEnabled) {
+      AcnetUpscaler.notifyScrollActivity();
+    }
     if (prepareToNextChapter || prepareToPrevChapter) {
       setState(() {
         prepareToPrevChapter = false;
@@ -1551,26 +1566,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
       width = double.infinity;
     }
     Widget imageOf(String key, int page) {
-      // Vertical scrolling only: the texture path needs a bounded width to work
-      // out the page height from its aspect ratio.
-      final textureSlot = _pageTextureFromKey(
-        key,
-        context,
-        page,
-        chapter: entry.chapter,
-      );
-      if (textureSlot != null) {
-        return PageTextureView(slot: textureSlot);
-      }
-      final bands = _enhancedBandsOf(key, page);
-      if (bands != null) {
-        return BandedPage(
-          data: bands,
-          width: width,
-          height: height,
-          fit: BoxFit.contain,
-        );
-      }
       final upscaler = AcnetUpscaler.instance;
       final eid =
           reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
@@ -1580,7 +1575,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
         reader.cid,
         eid,
       );
-      Widget bitmap({required bool preferRaw}) => ComicImage(
+      Widget bitmap({
+        required bool preferRaw,
+        VoidCallback? onImageReady,
+      }) => ComicImage(
         // The image key is what the preloader knows the header size under, and
         // it survives the raw -> enhanced provider swap unchanged.
         pageKey: key,
@@ -1606,22 +1604,59 @@ class _ContinuousModeState extends State<_ContinuousMode>
         widePageSplit: _widePageSplit,
         onInit: (state) => imageStates.add(state),
         onDispose: (state) => imageStates.remove(state),
+        onImageReady: onImageReady,
       );
-      if (!upscaler.needsRawWhileScrolling(diskKey, page)) {
-        // Texture/encoded pages are cheap to swap: keep the enhanced copy
-        // visible during a fling instead of making every stop a visual change.
-        return bitmap(preferRaw: false);
+      final rawShown = _rawShownKeys.contains(key);
+      // Vertical scrolling only: the texture path needs a bounded width to work
+      // out the page height from its aspect ratio.
+      final textureSlot = _pageTextureFromKey(
+        key,
+        context,
+        page,
+        chapter: entry.chapter,
+      );
+      if (textureSlot != null) {
+        final sharp = PageTextureView(slot: textureSlot);
+        if (!rawShown) return sharp;
+        return _LayeredSharpSwap(
+          identity: key,
+          raw: bitmap(preferRaw: true),
+          sharpBuilder: (_) => sharp,
+          initiallyReady: true,
+        );
       }
-      final raw = bitmap(preferRaw: true);
+      final bands = _enhancedBandsOf(key, page);
+      if (bands != null) {
+        final sharp = BandedPage(
+          data: bands,
+          width: width,
+          height: height,
+          fit: BoxFit.contain,
+        );
+        if (!rawShown) return sharp;
+        return _LayeredSharpSwap(
+          identity: key,
+          raw: bitmap(preferRaw: true),
+          sharpBuilder: (_) => sharp,
+          initiallyReady: true,
+        );
+      }
       final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
       if (sharpStamp == 0) {
-        // The enhanced copy is not admitted yet; there is nothing to fade to.
-        return raw;
+        _noteRawShown(key);
+        return bitmap(preferRaw: true);
       }
-      return _RawToSharpFade(
-        raw: raw,
-        sharp: bitmap(preferRaw: false),
-        showSharp: !AcnetUpscaler.activelyScrolling,
+      if (!rawShown) {
+        return bitmap(preferRaw: false);
+      }
+      // mihon-webdav's order: enhanced layer underneath, raw layer on top.
+      // The raw layer fades out only after the enhanced layer reports ready,
+      // so there is never a transparent frame between them.
+      return _LayeredSharpSwap(
+        identity: key,
+        raw: bitmap(preferRaw: true),
+        sharpBuilder: (onReady) =>
+            bitmap(preferRaw: false, onImageReady: onReady),
       );
     }
 
@@ -1883,6 +1918,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
     Widget buildPointerLayer(Widget child) => Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: (event) {
+        if (AcnetUpscaler.instance.isEnabled) {
+          AcnetUpscaler.notifyScrollActivity();
+        }
         _increaseFingers();
         if (fingers > 1 && !disableScroll) {
           setState(() {
@@ -1937,6 +1975,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
         }
       },
       onPointerMove: (event) {
+        if (AcnetUpscaler.instance.isEnabled) {
+          AcnetUpscaler.notifyScrollActivity();
+        }
         Offset value = event.delta;
         if (photoViewController.scale == 1 || fingers != 1) {
           return;
@@ -1975,6 +2016,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
     );
     widget = NotificationListener<ScrollNotification>(
       onNotification: (notification) {
+        if (notification is ScrollStartNotification ||
+            notification is ScrollUpdateNotification ||
+            notification is OverscrollNotification) {
+          if (AcnetUpscaler.instance.isEnabled) {
+            AcnetUpscaler.notifyScrollActivity();
+          }
+        }
         if (_repivoting) return true;
         if (notification is ScrollStartNotification) {
           // A tap during auto scroll should open the menu, not just stop a
@@ -2824,38 +2872,101 @@ class _ProgressPainter extends CustomPainter {
   }
 }
 
-/// Crossfades a visible page from the raw scan to its enhanced copy.
+/// Reveals the enhanced page underneath the raw scan.
 ///
-/// The raw layer stays underneath, so there is no hard pop when the sharper
-/// bitmap becomes available. This path is only used for pages whose enhanced
-/// pixels are still raw RGBA and therefore cannot be swapped during a fling
-/// without a 17~36 ms UI-isolate materialisation.
-class _RawToSharpFade extends StatelessWidget {
-  const _RawToSharpFade({
+/// This follows mihon-webdav's layer order: the enhanced image is the bottom
+/// layer and the raw page stays fully opaque on top until the enhanced image
+/// has actually decoded. Then only the top layer fades out (120ms), so there is
+/// no transparent frame and no second independently-sized image appearing
+/// over the first one.
+class _LayeredSharpSwap extends StatefulWidget {
+  const _LayeredSharpSwap({
+    required this.identity,
     required this.raw,
-    required this.sharp,
-    required this.showSharp,
+    required this.sharpBuilder,
+    this.initiallyReady = false,
   });
 
+  final String identity;
   final Widget raw;
-  final Widget sharp;
-  final bool showSharp;
+
+  /// Built lazily so the enhanced layer can hand us its on-ready callback.
+  final Widget Function(VoidCallback onReady) sharpBuilder;
+
+  /// Texture/band layers are already painted when the widget is built; they
+  /// do not have a decode callback of their own.
+  final bool initiallyReady;
+
+  @override
+  State<_LayeredSharpSwap> createState() => _LayeredSharpSwapState();
+}
+
+class _LayeredSharpSwapState extends State<_LayeredSharpSwap>
+    with SingleTickerProviderStateMixin {
+  static final Set<String> _adoptedIdentities = <String>{};
+
+  late final AnimationController _controller;
+  late final Animation<double> _rawOpacity;
+  bool _sharpReady = false;
+  bool _adopted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _adopted = _adoptedIdentities.contains(widget.identity);
+    if (widget.initiallyReady) {
+      _sharpReady = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _startReveal());
+    }
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 120),
+    );
+    _rawOpacity = Tween<double>(
+      begin: 1,
+      end: 0,
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOut));
+  }
+
+  void _onSharpReady() {
+    if (!mounted) return;
+    _sharpReady = true;
+    _startReveal();
+  }
+
+  void _startReveal() {
+    if (!mounted || _adopted || !_sharpReady || _controller.isAnimating) {
+      return;
+    }
+    _controller.forward(from: _controller.value).whenComplete(() {
+      if (mounted && _sharpReady) {
+        _adoptedIdentities.add(widget.identity);
+        if (_adoptedIdentities.length > 64) {
+          _adoptedIdentities.remove(_adoptedIdentities.first);
+        }
+        setState(() => _adopted = true);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      alignment: Alignment.topCenter,
-      children: [
-        raw,
-        IgnorePointer(
-          child: AnimatedOpacity(
-            opacity: showSharp ? 1 : 0,
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOut,
-            child: sharp,
-          ),
-        ),
-      ],
+    final sharp = widget.sharpBuilder(_onSharpReady);
+    if (_adopted) return sharp;
+    return ClipRect(
+      child: Stack(
+        alignment: Alignment.topCenter,
+        children: [
+          Positioned.fill(child: IgnorePointer(child: sharp)),
+          FadeTransition(opacity: _rawOpacity, child: widget.raw),
+        ],
+      ),
     );
   }
 }

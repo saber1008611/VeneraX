@@ -169,6 +169,14 @@ class AcnetUpscaler {
 
   /// Page index the reader is showing, 0 when unknown.
   int _currentPage = 0;
+  bool _continuous = false;
+
+  /// Continuous (webtoon) readers must never abort the page in flight.
+  ///
+  /// mihon-webdav makes the same choice: a visible-page change does not
+  /// justify throwing away an entire pass, because the page the worker is on
+  /// will be reached again. It only promotes the target page in the queue.
+  void setContinuous(bool value) => _continuous = value;
 
   /// Bumped for each finished page, so the reader can rebuild just that page.
   final ValueNotifier<int> upgraded = ValueNotifier<int>(0);
@@ -198,7 +206,6 @@ class AcnetUpscaler {
     if (page == _currentPage) return;
     _currentTextureKey = null;
     _currentPage = page;
-    _rawFallbackPages.removeWhere((_, p) => (p - page).abs() > 1);
     // The user is reading this page right now, so it may show the enhanced
     // copy. While the view moves the page only becomes current for an instant,
     // so nothing is admitted until the view settles (see [busy]).
@@ -281,7 +288,6 @@ class AcnetUpscaler {
     // Page numbers restart with the chapter, so the pages admitted for the
     // enhanced copy do too.
     _enhancedPages.clear();
-    _rawFallbackPages.clear();
     _sessionProcessed = 0;
     _sessionBatch = 0;
     final active = _activeRequest;
@@ -299,6 +305,7 @@ class AcnetUpscaler {
   /// actually waiting for is queued behind a pass that is working on a page the
   /// reader already scrolled past.
   bool _shouldPreempt(AcnetUpscaleRequest active, int page) {
+    if (_continuous) return false;
     final last = _lastPreempt;
     if (last != null &&
         DateTime.now().difference(last) < const Duration(milliseconds: 1200)) {
@@ -448,27 +455,6 @@ class AcnetUpscaler {
   /// that; anything further away waits for its external texture or for the
   /// cache writer's JPEG (which the engine decodes off the UI thread).
   bool mayMaterializeRaw(int page) => (page - _currentPage).abs() <= 1;
-
-  /// Whether drawing [diskCacheKey] while scrolling would materialise its
-  /// raw RGBA buffer on the UI isolate.
-  ///
-  /// Pages with an external texture never reach this path. A page with a
-  /// ui.Image already built, or with encoded JPEG bytes, can swap immediately:
-  /// the first is a cheap clone and the second is decoded by the engine off the
-  /// UI thread. Only a page whose pixels are still raw RGBA and which is close
-  /// enough to be materialised needs the raw scan during a fling.
-  bool needsRawWhileScrolling(String diskCacheKey, int page) {
-    if (!isEnabled) return false;
-    final key = _keyOf(diskCacheKey);
-    if (_rawFallbackPages[key] != null &&
-        _pixels.containsKey(key) &&
-        mayMaterializeRaw(page)) {
-      return true;
-    }
-    final pixels = _pixels[key];
-    if (pixels == null || pixels.hasEncoded || pixels.hasImage) return false;
-    return mayMaterializeRaw(page);
-  }
 
   /// Serializes slot reservation between the upscale queue and cache fills.
   Future<void> _slotReservation = Future.value();
@@ -908,6 +894,14 @@ class AcnetUpscaler {
   /// copy can come back.
   static const int activeScrollMs = 200;
 
+  /// Re-arming the scroll timers more often than this adds work without
+  /// changing behaviour. mihon-webdav uses 120 ms for the same reason: the
+  /// scroll callback runs every frame, while the 900 ms quiet window only needs
+  /// to be extended a few times per second.
+  static const int scrollNotifyThrottleMs = 120;
+
+  static int _lastScrollNotifyMs = 0;
+
   static bool get activelyScrolling => _activelyScrolling;
 
   /// How long the view must stay still before the upscaler resumes.
@@ -919,10 +913,18 @@ class AcnetUpscaler {
 
   static void notifyScrollActivity() {
     AcnetNcnn.instance?.touch();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rearm =
+        !busy ||
+        _lastScrollNotifyMs == 0 ||
+        now - _lastScrollNotifyMs >= scrollNotifyThrottleMs;
+    _lastScrollNotifyMs = now;
+    if (!rearm) return;
     _scrollIdleTimer?.cancel();
     busy = true;
     _scrollIdleTimer = Timer(const Duration(milliseconds: scrollQuietMs), () {
       _scrollIdleTimer = null;
+      _lastScrollNotifyMs = 0;
       busy = false;
     });
     _activeScrollTimer?.cancel();
@@ -967,6 +969,7 @@ class AcnetUpscaler {
     _scrollIdleTimer = null;
     _activeScrollTimer?.cancel();
     _activeScrollTimer = null;
+    _lastScrollNotifyMs = 0;
     _activelyScrolling = false;
     busy = false;
   }
@@ -1562,7 +1565,7 @@ class AcnetUpscaler {
         result.outputWidth,
         result.outputHeight,
       );
-      _rememberPixels(key, page, pixels);
+      _rememberPixels(key, pixels);
       // Persisting is off the critical path: the PNG only has to exist before the
       // next app launch. Encoding it right when a page finishes put a 14 MB
       // isolate copy plus a JPEG encode next to the landing swap; eight pages
@@ -1750,10 +1753,6 @@ class AcnetUpscaler {
   final Map<String, AcnetPixels> _pixels = <String, AcnetPixels>{};
   final List<String> _pixelOrder = <String>[];
 
-  /// Pages that arrived from the model as raw RGBA. They keep the two-layer
-  /// raw/sharp path for their visible lifetime so a stop always crossfades,
-  /// even after the landing queue has materialised the sharp ui.Image.
-  final Map<String, int> _rawFallbackPages = <String, int>{};
   // Each entry is ~14.8 MB of RGBA. Shrinking this to 3 (tried in 4.3.7) made
   // the reader fall back to decoding the enhanced PNG from disk for pages just
   // outside the window: measured jank right after an upscale went 3.53% -> 7.02%
@@ -1764,16 +1763,14 @@ class AcnetUpscaler {
   /// Pixels of an enhanced page, if it is still in memory.
   AcnetPixels? peekPixels(String diskCacheKey) => _pixels[_keyOf(diskCacheKey)];
 
-  void _rememberPixels(String key, int page, AcnetPixels pixels) {
+  void _rememberPixels(String key, AcnetPixels pixels) {
     if (_pixels.containsKey(key)) {
       _pixelOrder.remove(key);
     } else if (_pixelOrder.length >= _pixelCacheSize) {
       final evicted = _pixelOrder.removeAt(0);
       _pixels.remove(evicted)?.disposeImage();
-      _rawFallbackPages.remove(evicted);
     }
     _pixels[key] = pixels;
-    _rawFallbackPages[key] = page;
     _pixelOrder.add(key);
   }
 

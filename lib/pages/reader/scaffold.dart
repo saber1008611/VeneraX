@@ -221,6 +221,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   Widget build(BuildContext context) {
     AcnetUpscaler.instance.setCurrentPage(context.reader.page);
     AcnetUpscaler.instance.setCurrentChapter(context.reader.eid);
+    AcnetUpscaler.instance.setContinuous(context.reader.mode.isContinuous);
     final isOnChapterCommentsPage = context.reader.isOnChapterCommentsPage;
     return Stack(
       children: [
