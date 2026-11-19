@@ -653,6 +653,10 @@ class _HistoryState extends State<_History> {
   late List<History> history;
   late int count;
 
+  void _onSettingsChanged() {
+    if (mounted) setState(() {});
+  }
+
   void onHistoryChange() {
     if (!HistoryManager().isInitialized) return;
     if (mounted) {
@@ -669,6 +673,7 @@ class _HistoryState extends State<_History> {
     count = HistoryManager().count();
     HistoryManager().addListener(onHistoryChange);
     DataSync().addListener(onHistoryChange);
+    appdata.settings.addListener(_onSettingsChanged);
     super.initState();
   }
 
@@ -676,12 +681,12 @@ class _HistoryState extends State<_History> {
   void dispose() {
     HistoryManager().removeListener(onHistoryChange);
     DataSync().removeListener(onHistoryChange);
+    appdata.settings.removeListener(_onSettingsChanged);
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final tileSize = _homeComicTileSize(context);
     return SliverToBoxAdapter(
       child: _HomeSectionSurface(
         child: Column(
@@ -705,34 +710,49 @@ class _HistoryState extends State<_History> {
               ),
             ),
             if (history.isNotEmpty)
-              SizedBox(
-                height: tileSize.height + 4,
-                child: ListView.builder(
-                  scrollDirection: Axis.horizontal,
-                  itemCount: history.length,
-                  itemBuilder: (context, index) {
-                    final heroID =
-                        'home:history:${history[index].type.value}:${history[index].id}';
-                    return SimpleComicTile(
-                      comic: history[index],
-                      heroID: heroID,
-                      width: tileSize.width,
-                      height: tileSize.height,
-                      onTap: () {
-                        context.to(
-                          () => ComicPage(
-                            id: history[index].id,
-                            sourceKey: history[index].type.sourceKey,
-                            cover: history[index].cover,
-                            title: history[index].title,
-                            heroID: heroID,
-                          ),
-                        );
-                      },
-                    ).paddingHorizontal(8).paddingVertical(2);
-                  },
-                ),
-              ).paddingHorizontal(8).paddingBottom(16),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final delegate = SliverGridDelegateWithComics();
+                  final scale = delegate.scale;
+                  var columns =
+                      delegate.columns ??
+                      (constraints.maxWidth / (192.0 * scale)).ceil();
+                  if (constraints.maxWidth > 0) {
+                    final maxColumns = constraints.maxWidth >= 24
+                        ? constraints.maxWidth ~/ 24
+                        : 1;
+                    columns = columns.clamp(1, maxColumns);
+                  }
+                  columns = columns.clamp(1, 20);
+                  // The home section used to be one horizontal strip. Show
+                  // three more rows now, capped at four rows in total.
+                  const maxRows = 4;
+                  final itemCount = history.length < columns * maxRows
+                      ? history.length
+                      : columns * maxRows;
+                  return GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    gridDelegate: delegate,
+                    itemCount: itemCount,
+                    itemBuilder: (context, index) {
+                      final comic = history[index];
+                      return ComicTile(
+                        comic: comic,
+                        heroID: Object.hash(
+                          comic.type.value,
+                          comic.sourceKey,
+                          comic.id,
+                        ),
+                      );
+                    },
+                  );
+                },
+              ).paddingBottom(16),
             Divider(
               height: 1,
               color: Theme.of(context).colorScheme.outlineVariant,
