@@ -38,6 +38,8 @@ class ComicImage extends StatefulWidget {
     this.onImageReady,
     this.widePageSplit = WidePageSplit.off,
     this.pageKey,
+    this.placeholderAspectRatio = unknownPageAspectRatio,
+    this.deferImageLoading = true,
   }) : image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
        assert(cacheWidth == null || cacheWidth > 0),
        assert(cacheHeight == null || cacheHeight > 0);
@@ -96,6 +98,25 @@ class ComicImage extends StatefulWidget {
   /// this key lets the page keep its height instead of falling back to the
   /// default placeholder.
   final String? pageKey;
+
+  /// Height / width reserved while the page's own size is still unknown.
+  ///
+  /// The fixed 1.5 fallback is only right for a typical portrait scan. A
+  /// landscape page, a wide spread, or a long-strip page changes the row
+  /// height when it decodes, which shifts everything below it and shows up as
+  /// a vertical jump when a slow scroll comes to rest. Continuous mode passes
+  /// the nearest known page ratio from the same chapter here, so the
+  /// placeholder and the decoded page occupy the same height (the same
+  /// reservation mihon-webdav's WebtoonPageHolder makes with knownAspectRatio).
+  final double placeholderAspectRatio;
+
+  /// Whether Flutter may postpone this image while the view scrolls fast.
+  ///
+  /// The default is right for pages far outside the viewport: decoding them
+  /// mid-fling would only compete for the frame budget. Pages around the one
+  /// on screen must keep loading even while moving, otherwise they arrive as
+  /// blank placeholders and pop in after the scroll stops.
+  final bool deferImageLoading;
 
   static void clear() => _ComicImageState.clear();
 
@@ -244,10 +265,12 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   }
 
   void _resolveImage() {
-    final ScrollAwareImageProvider provider = ScrollAwareImageProvider<Object>(
-      context: _scrollAwareContext,
-      imageProvider: widget.image,
-    );
+    final ImageProvider provider = widget.deferImageLoading
+        ? ScrollAwareImageProvider<Object>(
+            context: _scrollAwareContext,
+            imageProvider: widget.image,
+          )
+        : widget.image;
     final ImageStream newStream = provider.resolve(
       createLocalImageConfiguration(
         context,
@@ -515,10 +538,10 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
         } else {
           if (width == double.infinity) {
             width = constrains.maxWidth;
-            height = width * ComicImage.unknownPageAspectRatio;
+            height = width * widget.placeholderAspectRatio;
           } else if (height == double.infinity) {
             height = constrains.maxHeight;
-            width = height / ComicImage.unknownPageAspectRatio;
+            width = height / widget.placeholderAspectRatio;
           }
         }
 

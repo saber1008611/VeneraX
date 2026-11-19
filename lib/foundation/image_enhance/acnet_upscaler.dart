@@ -169,14 +169,13 @@ class AcnetUpscaler {
 
   /// Page index the reader is showing, 0 when unknown.
   int _currentPage = 0;
-  bool _continuous = false;
 
   /// Continuous (webtoon) readers must never abort the page in flight.
   ///
   /// mihon-webdav makes the same choice: a visible-page change does not
   /// justify throwing away an entire pass, because the page the worker is on
   /// will be reached again. It only promotes the target page in the queue.
-  void setContinuous(bool value) => _continuous = value;
+  void setContinuous(bool value) => AcnetNcnn.instance?.setContinuous(value);
 
   /// Bumped for each finished page, so the reader can rebuild just that page.
   final ValueNotifier<int> upgraded = ValueNotifier<int>(0);
@@ -304,8 +303,12 @@ class AcnetUpscaler {
   /// scrolling, so this has to stay rare: only when a page the reader is
   /// actually waiting for is queued behind a pass that is working on a page the
   /// reader already scrolled past.
+  ///
+  /// Continuous mode used to opt out entirely, but that let a stale page keep
+  /// the GPU for its full 1.3 s pass while the user was already dragging. The
+  /// native abort now returns -2 and the worker treats it as a normal stop, so
+  /// the same 1.2 s cooldown is safe here too.
   bool _shouldPreempt(AcnetUpscaleRequest active, int page) {
-    if (_continuous) return false;
     final last = _lastPreempt;
     if (last != null &&
         DateTime.now().difference(last) < const Duration(milliseconds: 1200)) {
@@ -453,8 +456,12 @@ class AcnetUpscaler {
   /// Building a [ui.Image] from the model's RGBA costs 33~48 ms on the UI
   /// isolate. Only the page on screen and its immediate neighbours are worth
   /// that; anything further away waits for its external texture or for the
-  /// cache writer's JPEG (which the engine decodes off the UI thread).
-  bool mayMaterializeRaw(int page) => (page - _currentPage).abs() <= 1;
+  /// cache writer's JPEG (which the engine decodes off the UI thread). It is
+  /// also never worth doing while the view is moving: copying 12~15 MB on the
+  /// UI isolate is exactly the 15~36 ms stall that shows up when pages fly
+  /// past during a fast scroll. While moving, pages use the encoded JPEG
+  /// (engine decode) or the soft original instead.
+  bool mayMaterializeRaw(int page) => !busy && (page - _currentPage).abs() <= 1;
 
   /// Serializes slot reservation between the upscale queue and cache fills.
   Future<void> _slotReservation = Future.value();
@@ -636,6 +643,12 @@ class AcnetUpscaler {
     int page = 0,
   }) {
     if (!isEnabled || !PageTextureSlots.isAvailable) return;
+    // Do not swap a page from its bitmap to an external texture while the view
+    // is moving. The fill completes asynchronously and calls _bump(), which
+    // rebuilds the page; starting one mid-drag makes images visibly change
+    // representation under the user's finger. Pages ask again on the rebuild
+    // that follows the scroll settling.
+    if (busy) return;
     final key = _keyOf(diskCacheKey);
     if (_pageTextures.containsKey(key)) return;
     // A page whose PNG has not been written yet (still upscaling, or a page
@@ -658,7 +671,7 @@ class AcnetUpscaler {
     // writes the AHardwareBuffer natively, so it does not touch the raster
     // thread. Only a foreground task that needs the CPU (opening a chapter,
     // fetching a list) still holds it back.
-    while (_foregroundPauses > 0) {
+    while (busy || _foregroundPauses > 0) {
       await Future<void>.delayed(const Duration(milliseconds: 150));
       if (!_cacheTextureWant.contains(key)) return;
     }
@@ -883,16 +896,13 @@ class AcnetUpscaler {
 
   static Timer? _scrollIdleTimer;
 
-  static Timer? _activeScrollTimer;
   static bool _activelyScrolling = false;
+  static bool _scrollDragging = false;
+  static double _scrollVelocity = 0;
 
-  /// Whether the view moved within the last [activeScrollMs].
-  ///
-  /// Deliberately shorter than [scrollQuietMs]: inference stays parked for
-  /// 1.5 s after the last movement, but the reader only needs the cheap raw
-  /// scan while the view is actually moving. Once it is still, the enhanced
-  /// copy can come back.
-  static const int activeScrollMs = 200;
+  /// Below this speed the view is coasting to a stop, so the sharp copy can
+  /// start rebuilding before the motion ends instead of popping in afterwards.
+  static const double scrollSlowVelocity = 500;
 
   /// Re-arming the scroll timers more often than this adds work without
   /// changing behaviour. mihon-webdav uses 120 ms for the same reason: the
@@ -903,6 +913,26 @@ class AcnetUpscaler {
   static int _lastScrollNotifyMs = 0;
 
   static bool get activelyScrolling => _activelyScrolling;
+
+  /// Tracks whether a finger is on the screen. A drag keeps the raw scan even
+  /// when its instantaneous velocity is zero at a direction change.
+  static void noteScrollDragging(bool dragging) {
+    _scrollDragging = dragging;
+    if (dragging) _refreshActiveScroll();
+  }
+
+  /// Tracks the scroll velocity of the current activity (fling/ballistic).
+  static void noteScrollVelocity(double velocity) {
+    _scrollVelocity = velocity.isFinite ? velocity.abs() : 0;
+    _refreshActiveScroll();
+  }
+
+  static void _refreshActiveScroll() {
+    final moving = _scrollDragging || _scrollVelocity > scrollSlowVelocity;
+    if (moving == _activelyScrolling) return;
+    _activelyScrolling = moving;
+    instance.upgraded.value = instance.upgraded.value + 1;
+  }
 
   /// How long the view must stay still before the upscaler resumes.
   ///
@@ -918,8 +948,12 @@ class AcnetUpscaler {
         !busy ||
         _lastScrollNotifyMs == 0 ||
         now - _lastScrollNotifyMs >= scrollNotifyThrottleMs;
-    _lastScrollNotifyMs = now;
     if (!rearm) return;
+    // Record the last *re-arm*, not the last call. Scroll callbacks arrive on
+    // every frame (~8 ms apart); updating this before the early return made
+    // the 120 ms throttle unreachable, so the 900 ms idle timer was never
+    // reset and fired in the middle of a continuous drag.
+    _lastScrollNotifyMs = now;
     _scrollIdleTimer?.cancel();
     busy = true;
     _scrollIdleTimer = Timer(const Duration(milliseconds: scrollQuietMs), () {
@@ -927,25 +961,6 @@ class AcnetUpscaler {
       _lastScrollNotifyMs = 0;
       busy = false;
     });
-    _activeScrollTimer?.cancel();
-    if (!_activelyScrolling) {
-      _activelyScrolling = true;
-      // Pages built ahead of the viewport chose their provider while the view
-      // was still; rebuild them now so pages without a warm texture drop to
-      // the raw scan instead of uploading a full enhanced bitmap mid-fling.
-      instance.upgraded.value = instance.upgraded.value + 1;
-    }
-    _activeScrollTimer = Timer(
-      const Duration(milliseconds: activeScrollMs),
-      () {
-        _activeScrollTimer = null;
-        if (!_activelyScrolling) return;
-        _activelyScrolling = false;
-        // Pages drawn from the raw scan while the view was moving can take
-        // their sharp copy back now.
-        instance.upgraded.value = instance.upgraded.value + 1;
-      },
-    );
   }
 
   /// Holds the GPU for a moment right after a chapter is opened.
@@ -967,9 +982,9 @@ class AcnetUpscaler {
   static void resumeAfterScroll() {
     _scrollIdleTimer?.cancel();
     _scrollIdleTimer = null;
-    _activeScrollTimer?.cancel();
-    _activeScrollTimer = null;
     _lastScrollNotifyMs = 0;
+    _scrollDragging = false;
+    _scrollVelocity = 0;
     _activelyScrolling = false;
     busy = false;
   }

@@ -23,6 +23,23 @@ List<String> _explorePages() =>
         .whereType<String>()
         .toList();
 
+String _defaultLibraryName(List<String> directories) {
+  if (directories.isEmpty) return '';
+  var path = directories.first;
+  while (path.length > 1 && path.endsWith('/')) {
+    path = path.substring(0, path.length - 1);
+  }
+  final index = path.lastIndexOf('/');
+  final name = index >= 0 ? path.substring(index + 1) : path;
+  return name.trim().isEmpty ? 'Cloud Library' : name.trim();
+}
+
+void _showEditorMessage(BuildContext context, String message) {
+  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+    SnackBar(content: Text(message)),
+  );
+}
+
 void _updatePageVisibility(RemoteLibrary library, RemoteLibrary? previous) {
   final pages = _explorePages();
   if (previous == null) {
@@ -57,7 +74,8 @@ Future<void> showRemoteLibraryEditor(
   RemoteLibrary? initial,
   String? initialAccountId,
 }) async {
-  var name = initial?.name ?? '';
+  final nameController = TextEditingController(text: initial?.name ?? '');
+  var nameEdited = nameController.text.trim().isNotEmpty;
   final existingAccount = initial == null
       ? null
       : _storage.account(initial.accountId);
@@ -82,8 +100,8 @@ Future<void> showRemoteLibraryEditor(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
-                initialValue: name,
-                onChanged: (value) => name = value,
+                controller: nameController,
+                onChanged: (_) => nameEdited = true,
                 decoration: InputDecoration(labelText: 'Name'.tl),
               ),
               RemoteLocationFields(
@@ -94,6 +112,13 @@ Future<void> showRemoteLibraryEditor(
                 onChanged: (value, selected) => setDialogState(() {
                   account = value;
                   directories = selected;
+                  if (!nameEdited && selected.isNotEmpty) {
+                    final suggestion = _defaultLibraryName(selected);
+                    nameController.text = suggestion;
+                    nameController.selection = TextSelection.collapsed(
+                      offset: suggestion.length,
+                    );
+                  }
                 }),
               ),
               SwitchListTile(
@@ -135,8 +160,29 @@ Future<void> showRemoteLibraryEditor(
           ),
           FilledButton(
             onPressed: () {
-              final trimmed = name.trim();
-              if (trimmed.isEmpty || directories.isEmpty || account == null) {
+              var trimmed = nameController.text.trim();
+              if (trimmed.isEmpty) {
+                trimmed = _defaultLibraryName(directories);
+                if (trimmed.isNotEmpty) {
+                  nameController.text = trimmed;
+                }
+              }
+              if (trimmed.isEmpty) {
+                _showEditorMessage(
+                  context,
+                  'Enter a library name or select a folder'.tl,
+                );
+                return;
+              }
+              if (directories.isEmpty) {
+                _showEditorMessage(context, 'Select at least one folder'.tl);
+                return;
+              }
+              if (account == null) {
+                _showEditorMessage(
+                  context,
+                  'Select a cloud storage account'.tl,
+                );
                 return;
               }
               final library = initial == null
@@ -162,6 +208,7 @@ Future<void> showRemoteLibraryEditor(
       ),
     ),
   );
+  nameController.dispose();
   if (result == null) return;
   _updatePageVisibility(result, initial);
   await _storage.saveLibrary(result);

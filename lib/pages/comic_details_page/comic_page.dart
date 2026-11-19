@@ -409,30 +409,38 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               child: const Icon(Icons.arrow_upward),
             )
           : null,
-      body: RefreshIndicator(
-        onRefresh: _refreshComicDetails,
-        child: SmoothCustomScrollView(
-          controller: scrollController,
-          physics: App.isDesktop ? null : const AlwaysScrollableScrollPhysics(),
-          // The SliverAppbar scrolls with the content, so inset the thumb by the
-          // top bar height to clear it.
-          scrollbarTopPadding: context.padding.top + 56,
-          slivers: [
-            ...buildTitle(horizontalInset),
-            inset(buildActions()),
-            inset(buildRelatedSources()),
-            inset(buildDescription()),
-            inset(buildChapters()),
-            inset(buildComments()),
-            inset(buildThumbnails()),
-            inset(buildRecommend()),
-            SliverPadding(
-              padding: EdgeInsets.only(
-                bottom: context.padding.bottom + 80,
-              ), // Add additional padding for FAB
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned.fill(child: _buildFullScreenBackground()),
+          RefreshIndicator(
+            onRefresh: _refreshComicDetails,
+            child: SmoothCustomScrollView(
+              controller: scrollController,
+              physics: App.isDesktop
+                  ? null
+                  : const AlwaysScrollableScrollPhysics(),
+              // The SliverAppbar scrolls with the content, so inset the thumb by
+              // the top bar height to clear it.
+              scrollbarTopPadding: context.padding.top + 56,
+              slivers: [
+                ...buildTitle(horizontalInset),
+                inset(buildActions()),
+                inset(buildRelatedSources()),
+                inset(buildDescription()),
+                inset(buildChapters()),
+                inset(buildComments()),
+                inset(buildThumbnails()),
+                inset(buildRecommend()),
+                SliverPadding(
+                  padding: EdgeInsets.only(
+                    bottom: context.padding.bottom + 80,
+                  ), // Add additional padding for FAB
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -893,56 +901,178 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       ],
     );
 
-    yield SliverPadding(
-      padding: EdgeInsets.fromLTRB(horizontalInset, 12, horizontalInset, 0),
-      sliver: SliverLazyToBoxAdapter(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isWide = constraints.maxWidth >= _comicDetailsWideBreakpoint;
-            // 宽屏/大分辨率下封面缩小 10%（180 → 162）。
-            final coverWidth = isWide
-                ? 162.0
-                : constraints.maxWidth < 400
-                ? 96.0
-                : 112.0;
-            final coverHeight = coverWidth / 0.72;
-            final cover = _buildDetailsCover(coverWidth);
-            final summary = _buildComicSummary(isWide);
-            // 宽屏时把阅读按钮的高度对齐封面高度，多按钮竖排时均分该高度。
-            final readingActions = _buildReadingActions(
-              isWide: isWide,
-              maxHeight: coverHeight,
-            );
+    yield SliverToBoxAdapter(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isWide = constraints.maxWidth >= _comicDetailsWideBreakpoint;
+          // 低于这个宽度时仍用原来的紧凑布局；否则封面占屏幕一半，
+          // 右侧信息在上、阅读按钮贴封面底边右下角。
+          final useSideBySide = constraints.maxWidth >= 600;
+          final coverWidth = useSideBySide
+              ? constraints.maxWidth * 0.5
+              : constraints.maxWidth < 400
+              ? 96.0
+              : 112.0;
+          final coverHeight = coverWidth / 0.72;
+          final cover = _buildDetailsCover(coverWidth);
+          final summary = _buildComicSummary(isWide);
 
-            return isWide
-                ? Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      cover,
-                      const SizedBox(width: 24),
-                      Expanded(child: summary),
-                      const SizedBox(width: 24),
-                      SizedBox(width: 220, child: readingActions),
-                    ],
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          cover,
-                          const SizedBox(width: 16),
-                          Expanded(child: summary),
-                        ],
-                      ),
-                      const SizedBox(height: 18),
-                      readingActions,
-                    ],
-                  );
-          },
-        ),
+          final Widget content;
+          if (useSideBySide) {
+            content = Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                cover,
+                const SizedBox(width: 16),
+                Expanded(
+                  child: SizedBox(
+                    height: coverHeight,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: SingleChildScrollView(
+                            primary: false,
+                            physics: const ClampingScrollPhysics(),
+                            child: summary,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _buildBottomReadingActions(),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            );
+          } else {
+            content = Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    cover,
+                    const SizedBox(width: 16),
+                    Expanded(child: summary),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                _buildReadingActions(),
+              ],
+            );
+          }
+
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              horizontalInset,
+              14,
+              horizontalInset,
+              16,
+            ),
+            child: content,
+          );
+        },
       ),
+    );
+  }
+
+  Widget _buildFullScreenBackground() {
+    final scheme = Theme.of(context).colorScheme;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Image(
+          key: ValueKey('details-cover-page-background-$_coverRefreshVersion'),
+          image: comicDetailCoverProvider(
+            sourceKey: comic.sourceKey,
+            id: comic.id,
+            cover: _coverUrl,
+            localComic: _localComic,
+          ),
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (context, error, stackTrace) =>
+              ColoredBox(color: scheme.surface),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                scheme.surface.withValues(alpha: 0.52),
+                scheme.surface.withValues(alpha: 0.72),
+              ],
+            ),
+          ),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Colors.white.withValues(alpha: 0.06), Colors.transparent],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBottomReadingActions() {
+    const buttonHeight = 52.0;
+    final buttonShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(14),
+    );
+    const textStyle = TextStyle(fontSize: 16, fontWeight: FontWeight.w600);
+    final filledStyle = FilledButton.styleFrom(
+      shape: buttonShape,
+      textStyle: textStyle,
+      iconSize: 24,
+    );
+    final outlinedStyle = OutlinedButton.styleFrom(
+      shape: buttonShape,
+      textStyle: textStyle,
+      iconSize: 24,
+    );
+    final hasHistory =
+        history != null && (history!.ep > 0 || history!.page > 0);
+    if (!hasHistory) {
+      return SizedBox(
+        height: buttonHeight,
+        child: FilledButton.icon(
+          onPressed: read,
+          style: filledStyle,
+          icon: const Icon(Icons.play_arrow_rounded),
+          label: Text("Read".tl),
+        ),
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: buttonHeight,
+          child: OutlinedButton.icon(
+            onPressed: read,
+            style: outlinedStyle,
+            icon: const Icon(Icons.restart_alt_rounded),
+            label: Text("Start".tl),
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: buttonHeight,
+          child: FilledButton.icon(
+            onPressed: continueRead,
+            style: filledStyle,
+            icon: const Icon(Icons.menu_book_rounded),
+            label: Text("Continue".tl),
+          ),
+        ),
+      ],
     );
   }
 

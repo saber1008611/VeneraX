@@ -184,6 +184,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// or can be painted directly on first appearance.
   final Set<String> _rawShownKeys = <String>{};
 
+  /// Placeholder height/width chosen for an undecoded page from its chapter's
+  /// already-known page sizes, keyed by image URL.
+  final Map<String, double> _placeholderAspectRatios = <String, double>{};
+
   void _noteRawShown(String key) {
     if (!_rawShownKeys.add(key)) return;
     if (_rawShownKeys.length > 64) {
@@ -569,11 +573,28 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// rapid scroll ticks coalesce into one resolution per frame.
   bool _positionResolveScheduled = false;
 
+  double? _lastScrollPixels;
+  int? _lastScrollAtUs;
+
   /// The chapter comments, not an image, hold the reading line. The page the
   /// reader is on is then the chapter's last.
   bool _readingComments = false;
 
   void onScroll() {
+    if (_scrollController.hasClients) {
+      final now = DateTime.now().microsecondsSinceEpoch;
+      final pixels = _scrollController.position.pixels;
+      final lastPixels = _lastScrollPixels;
+      final lastAt = _lastScrollAtUs;
+      _lastScrollPixels = pixels;
+      _lastScrollAtUs = now;
+      if (lastPixels != null && lastAt != null) {
+        final dt = (now - lastAt) / 1000000.0;
+        if (dt > 0.001 && dt < 0.1) {
+          AcnetUpscaler.noteScrollVelocity((pixels - lastPixels) / dt);
+        }
+      }
+    }
     AcnetUpscaler.notifyScrollActivity();
     // Swipe-past-edge to change chapter only applies in non-seamless mode.
     if (!seamlessChapterReading) {
@@ -1336,6 +1357,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   bool onScaleUpdate([double? scale]) {
     if (AcnetUpscaler.instance.isEnabled) {
+      AcnetUpscaler.noteScrollDragging(true);
       AcnetUpscaler.notifyScrollActivity();
     }
     if (prepareToNextChapter || prepareToPrevChapter) {
@@ -1557,6 +1579,56 @@ class _ContinuousModeState extends State<_ContinuousMode>
         (AcnetUpscaler.activelyScrolling ? 1 : 0);
   }
 
+  /// Reserves the height an undecoded page will eventually occupy.
+  ///
+  /// A fixed 1.5 ratio is only correct for a typical portrait scan. Landscape
+  /// spreads and long-strip pages would otherwise change the sliver's row
+  /// height on decode and shift the content under a slow scroll. Use a nearby
+  /// known page first, then the chapter's median known ratio; this mirrors the
+  /// `knownAspectRatio` reservation in mihon-webdav's WebtoonPageHolder.
+  double _placeholderAspectRatioFor(int chapter, int page, String key) {
+    final cached = _placeholderAspectRatios[key];
+    if (cached != null) return cached;
+    final images = _continuousChapterImages[chapter];
+    if (images == null || images.isEmpty) {
+      return ComicImage.unknownPageAspectRatio;
+    }
+    final index = (page - 1).clamp(0, images.length - 1);
+    double? nearby;
+    for (
+      var distance = 1;
+      distance < images.length && nearby == null;
+      distance++
+    ) {
+      for (final candidate in [index - distance, index + distance]) {
+        if (candidate < 0 || candidate >= images.length) continue;
+        final size = ComicImage.knownPageSize(images[candidate]);
+        if (size == null || size.width <= 0 || size.height <= 0) continue;
+        final ratio = size.height / size.width;
+        if (ratio.isFinite && ratio >= 0.2 && ratio <= 12) {
+          nearby = ratio;
+          break;
+        }
+      }
+    }
+    if (nearby != null) {
+      _placeholderAspectRatios[key] = nearby;
+      return nearby;
+    }
+    final known = <double>[];
+    for (final image in images) {
+      final size = ComicImage.knownPageSize(image);
+      if (size == null || size.width <= 0 || size.height <= 0) continue;
+      final ratio = size.height / size.width;
+      if (ratio.isFinite && ratio >= 0.2 && ratio <= 12) known.add(ratio);
+    }
+    if (known.isEmpty) return ComicImage.unknownPageAspectRatio;
+    known.sort();
+    final ratio = known[known.length ~/ 2];
+    _placeholderAspectRatios[key] = ratio;
+    return ratio;
+  }
+
   Widget _buildImageEntryBody(_ContinuousReaderEntry entry) {
     double? width, height;
     if (reader.mode == ReaderMode.continuousLeftToRight ||
@@ -1601,12 +1673,33 @@ class _ContinuousModeState extends State<_ContinuousMode>
         width: width,
         height: height,
         fit: BoxFit.contain,
+        placeholderAspectRatio: _placeholderAspectRatioFor(
+          entry.chapter,
+          page,
+          key,
+        ),
+        // The sliver's cacheExtent already bounds how many pages are built, so
+        // let every one of them start loading immediately. Flutter's
+        // ScrollAwareImageProvider would otherwise postpone the page that is
+        // about to enter until the drag slows down, and it arrives as a blank
+        // placeholder that pops in afterwards.
+        deferImageLoading: false,
         widePageSplit: _widePageSplit,
         onInit: (state) => imageStates.add(state),
         onDispose: (state) => imageStates.remove(state),
         onImageReady: onImageReady,
       );
       final rawShown = _rawShownKeys.contains(key);
+      // While the view is moving, every page draws its raw scan through the
+      // normal image layer. External textures are composited through a
+      // separate surface path; mixing them with bitmaps during a drag makes
+      // the page content appear to move in steps even though the scroll offset
+      // is perfectly smooth. Textures and enhanced bitmaps come back in the
+      // rebuild that follows the scroll settling.
+      if (AcnetUpscaler.activelyScrolling) {
+        _noteRawShown(key);
+        return bitmap(preferRaw: true);
+      }
       // Vertical scrolling only: the texture path needs a bounded width to work
       // out the page height from its aspect ratio.
       final textureSlot = _pageTextureFromKey(
@@ -1845,12 +1938,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
         ? reader.size.height
         : reader.size.width;
     // mihon-webdav's webtoon viewer binds about two screens of extra layout
-    // space (its RecyclerView cache holds three holders). Four screens kept
-    // several more pages laid out, decoded and uploaded than a fling can reach
-    // before it stops; halving the window keeps the same prefetch distance for
-    // the page about to enter while cutting the offscreen work in half.
-    final cacheExtent =
-        viewExtent * (preCacheCount.clamp(2, 6) * 0.5).toDouble();
+    // space (its RecyclerView cache holds three holders), but a comic page is
+    // often 1.4 screens tall, so two screens barely covers the page about to
+    // enter. At a fast drag the next page then starts decoding on the frame it
+    // becomes visible. Keep the user's full preload window (default four
+    // screens) so the page after next is already decoded before it arrives.
+    final cacheExtent = viewExtent * preCacheCount.clamp(2, 6).toDouble();
     // Page background painted once for the viewport instead of once per page:
     // see the note in [_buildImageEntry].
     return ColoredBox(
@@ -1919,6 +2012,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       behavior: HitTestBehavior.translucent,
       onPointerDown: (event) {
         if (AcnetUpscaler.instance.isEnabled) {
+          AcnetUpscaler.noteScrollDragging(true);
           AcnetUpscaler.notifyScrollActivity();
         }
         _increaseFingers();
@@ -1938,6 +2032,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         }
       },
       onPointerUp: (event) {
+        AcnetUpscaler.noteScrollDragging(false);
         _decreaseFingers();
         if (fingers <= 1 && disableScroll) {
           setState(() {
@@ -1958,6 +2053,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         }
       },
       onPointerCancel: (event) {
+        AcnetUpscaler.noteScrollDragging(false);
         _decreaseFingers();
         if (fingers <= 1 && disableScroll) {
           setState(() {
@@ -1976,6 +2072,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       },
       onPointerMove: (event) {
         if (AcnetUpscaler.instance.isEnabled) {
+          AcnetUpscaler.noteScrollDragging(true);
           AcnetUpscaler.notifyScrollActivity();
         }
         Offset value = event.delta;
@@ -2032,6 +2129,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
             _cancelProgrammaticPageTurn();
           }
         } else if (notification is ScrollEndNotification) {
+          AcnetUpscaler.noteScrollDragging(false);
+          AcnetUpscaler.noteScrollVelocity(0);
+          _lastScrollPixels = null;
+          _lastScrollAtUs = null;
           delayedSetIsScrolling(false);
           if (reader.autoScrollRunning) _scheduleAutoScrollResume();
         }
@@ -2091,17 +2192,26 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
 
     return buildPointerLayer(
-      PhotoView.customChild(
-        backgroundDecoration: BoxDecoration(
-          color: reader.readerBackgroundColor,
+      // Tell photo_view that the scrollable inside it owns one-finger drags.
+      // Without this scope its ScaleGestureRecognizer competes with the
+      // scroll view's drag recognizer for every pan; at scale 1 it can delay or
+      // interrupt scrolling, which reads as images not following the finger
+      // smoothly. The scope accepts pinch/pan only when the content actually
+      // needs it (zoom or a zoomed-in pan at the edge).
+      PhotoViewGestureDetectorScope(
+        axis: _axis,
+        child: PhotoView.customChild(
+          backgroundDecoration: BoxDecoration(
+            color: reader.readerBackgroundColor,
+          ),
+          childSize: Size(width, height),
+          minScale: 1.0,
+          maxScale: 2.5,
+          strictScale: true,
+          controller: photoViewController,
+          onScaleUpdate: onScaleUpdate,
+          child: SizedBox(width: width, height: height, child: widget),
         ),
-        childSize: Size(width, height),
-        minScale: 1.0,
-        maxScale: 2.5,
-        strictScale: true,
-        controller: photoViewController,
-        onScaleUpdate: onScaleUpdate,
-        child: SizedBox(width: width, height: height, child: widget),
       ),
     );
   }
@@ -2916,7 +3026,16 @@ class _LayeredSharpSwapState extends State<_LayeredSharpSwap>
     _adopted = _adoptedIdentities.contains(widget.identity);
     if (widget.initiallyReady) {
       _sharpReady = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _startReveal());
+      // A texture/band layer reports "ready" before the compositor has
+      // actually produced its first frame. Starting the 120 ms fade in the
+      // same frame occasionally revealed a blank sharp layer (the "sometimes
+      // it flashes" case). Give it two frames to reach the screen first.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _startReveal();
+        });
+      });
     }
     _controller = AnimationController(
       vsync: this,

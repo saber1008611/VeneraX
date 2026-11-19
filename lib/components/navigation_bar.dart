@@ -206,6 +206,7 @@ class NaviPaneState extends State<NaviPane>
       _notifyNaviItemTapListeners(index);
       return;
     }
+    _paneBackHandler = null;
     setState(() {
       _currentPage = index;
       widget.onPageChanged(index);
@@ -282,6 +283,15 @@ class NaviPaneState extends State<NaviPane>
   double? get floatingBarWidth =>
       _shouldShowFloatingBar ? widget.paneItems.length * 53.0 + 4 : null;
 
+  /// Lets the active pane consume the system back gesture before the shell
+  /// decides to switch panes or leave the app. Home's edit mode registers
+  /// here so back exits editing instead of being swallowed at the root pane.
+  VoidCallback? _paneBackHandler;
+
+  void setPaneBackHandler(VoidCallback? handler) {
+    _paneBackHandler = handler;
+  }
+
   Widget buildMainView() {
     return HeroControllerScope(
       controller: MaterialApp.createMaterialHeroController(),
@@ -292,10 +302,14 @@ class NaviPaneState extends State<NaviPane>
           if (_navigatorStackLength > 1) {
             widget.navigatorKey.currentState?.pop();
           } else if (!App.isDesktop && _currentPage != 0) {
+            _paneBackHandler = null;
             setState(() {
               _currentPage = 0;
             });
             widget.onPageChanged(0);
+          } else {
+            final handler = _paneBackHandler;
+            handler?.call();
           }
         },
         child: NotificationListener<NavigationNotification>(

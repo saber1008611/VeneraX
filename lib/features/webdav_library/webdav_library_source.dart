@@ -909,6 +909,15 @@ class WebDavLibrarySource {
   /// than a network source's small JSON response.
   static bool isCloudLibrarySourceKey(String? key) =>
       key != null && (key == sourceKey || key.startsWith('remote_library_'));
+
+  /// Live folder mode is the default.  The indexed scanner is kept behind an
+  /// internal switch so an existing library can still be diagnosed or rolled
+  /// back without changing the user-facing library configuration.
+  @visibleForTesting
+  static bool? liveModeOverride;
+  static bool get isLiveMode =>
+      liveModeOverride ??
+      appdata.settings['webdavComicLibraryIndexedMode'] != true;
   static String get _activeSourceKey =>
       (Zone.current[_webDavLibraryContextKey] as _WebDavLibraryContext?)
           ?.config
@@ -917,6 +926,8 @@ class WebDavLibrarySource {
   static String get activeSourceKey => _activeSourceKey;
   static const explorePageTitle = 'WebDAV Library';
   static const pageSize = 20;
+  static const _dirListingFreshMs = 10 * 60 * 1000;
+  static const _coverKeyPrefix = 'webdav-cover:';
   static const rootChapterId = '__root__';
   static const rootChapterTitle = 'Images';
   static const _metadataFileName = 'metadata.json';
@@ -963,6 +974,15 @@ class WebDavLibrarySource {
   static ValueNotifier<int> get metadataPendingVersion =>
       _state.metadataPendingVersion;
   static final _cache = WebDavLibraryCache.instance;
+  static final _dirListings = <String, _WebDavDirListing>{};
+  static final _dirListingInFlight =
+      <String, Future<List<WebDavLibraryEntry>>>{};
+  static final _dirReadLimiter = _AsyncLimiter(4);
+  static final _coverCache = <String, _WebDavResolvedCover>{};
+  static final _coverInFlight = <String, Future<String?>>{};
+  static final _coverLimiter = _AsyncLimiter(2);
+  @visibleForTesting
+  static bool coverPrefetchEnabled = true;
   static final _archiveAccounts =
       <String, ({RemoteReadScheduler scheduler, RemoteRangeCache cache})>{};
   @visibleForTesting
@@ -1084,6 +1104,8 @@ class WebDavLibrarySource {
     _snapshotInFlight.clear();
     _state.snapshotContexts.clear();
     _state.workVolumeLoads.clear();
+    _dirListings.clear();
+    _coverCache.clear();
   }
 
   static void _invalidateSynchronization() {
@@ -1129,6 +1151,7 @@ class WebDavLibrarySource {
 
   static void initializeAutoSync() {
     updateSyncStatusFromCache();
+    if (isLiveMode) return;
     _autoSyncTimer ??= Timer.periodic(
       _autoSyncCheckInterval,
       (_) => checkForAutomaticSync(),
@@ -1150,6 +1173,7 @@ class WebDavLibrarySource {
 
   static void checkForAutomaticSync() {
     updateSyncStatusFromCache();
+    if (isLiveMode) return;
     final config = WebDavLibraryConfig.fromSettings();
     if (!config.isValid ||
         appdata.settings['webdavComicLibraryAutoSync'] != true) {
@@ -1277,6 +1301,9 @@ class WebDavLibrarySource {
     }
     try {
       if (page < 1) return const Res([], subData: 1);
+      if (isLiveMode) {
+        return await _loadLiveComics(config, page, roots);
+      }
       final indexResult = await _ensureIndex(config);
       if (indexResult.error) {
         return Res.error(indexResult.errorMessage!);
@@ -1325,6 +1352,294 @@ class WebDavLibrarySource {
     }
   }
 
+  /// Live mode lists only the configured folder's direct children.  A child
+  /// directory is shown as one comic; when it contains several archives the
+  /// details page aggregates them into volumes without touching the full
+  /// library index.
+  static Future<Res<List<Comic>>> _loadLiveComics(
+    WebDavLibraryConfig config,
+    int page,
+    List<String>? roots,
+  ) async {
+    final effectiveRoots = roots ?? config.directories;
+    final byId = <String, Comic>{};
+    final rootById = <String, String>{};
+    Object? firstError;
+    var succeeded = 0;
+    for (final root in effectiveRoots) {
+      try {
+        final entries = await _readDirCached(config, root);
+        succeeded++;
+        for (final entry in _liveListingEntries(entries)) {
+          final path = entry.isDirectory
+              ? config.childDirectoryPathFrom(root, entry.name)
+              : config.childFilePath(root, entry.name);
+          final id = _stableComicPath(config, path);
+          final title = entry.isDirectory
+              ? entry.name
+              : comicFileStem(entry.name);
+          final cover = _virtualCoverKey(
+            entry.isDirectory ? 'dir' : 'archive',
+            path,
+          );
+          byId[id] = Comic(
+            title,
+            cover,
+            id,
+            null,
+            const [],
+            '',
+            _activeSourceKey,
+            null,
+            null,
+          );
+          rootById[id] = root;
+        }
+        _cache.markRootSuccess(config.cacheKey, root, DateTime.now().millisecondsSinceEpoch);
+      } catch (error) {
+        firstError ??= error;
+        _cache.markRootFailure(config.cacheKey, root, error.toString());
+        Log.warning('WebDAV Library', 'Failed to list live folder $root: $error');
+      }
+    }
+    if (succeeded == 0 && firstError != null) {
+      return Res.error(firstError.toString());
+    }
+    final comics = byId.values.toList()
+      ..sort((a, b) {
+        final byTitle = compareComicFileNames(a.title, b.title);
+        return byTitle != 0 ? byTitle : compareComicFileNames(a.id, b.id);
+      });
+    final maxPage = comics.isEmpty
+        ? 1
+        : (comics.length + pageSize - 1) ~/ pageSize;
+    if (page > maxPage) return Res([], subData: maxPage);
+    final offset = (page - 1) * pageSize;
+    final slice = comics.skip(offset).take(pageSize).toList(growable: false);
+    if (config.remoteLibrary != null) {
+      for (final comic in slice) {
+        final root = rootById[comic.id];
+        if (root != null) {
+          _cache.addRootMembership(config.cacheKey, root, comic.id);
+        }
+      }
+    }
+    return Res(
+      slice,
+      subData: maxPage,
+    );
+  }
+
+  static Iterable<WebDavLibraryEntry> _liveListingEntries(
+    List<WebDavLibraryEntry> entries,
+  ) sync* {
+    yield* _sortedDirectories(entries);
+    yield* _archiveFiles(entries);
+  }
+
+  static String _dirListingKey(WebDavLibraryConfig config, String path) =>
+      jsonEncode([config.cacheKey, path]);
+
+  /// Reads a directory through the live listing cache.
+  ///
+  /// Within [_dirListingFreshMs] the cached answer is returned immediately.
+  /// After that the cached answer is still returned while a background refresh
+  /// runs, and a failed refresh falls back to the last good answer.  This is
+  /// deliberately separate from the page list used by the reader: a stale page
+  /// list would silently drop pages, so `loadComicPages` reads that folder
+  /// fresh.
+  static Future<List<WebDavLibraryEntry>> _readDirCached(
+    WebDavLibraryConfig config,
+    String path, {
+    bool force = false,
+    bool allowStale = true,
+    bool backgroundRefresh = true,
+  }) async {
+    final key = _dirListingKey(config, path);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final memory = _dirListings[key];
+    if (!force && memory != null) {
+      if (now - memory.fetchedAt <= _dirListingFreshMs) return memory.entries;
+      if (backgroundRefresh) _refreshDirInBackground(config, path, key);
+      if (allowStale) return memory.entries;
+    }
+    if (!force) {
+      final disk = _cache.dirListing(config.cacheKey, path);
+      if (disk != null) {
+        final entries = _decodeDirEntries(disk.payload);
+        _dirListings[key] = _WebDavDirListing(entries, disk.fetchedAt);
+        if (now - disk.fetchedAt <= _dirListingFreshMs) return entries;
+        if (backgroundRefresh) _refreshDirInBackground(config, path, key);
+        if (allowStale) return entries;
+      }
+    }
+    return _fetchDirListing(config, path, key, allowStale: allowStale);
+  }
+
+  static void _refreshDirInBackground(
+    WebDavLibraryConfig config,
+    String path,
+    String key,
+  ) {
+    if (_dirListingInFlight.containsKey(key)) return;
+    unawaited(
+      _fetchDirListing(
+        config,
+        path,
+        key,
+        allowStale: true,
+      ).then<void>((_) {}, onError: (_, _) {}),
+    );
+  }
+
+  static Future<List<WebDavLibraryEntry>> _fetchDirListing(
+    WebDavLibraryConfig config,
+    String path,
+    String key, {
+    required bool allowStale,
+  }) {
+    final existing = _dirListingInFlight[key];
+    if (existing != null) return existing;
+    final raw = _dirReadLimiter.run(
+      () => _readDirectoryWithRetry(config, path),
+    );
+    late final Future<List<WebDavLibraryEntry>> future;
+    future = raw.then<List<WebDavLibraryEntry>>(
+      (entries) {
+        final fetchedAt = DateTime.now().millisecondsSinceEpoch;
+        _dirListings[key] = _WebDavDirListing(entries, fetchedAt);
+        _cache.putDirListing(
+          config.cacheKey,
+          path,
+          _encodeDirEntries(entries),
+          fetchedAt,
+        );
+        return entries;
+      },
+    ).catchError((Object error) async {
+      final memory = _dirListings[key];
+      if (allowStale && memory != null) {
+        Log.warning(
+          'WebDAV Library',
+          'Live listing refresh failed for $path, using cache: $error',
+        );
+        return memory.entries;
+      }
+      final disk = _cache.dirListing(config.cacheKey, path);
+      if (allowStale && disk != null) {
+        Log.warning(
+          'WebDAV Library',
+          'Live listing refresh failed for $path, using disk cache: $error',
+        );
+        return _decodeDirEntries(disk.payload);
+      }
+      throw error;
+    }).whenComplete(() {
+      if (identical(_dirListingInFlight[key], future)) {
+        _dirListingInFlight.remove(key);
+      }
+    });
+    _dirListingInFlight[key] = future;
+    return future;
+  }
+
+  static Future<List<WebDavLibraryEntry>> _readDirectoryWithRetry(
+    WebDavLibraryConfig config,
+    String path,
+  ) async {
+    try {
+      return List<WebDavLibraryEntry>.from(
+        await _activeOps.readDir(config, path),
+      );
+    } catch (error) {
+      Log.warning(
+        'WebDAV Library',
+        'Directory read failed on $path, retrying once: $error',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      return List<WebDavLibraryEntry>.from(
+        await _activeOps.readDir(config, path),
+      );
+    }
+  }
+
+  static Future<List<WebDavLibraryEntry>> _readDirForBuild(
+    WebDavLibraryConfig config,
+    String path,
+  ) => isLiveMode
+      ? _readDirCached(config, path)
+      : _activeOps.readDir(config, path);
+
+  static String _encodeDirEntries(List<WebDavLibraryEntry> entries) =>
+      jsonEncode([
+        for (final entry in entries)
+          [
+            entry.name,
+            entry.isDirectory,
+            entry.eTag,
+            entry.modifiedAt,
+            entry.size,
+          ],
+      ]);
+
+  static List<WebDavLibraryEntry> _decodeDirEntries(String payload) {
+    try {
+      final value = jsonDecode(payload);
+      if (value is! List) return const [];
+      return [
+        for (final item in value)
+          if (item is List && item.length >= 2)
+            WebDavLibraryEntry(
+              name: item[0] as String,
+              isDirectory: item[1] as bool,
+              eTag: item.length > 2 ? item[2] as String? : null,
+              modifiedAt: item.length > 3 ? item[3] as int? : null,
+              size: item.length > 4 ? item[4] as int? : null,
+            ),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static void _clearDirListings(
+    WebDavLibraryConfig config, {
+    String? path,
+  }) {
+    _dirListings.removeWhere((key, _) {
+      try {
+        final value = jsonDecode(key);
+        if (value is! List || value.length < 2) return false;
+        if (value[0] != config.cacheKey) return false;
+        return path == null || value[1] == path;
+      } catch (_) {
+        return false;
+      }
+    });
+    _cache.removeDirListing(config.cacheKey, path: path);
+  }
+
+  static String _virtualCoverKey(String kind, String path) =>
+      '$_coverKeyPrefix${base64Url.encode(utf8.encode(jsonEncode([kind, path])))}';
+
+  static ({String kind, String path})? _parseVirtualCoverKey(String key) {
+    if (!key.startsWith(_coverKeyPrefix)) return null;
+    try {
+      final value = jsonDecode(
+        utf8.decode(base64Url.decode(key.substring(_coverKeyPrefix.length))),
+      );
+      if (value is! List ||
+          value.length != 2 ||
+          value[0] is! String ||
+          value[1] is! String) {
+        return null;
+      }
+      return (kind: value[0] as String, path: value[1] as String);
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<Res<bool>> _ensureIndex(WebDavLibraryConfig config) async {
     if (_state.disposed) {
       return const Res.error('Remote comic library is closed');
@@ -1346,7 +1661,61 @@ class WebDavLibrarySource {
         const Res.error('Invalid WebDAV comic library configuration'),
       );
     }
+    if (isLiveMode) return _synchronizeLive(config);
     return _startSynchronization(config: config, force: force).complete;
+  }
+
+  /// Refreshes the configured folders in live mode without building an index.
+  /// Only the folder listings and snapshots for this library are discarded;
+  /// other libraries keep their caches.
+  static Future<Res<bool>> _synchronizeLive(WebDavLibraryConfig config) async {
+    if (_state.disposed) {
+      return const Res.error('Remote comic library is closed');
+    }
+    final previousLastSync = _cache.lastSuccessfulSync(config.cacheKey);
+    syncStatus.value = WebDavLibrarySyncStatus(
+      isSyncing: true,
+      lastSuccessfulSync: previousLastSync,
+    );
+    _clearDirListings(config);
+    _snapshotCache.clear();
+    _coverCache.clear();
+    _cache.invalidateSnapshots(config.cacheKey);
+    Res<bool>? failure;
+    for (final root in config.directories) {
+      try {
+        await _readDirCached(
+          config,
+          root,
+          force: true,
+          allowStale: false,
+          backgroundRefresh: false,
+        );
+        _cache.markRootSuccess(
+          config.cacheKey,
+          root,
+          DateTime.now().millisecondsSinceEpoch,
+        );
+      } catch (error) {
+        failure ??= Res.error(error.toString());
+        _cache.markRootFailure(config.cacheKey, root, error.toString());
+        Log.warning(
+          'WebDAV Library',
+          'Live refresh failed for $root: $error',
+        );
+      }
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (failure == null) _cache.setLastSuccessfulSync(config.cacheKey, now);
+    syncStatus.value = WebDavLibrarySyncStatus(
+      isSyncing: false,
+      lastSuccessfulSync: failure == null
+          ? now
+          : _cache.lastSuccessfulSync(config.cacheKey),
+      errorMessage: failure?.errorMessage,
+    );
+    contentVersion.value++;
+    return failure ?? const Res(true);
   }
 
   static _WebDavLibrarySyncRun _startSynchronization({
@@ -1903,62 +2272,37 @@ class WebDavLibrarySource {
     try {
       if (id.startsWith(remoteComicWorkPrefix)) {
         final snapshot = await _loadSnapshot(config, id);
-        final work = snapshot.work!;
-        final volume = work.volume(ep ?? work.volumes.first.id);
-        if (volume == null) {
-          return const Res.error('Comic volume is unavailable');
-        }
-        final archive = await _loadWorkVolume(config, snapshot, volume.id);
-        final pages = archive.isPdf
-            ? [
-                for (var page = 1; page <= (archive.pdfPageCount ?? 0); page++)
-                  'pdf:$page',
-              ]
-            : archive.epubPages ??
-                  archive.chapterImages.values
-                      .expand((pages) => pages)
-                      .toList();
-        if (pages.isEmpty) {
-          return const Res.error('No images found in the comic volume');
-        }
-        return Res([for (final page in pages) work.imageKey(volume, page)]);
+        return await _workPages(config, snapshot, ep);
       }
       if (_isArchiveId(id)) {
         final snapshot = await _loadSnapshot(config, id);
-        final archive = snapshot.archive!;
-        final chapter =
-            ep ??
-            (archive.chapters.length == 1
-                ? archive.chapters.keys.single
-                : rootChapterId);
-        final images = archive.chapterImages[chapter];
-        if (images == null || images.isEmpty) {
-          return const Res.error('No images found in the archive chapter');
-        }
-        return Res(images.map(archive.imageKey).toList());
+        return _archivePages(snapshot, ep);
       }
       final comicPath = config.childDirectoryPath(id);
       if (ep != null &&
           ep != rootChapterId &&
           !ep.startsWith(_metadataChapterPrefix)) {
-        final path = config.childDirectoryPathFrom(comicPath, ep);
-        final memoryKey = jsonEncode([config.cacheKey, id]);
-        var snapshot = _snapshotCache[memoryKey];
-        if (snapshot == null) {
-          final cached = _cache.find(config.cacheKey, id);
-          if (cached?.isReady == true) {
-            snapshot = _normalizeSnapshot(
-              config,
-              _WebDavComicSnapshot.fromJson(cached!.snapshot!),
-            );
-            _snapshotCache[memoryKey] = snapshot;
+        // Work volume ids are complete archive paths.  Resolve them through
+        // the snapshot; plain chapter folders are read fresh below so opening
+        // a history entry does not build every sibling chapter first.
+        if (isRemoteComicArchive(ep)) {
+          final snapshot = await _loadSnapshot(config, id);
+          if (snapshot.work != null) {
+            return await _workPages(config, snapshot, ep);
           }
+          if (snapshot.archive != null) return _archivePages(snapshot, ep);
+          return const Res.error('Comic volume is unavailable');
         }
-        final cachedImages = snapshot?.chapterImages[ep];
-        if (cachedImages != null) {
-          return Res([
-            for (final name in cachedImages) config.childFilePath(path, name),
-          ]);
+        final path = config.childDirectoryPathFrom(comicPath, ep);
+        if (!isLiveMode) {
+          final snapshot = await _loadSnapshot(config, id);
+          final cachedImages = snapshot.chapterImages[ep];
+          if (cachedImages != null) {
+            return Res([
+              for (final name in cachedImages)
+                config.childFilePath(path, name),
+            ]);
+          }
         }
         final entries = List<WebDavLibraryEntry>.from(
           await _activeOps.readDir(config, path),
@@ -1972,11 +2316,21 @@ class WebDavLibrarySource {
         }
         return Res(files);
       }
-
       final snapshot = await _loadSnapshot(config, id);
+      if (snapshot.work != null) {
+        return await _workPages(config, snapshot, ep);
+      }
+      if (snapshot.archive != null) return _archivePages(snapshot, ep);
+      final rootImages = isLiveMode
+          ? _imageEntries(
+              List<WebDavLibraryEntry>.from(
+                await _activeOps.readDir(config, comicPath),
+              ),
+            ).where((entry) => !isNamedComicCover(entry.name)).toList()
+          : snapshot.rootImages;
       final metadataChapter = ep == null ? null : snapshot.metadataChapters[ep];
       if (metadataChapter != null) {
-        final files = snapshot.rootImages
+        final files = rootImages
             .sublist(metadataChapter.start - 1, metadataChapter.end)
             .map((entry) => config.childFilePath(comicPath, entry.name))
             .toList();
@@ -1986,7 +2340,7 @@ class WebDavLibrarySource {
         return const Res.error('Invalid WebDAV metadata chapter');
       }
       if (ep == null || ep == rootChapterId) {
-        final files = snapshot.rootImages
+        final files = rootImages
             .map((entry) => config.childFilePath(comicPath, entry.name))
             .toList();
         if (files.isEmpty) {
@@ -1998,6 +2352,53 @@ class WebDavLibrarySource {
     } catch (e) {
       return Res.error(e.toString());
     }
+  }
+
+  static Future<Res<List<String>>> _workPages(
+    WebDavLibraryConfig config,
+    _WebDavComicSnapshot snapshot,
+    String? ep,
+  ) async {
+    final work = snapshot.work;
+    if (work == null || work.volumes.isEmpty) {
+      return const Res.error('Comic volume is unavailable');
+    }
+    final volume = work.volume(ep ?? work.volumes.first.id);
+    if (volume == null) {
+      return const Res.error('Comic volume is unavailable');
+    }
+    final archive = await _loadWorkVolume(config, snapshot, volume.id);
+    final pages = archive.isPdf
+        ? [
+            for (var page = 1; page <= (archive.pdfPageCount ?? 0); page++)
+              'pdf:$page',
+          ]
+        : archive.epubPages ??
+              archive.chapterImages.values.expand((pages) => pages).toList();
+    if (pages.isEmpty) {
+      return const Res.error('No images found in the comic volume');
+    }
+    return Res([for (final page in pages) work.imageKey(volume, page)]);
+  }
+
+  static Res<List<String>> _archivePages(
+    _WebDavComicSnapshot snapshot,
+    String? ep,
+  ) {
+    final archive = snapshot.archive;
+    if (archive == null) {
+      return const Res.error('Remote archive is unavailable');
+    }
+    final chapter =
+        ep ??
+        (archive.chapters.length == 1
+            ? archive.chapters.keys.single
+            : rootChapterId);
+    final images = archive.chapterImages[chapter];
+    if (images == null || images.isEmpty) {
+      return const Res.error('No images found in the archive chapter');
+    }
+    return Res(images.map(archive.imageKey).toList());
   }
 
   static Future<_WebDavComicSnapshot> _loadSnapshot(
@@ -2022,7 +2423,12 @@ class WebDavLibrarySource {
         return memoryCached;
       }
       final diskCached = _cache.find(config.cacheKey, id);
-      if (diskCached?.isReady == true) {
+      final diskFresh =
+          !isLiveMode ||
+          diskCached == null ||
+          DateTime.now().millisecondsSinceEpoch - diskCached.updatedAt <=
+              _dirListingFreshMs;
+      if (diskCached?.isReady == true && diskFresh) {
         final snapshot = _normalizeSnapshot(
           config,
           _WebDavComicSnapshot.fromJson(diskCached!.snapshot!),
@@ -2106,6 +2512,17 @@ class WebDavLibrarySource {
               file: archiveFile,
               rootEntries: rootEntries,
               cancelToken: cancelToken,
+              syncRun: syncRun,
+            )
+          : isLiveMode && config.remoteLibrary != null
+          ? await _buildLiveSnapshot(
+              config,
+              id,
+              rootEntries: rootEntries,
+              childEntries: childEntries,
+              previousSnapshot: previousSnapshot,
+              summaryOnly: summaryOnly,
+              forceMetadataScrape: forceMetadataScrape,
               syncRun: syncRun,
             )
           : await _buildSnapshot(
@@ -2225,13 +2642,13 @@ class WebDavLibrarySource {
   _restoreWork(WebDavLibraryConfig config, String id) async {
     final location = RemoteComicWork.location(id);
     final directory = config.childDirectoryPath(location.directory);
-    final entries = await _activeOps.readDir(config, directory);
+    final entries = await _readDirForBuild(config, directory);
     final family = location.family;
     final familyKey = family == null ? null : remoteComicSeriesKey(family);
     final children = family == null
         ? _sortedDirectories(entries)
         : const <WebDavLibraryEntry>[];
-    if (family == null && !_hasMetadataFile(entries)) {
+    if (family == null && !_hasMetadataFile(entries) && !isLiveMode) {
       children.removeWhere(
         (child) => !isRemoteComicEditionDirectory(child.name),
       );
@@ -2261,7 +2678,7 @@ class WebDavLibrarySource {
         directory,
         child.name,
       );
-      final childEntries = await _activeOps.readDir(config, childDirectory);
+      final childEntries = await _readDirForBuild(config, childDirectory);
       for (final file in _archiveFiles(childEntries)) {
         volumes.add(
           _archiveVolume(config, file, childDirectory, edition: child.name),
@@ -2292,7 +2709,7 @@ class WebDavLibrarySource {
   }) async {
     work.retainIndexes(previousSnapshot?.work);
     final entries =
-        rootEntries ?? await _activeOps.readDir(config, work.directory);
+        rootEntries ?? await _readDirForBuild(config, work.directory);
     if (syncRun != null) _throwIfSynchronizationObsolete(syncRun);
     final inherited = work.volumes
         .map((volume) => volume.archive.metadata)
@@ -2521,7 +2938,7 @@ class WebDavLibrarySource {
           modifiedAt: entry.modifiedAt,
         );
       } else {
-        siblings ??= await _activeOps.readDir(config, target.directory);
+        siblings ??= await _readDirForBuild(config, target.directory);
         file = siblings.firstWhere(
           (entry) => !entry.isDirectory && entry.name == _directoryName(path),
         );
@@ -2565,7 +2982,7 @@ class WebDavLibrarySource {
     }
     if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
     _ensureMetadataContextActive();
-    siblings ??= await _activeOps.readDir(config, target.directory);
+    siblings ??= await _readDirForBuild(config, target.directory);
     if (syncRun != null) _throwIfSynchronizationObsolete(syncRun);
     final sidecarPresent = _hasMetadataFile(
       siblings,
@@ -2775,6 +3192,137 @@ class WebDavLibrarySource {
     }
   }
 
+  /// Builds a details snapshot from the live folder, aggregating several
+  /// archives in the same comic directory into one work with volumes.
+  ///
+  /// This is the live-mode replacement for discovery.  It only inspects the
+  /// comic directory and its direct children, never the whole library.
+  static Future<_WebDavComicSnapshot> _buildLiveSnapshot(
+    WebDavLibraryConfig config,
+    String id, {
+    List<WebDavLibraryEntry>? rootEntries,
+    Map<String, List<WebDavLibraryEntry>>? childEntries,
+    _WebDavComicSnapshot? previousSnapshot,
+    bool summaryOnly = false,
+    bool forceMetadataScrape = false,
+    _WebDavLibrarySyncRun? syncRun,
+  }) async {
+    final comicPath = config.childDirectoryPath(id);
+    final entries = List<WebDavLibraryEntry>.from(
+      rootEntries ?? await _readDirCached(config, comicPath),
+    );
+    final children = <String, List<WebDavLibraryEntry>>{...?childEntries};
+    final directories = _sortedDirectories(entries);
+    if (directories.isNotEmpty) {
+      await runThrottledTasks(
+        directories,
+        concurrency: 4,
+        throttleEvery: 0,
+        run: (directory) async {
+          if (children.containsKey(directory.name)) return;
+          final path = config.childDirectoryPathFrom(
+            comicPath,
+            directory.name,
+          );
+          children[directory.name] = List<WebDavLibraryEntry>.from(
+            await _readDirForBuild(config, path),
+          );
+        },
+      );
+    }
+    final work = _liveWorkFromEntries(config, id, entries, children);
+    if (work != null) {
+      final snapshot = await _buildWorkSnapshot(
+        config,
+        work,
+        previousSnapshot: previousSnapshot,
+        forceMetadataScrape: forceMetadataScrape,
+        rootEntries: entries,
+        syncRun: syncRun,
+      );
+      // Image keys carry the work id, so make that id resolvable without a
+      // second directory walk (and keep it across restarts).
+      _cache.upsertSnapshot(
+        config.cacheKey,
+        WebDavLibraryCachedComic(
+          id: work.id,
+          sortIndex: 0,
+          title: snapshot.title,
+          author: snapshot.author,
+          tags: snapshot.tags,
+          cover: snapshot.cover,
+          snapshot: snapshot.toJson(),
+          remoteETag: null,
+          remoteModifiedAt: null,
+        ),
+      );
+      _snapshotCache[jsonEncode([config.cacheKey, work.id])] = snapshot;
+      return snapshot;
+    }
+    return _buildSnapshot(
+      config,
+      id,
+      rootEntries: entries,
+      childEntries: children,
+      previousSnapshot: previousSnapshot,
+      summaryOnly: summaryOnly,
+      forceMetadataScrape: forceMetadataScrape,
+      syncRun: syncRun,
+    );
+  }
+
+  static RemoteComicWork? _liveWorkFromEntries(
+    WebDavLibraryConfig config,
+    String id,
+    List<WebDavLibraryEntry> entries,
+    Map<String, List<WebDavLibraryEntry>> children,
+  ) {
+    if (_imageEntries(
+      entries,
+    ).any((entry) => !isNamedComicCover(entry.name))) {
+      return null;
+    }
+    final childDirectories = _sortedDirectories(entries);
+    if (childDirectories.length != children.length) return null;
+    for (final child in childDirectories) {
+      final childEntries = children[child.name];
+      if (childEntries == null) return null;
+      if (_sortedDirectories(childEntries).isNotEmpty) return null;
+      if (_imageEntries(
+        childEntries,
+      ).any((entry) => !isNamedComicCover(entry.name))) {
+        return null;
+      }
+    }
+
+    final direct = _archiveFiles(entries);
+    final comicPath = config.childDirectoryPath(id);
+    final volumes = <RemoteComicVolume>[
+      for (final file in direct)
+        _archiveVolume(
+          config,
+          file,
+          id,
+          edition: _directoryName(comicPath),
+        ),
+    ];
+    for (final child in childDirectories) {
+      final files = _archiveFiles(children[child.name]!);
+      if (files.isEmpty) continue;
+      final childId = _joinRelativeDirectoryPath(id, child.name);
+      volumes.addAll([
+        for (final file in files)
+          _archiveVolume(config, file, childId, edition: child.name),
+      ]);
+    }
+    if (volumes.isEmpty) return null;
+    return RemoteComicWork(
+      directory: comicPath,
+      title: _directoryName(comicPath),
+      volumes: sortRemoteComicVolumes(volumes),
+    );
+  }
+
   static Future<_WebDavComicSnapshot> _buildSnapshot(
     WebDavLibraryConfig config,
     String id, {
@@ -2787,7 +3335,7 @@ class WebDavLibrarySource {
   }) async {
     final comicPath = config.childDirectoryPath(id);
     final entries = List<WebDavLibraryEntry>.from(
-      rootEntries ?? await _activeOps.readDir(config, comicPath),
+      rootEntries ?? await _readDirForBuild(config, comicPath),
     );
     if (syncRun != null) _throwIfSynchronizationObsolete(syncRun);
     final rootImages = _imageEntries(
@@ -2846,7 +3394,7 @@ class WebDavLibrarySource {
           );
           try {
             chapterEntries = List<WebDavLibraryEntry>.from(
-              await _activeOps.readDir(config, chapterPath),
+              await _readDirForBuild(config, chapterPath),
             );
             if (syncRun != null) _throwIfSynchronizationObsolete(syncRun);
             inspectedChapterEntries[directory.name] = chapterEntries;
@@ -4220,23 +4768,11 @@ class WebDavLibrarySource {
     // 空 key 说明这条记录没有封面/图片，拼出来的地址只会是服务器根目录，直接拒绝。
     if (imageKey.trim().isEmpty) return <String, dynamic>{};
     final config = WebDavLibraryConfig.fromSettings();
-    if (imageKey.startsWith(remoteArchiveImagePrefix) ||
-        imageKey.startsWith(remoteComicWorkImagePrefix)) {
-      final zone = Zone.current;
-      Future<Uint8List> loadBytes(CancelToken token) {
-        final priority = RemoteReadContext.current;
-        return zone.run(
-          () => priority.run(() => _loadArchiveImage(imageKey, token)),
-        );
-      }
-
-      return {'loadBytes': loadBytes};
-    }
-    if (config.remoteStore != null) {
-      final link = await config.remoteStore!.link(imageKey);
-      return {'url': link.url, 'headers': link.headers};
-    }
-    return {'url': config.fileUrl(imageKey), 'headers': config.authHeaders};
+    final resolved = imageKey.startsWith(_coverKeyPrefix)
+        ? await _resolveCoverKey(config, imageKey)
+        : imageKey;
+    if (resolved == null || resolved.trim().isEmpty) return <String, dynamic>{};
+    return _imageLoadingConfigForKey(config, resolved);
   }
 
   static Future<Map<String, dynamic>> getThumbnailLoadingConfig(
@@ -4245,6 +4781,18 @@ class WebDavLibrarySource {
   ) async {
     if (imageKey.trim().isEmpty) return <String, dynamic>{};
     final config = WebDavLibraryConfig.fromSettings();
+    final resolved = imageKey.startsWith(_coverKeyPrefix)
+        ? await _resolveCoverKey(config, imageKey)
+        : imageKey;
+    if (resolved == null || resolved.trim().isEmpty) return <String, dynamic>{};
+    return _imageLoadingConfigForKey(config, resolved, thumbnail: true);
+  }
+
+  static Future<Map<String, dynamic>> _imageLoadingConfigForKey(
+    WebDavLibraryConfig config,
+    String imageKey, {
+    bool thumbnail = false,
+  }) async {
     if (imageKey.startsWith(remoteArchiveImagePrefix) ||
         imageKey.startsWith(remoteComicWorkImagePrefix)) {
       final zone = Zone.current;
@@ -4257,7 +4805,7 @@ class WebDavLibrarySource {
 
       return {'loadBytes': loadBytes};
     }
-    if (imageKey.startsWith('cover.')) {
+    if (thumbnail && imageKey.startsWith('cover.')) {
       return {'headers': config.authHeaders};
     }
     if (config.remoteStore != null) {
@@ -4265,6 +4813,134 @@ class WebDavLibrarySource {
       return {'url': link.url, 'headers': link.headers};
     }
     return {'url': config.fileUrl(imageKey), 'headers': config.authHeaders};
+  }
+
+  static Future<String?> _resolveCoverKey(
+    WebDavLibraryConfig config,
+    String key,
+  ) {
+    final parsed = _parseVirtualCoverKey(key);
+    if (parsed == null) return Future.value();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cached = _coverCache[key];
+    if (cached != null) {
+      final ttl = cached.missing ? 60 * 1000 : _dirListingFreshMs;
+      if (now - cached.fetchedAt <= ttl) {
+        return Future.value(cached.missing ? null : cached.key);
+      }
+    }
+    final existing = _coverInFlight[key];
+    if (existing != null) return existing;
+    late final Future<String?> future;
+    future = _coverLimiter
+        .run(() => _resolveCoverKeyUncached(config, parsed))
+        .then<String?>((resolved) {
+          _coverCache[key] = _WebDavResolvedCover(
+            resolved,
+            DateTime.now().millisecondsSinceEpoch,
+            missing: resolved == null,
+          );
+          return resolved;
+        })
+        .whenComplete(() {
+          if (identical(_coverInFlight[key], future)) {
+            _coverInFlight.remove(key);
+          }
+        });
+    _coverInFlight[key] = future;
+    return future;
+  }
+
+  static Future<String?> _resolveCoverKeyUncached(
+    WebDavLibraryConfig config,
+    ({String kind, String path}) parsed,
+  ) async {
+    if (parsed.kind == 'dir') {
+      final entries = await _readDirCached(config, parsed.path);
+      final direct = _coverFileIn(entries);
+      if (direct != null) {
+        return config.childFilePath(parsed.path, direct.name);
+      }
+      for (final child in _sortedDirectories(entries).take(6)) {
+        final childPath = config.childDirectoryPathFrom(
+          parsed.path,
+          child.name,
+        );
+        final childEntries = await _readDirCached(config, childPath);
+        final cover = _coverFileIn(childEntries);
+        if (cover != null) {
+          return config.childFilePath(childPath, cover.name);
+        }
+      }
+      final archives = _archiveFiles(entries);
+      if (archives.isNotEmpty) {
+        return _resolveCoverKeyUncached(config, (
+          kind: 'archive',
+          path: config.childFilePath(parsed.path, archives.first.name),
+        ));
+      }
+      return null;
+    }
+    if (parsed.kind == 'archive') {
+      final id = _stableComicPath(config, parsed.path);
+      return _archiveCoverKey(config, id);
+    }
+    return null;
+  }
+
+  /// Resolves an archive cover without running metadata scraping.  Cover
+  /// requests must not turn a folder scroll into a metadata job.
+  static Future<String?> _archiveCoverKey(
+    WebDavLibraryConfig config,
+    String id,
+  ) async {
+    final memoryKey = jsonEncode([config.cacheKey, id]);
+    _WebDavComicSnapshot? previous = _snapshotCache[memoryKey];
+    if (previous == null) {
+      final cached = _cache.find(config.cacheKey, id);
+      if (cached?.isReady == true) {
+        previous = _normalizeSnapshot(
+          config,
+          _WebDavComicSnapshot.fromJson(cached!.snapshot!),
+        );
+      }
+    }
+    if (previous != null && previous.cover.trim().isNotEmpty) {
+      return previous.cover;
+    }
+    final snapshot = await _buildArchiveSnapshot(
+      config,
+      id,
+      summaryOnly: false,
+      scrapeMetadata: false,
+      previousSnapshot: previous,
+    );
+    _snapshotCache[memoryKey] = snapshot;
+    _cache.upsertSnapshot(
+      config.cacheKey,
+      WebDavLibraryCachedComic(
+        id: id,
+        sortIndex: 0,
+        title: snapshot.title,
+        author: snapshot.author,
+        tags: snapshot.tags,
+        cover: snapshot.cover,
+        snapshot: snapshot.toJson(),
+        remoteETag: null,
+        remoteModifiedAt: null,
+      ),
+    );
+    final cover = snapshot.cover.trim();
+    return cover.isEmpty ? null : cover;
+  }
+
+  static WebDavLibraryEntry? _coverFileIn(
+    List<WebDavLibraryEntry> entries,
+  ) {
+    return _findNamedCover(entries) ??
+        _imageEntries(
+          entries,
+        ).where((entry) => !isNamedComicCover(entry.name)).firstOrNull;
   }
 
   static List<WebDavLibraryEntry> _imageEntries(
@@ -4401,6 +5077,7 @@ class WebDavLibraryEngine {
   void initializeAutoRefresh() {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = null;
+    if (WebDavLibrarySource.isLiveMode) return;
     if (!library.autoRefresh) return;
     final interval = Duration(
       minutes: library.refreshIntervalMinutes.clamp(5, 24 * 60),
@@ -4411,6 +5088,7 @@ class WebDavLibraryEngine {
   }
 
   void checkForAutomaticSync() {
+    if (WebDavLibrarySource.isLiveMode) return;
     if (_cancelled || !library.autoRefresh) return;
     final lastSync = WebDavLibraryCache.instance.lastSuccessfulSync(
       _context.config.cacheKey,
@@ -4490,6 +5168,21 @@ class WebDavLibraryEngine {
         id,
       );
       if (root != null && root.isNotEmpty) return root;
+      final path = id.startsWith(remoteComicWorkPrefix)
+          ? RemoteComicWork.location(id).directory
+          : id.startsWith('/')
+          ? id
+          : null;
+      if (path != null) {
+        final normalized = normalizeWebDavDirectoryPath(path, fallback: '/');
+        final roots = List<String>.from(library.directories)
+          ..sort((a, b) => b.length.compareTo(a.length));
+        for (final candidate in roots) {
+          if (normalized == candidate || normalized.startsWith(candidate)) {
+            return candidate;
+          }
+        }
+      }
     }
     return _context.config.remotePath;
   }
@@ -4522,6 +5215,9 @@ class WebDavLibraryEngine {
       );
 
   Future<Res<bool>> synchronize({bool force = false}) async {
+    if (WebDavLibrarySource.isLiveMode) {
+      return _run(() => WebDavLibrarySource.synchronize(force: force));
+    }
     Res<bool>? failure;
     for (final root in library.directories) {
       final result = await _runFor(
@@ -4864,4 +5560,44 @@ class _WebDavComicSnapshot {
     if (author.trim().isNotEmpty) '作者': [author],
     if (tags.isNotEmpty) '标签': tags,
   };
+}
+
+class _WebDavDirListing {
+  const _WebDavDirListing(this.entries, this.fetchedAt);
+
+  final List<WebDavLibraryEntry> entries;
+  final int fetchedAt;
+}
+
+class _WebDavResolvedCover {
+  const _WebDavResolvedCover(this.key, this.fetchedAt, {this.missing = false});
+
+  final String? key;
+  final int fetchedAt;
+  final bool missing;
+}
+
+class _AsyncLimiter {
+  _AsyncLimiter(this.maxConcurrent);
+
+  final int maxConcurrent;
+  int _active = 0;
+  final _waiters = <Completer<void>>[];
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (_active >= maxConcurrent) {
+      final waiter = Completer<void>();
+      _waiters.add(waiter);
+      await waiter.future;
+    }
+    _active++;
+    try {
+      return await action();
+    } finally {
+      _active--;
+      if (_waiters.isNotEmpty) {
+        _waiters.removeAt(0).complete();
+      }
+    }
+  }
 }

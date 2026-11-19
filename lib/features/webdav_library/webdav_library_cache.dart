@@ -17,6 +17,7 @@ class WebDavLibraryCachedComic {
     required this.snapshot,
     required this.remoteETag,
     required this.remoteModifiedAt,
+    this.updatedAt = 0,
   });
 
   factory WebDavLibraryCachedComic.fromRow(Row row) {
@@ -34,6 +35,7 @@ class WebDavLibraryCachedComic {
           : Map<String, dynamic>.from(jsonDecode(snapshotText) as Map),
       remoteETag: row['remote_etag'] as String?,
       remoteModifiedAt: row['remote_modified_at'] as int?,
+      updatedAt: row['updated_at'] as int? ?? 0,
     );
   }
 
@@ -46,6 +48,7 @@ class WebDavLibraryCachedComic {
   final Map<String, dynamic>? snapshot;
   final String? remoteETag;
   final int? remoteModifiedAt;
+  final int updatedAt;
 
   bool get isReady =>
       snapshot?['formatVersion'] == webDavLibrarySnapshotFormatVersion;
@@ -148,6 +151,19 @@ class WebDavLibraryCache {
         last_error TEXT,
         PRIMARY KEY (config_key, root_path)
       );
+    ''');
+    db.execute('''
+      CREATE TABLE IF NOT EXISTS webdav_library_dir_listings (
+        config_key TEXT NOT NULL,
+        path TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (config_key, path)
+      );
+    ''');
+    db.execute('''
+      CREATE INDEX IF NOT EXISTS webdav_library_dir_listings_age
+      ON webdav_library_dir_listings(config_key, fetched_at);
     ''');
     db.execute('''
       CREATE INDEX IF NOT EXISTS webdav_library_comics_page
@@ -254,6 +270,97 @@ class WebDavLibraryCache {
       [configKey, id],
     );
     return rows.isEmpty ? null : WebDavLibraryCachedComic.fromRow(rows.single);
+  }
+
+  ({String payload, int fetchedAt})? dirListing(
+    String configKey,
+    String path,
+  ) {
+    final rows = _database.select(
+      '''
+      SELECT payload_json, fetched_at FROM webdav_library_dir_listings
+      WHERE config_key = ? AND path = ?
+      LIMIT 1;
+      ''',
+      [configKey, path],
+    );
+    if (rows.isEmpty) return null;
+    return (
+      payload: rows.single['payload_json'] as String,
+      fetchedAt: rows.single['fetched_at'] as int,
+    );
+  }
+
+  void putDirListing(
+    String configKey,
+    String path,
+    String payload,
+    int fetchedAt,
+  ) {
+    _database.execute(
+      '''
+      INSERT INTO webdav_library_dir_listings(
+        config_key, path, payload_json, fetched_at
+      ) VALUES (?, ?, ?, ?)
+      ON CONFLICT(config_key, path) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        fetched_at = excluded.fetched_at;
+      ''',
+      [configKey, path, payload, fetchedAt],
+    );
+    _trimDirListings(configKey);
+  }
+
+  void removeDirListing(String configKey, {String? path}) {
+    if (path == null) {
+      _database.execute(
+        'DELETE FROM webdav_library_dir_listings WHERE config_key = ?;',
+        [configKey],
+      );
+      return;
+    }
+    _database.execute(
+      '''
+      DELETE FROM webdav_library_dir_listings
+      WHERE config_key = ? AND path = ?;
+      ''',
+      [configKey, path],
+    );
+  }
+
+  void _trimDirListings(String configKey) {
+    const maxRows = 3000;
+    const maxAge = 30 * 24 * 60 * 60 * 1000;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _database.execute(
+      '''
+      DELETE FROM webdav_library_dir_listings
+      WHERE config_key = ? AND fetched_at < ?;
+      ''',
+      [configKey, now - maxAge],
+    );
+    final count =
+        _database.select(
+              '''
+              SELECT COUNT(*) AS count FROM webdav_library_dir_listings
+              WHERE config_key = ?;
+              ''',
+              [configKey],
+            ).single['count']
+            as int;
+    if (count <= maxRows) return;
+    _database.execute(
+      '''
+      DELETE FROM webdav_library_dir_listings
+      WHERE rowid IN (
+        SELECT rowid FROM webdav_library_dir_listings
+        WHERE config_key = ?
+        ORDER BY fetched_at ASC
+        LIMIT ?
+      );
+      ''',
+      [configKey, count - maxRows],
+    );
   }
 
   void replaceDirectoryIndex(
@@ -426,6 +533,20 @@ class WebDavLibraryCache {
     );
   }
 
+  void markRootSuccess(String configKey, String rootPath, int timestamp) {
+    _database.execute(
+      '''
+      INSERT INTO webdav_library_root_state(
+        config_key, root_path, last_successful_sync, last_error
+      ) VALUES (?, ?, ?, NULL)
+      ON CONFLICT(config_key, root_path) DO UPDATE SET
+        last_successful_sync = excluded.last_successful_sync,
+        last_error = NULL;
+      ''',
+      [configKey, rootPath, timestamp],
+    );
+  }
+
   Map<String, String> rootFailures(String configKey) {
     return {
       for (final row in _database.select(
@@ -484,6 +605,19 @@ class WebDavLibraryCache {
     );
   }
 
+  /// Keeps the comic row (and its metadata/history identity) but forces the
+  /// next details request to rebuild the snapshot from the live folder.
+  void invalidateSnapshots(String configKey) {
+    _database.execute(
+      '''
+      UPDATE webdav_library_comics
+      SET snapshot_json = NULL
+      WHERE config_key = ?;
+      ''',
+      [configKey],
+    );
+  }
+
   int lastSuccessfulSync(String configKey) {
     final rows = _database.select(
       'SELECT last_successful_sync FROM webdav_library_state WHERE config_key = ?;',
@@ -520,6 +654,10 @@ class WebDavLibraryCache {
       db.execute('DELETE FROM webdav_library_comics WHERE config_key = ?;', [
         configKey,
       ]);
+      db.execute(
+        'DELETE FROM webdav_library_dir_listings WHERE config_key = ?;',
+        [configKey],
+      );
       db.execute('DELETE FROM webdav_library_state WHERE config_key = ?;', [
         configKey,
       ]);

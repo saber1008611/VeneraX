@@ -175,6 +175,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   bool editMode = false;
+  NaviPaneState? _naviPane;
 
   late List<HomeSectionConfig> layout;
 
@@ -186,7 +187,23 @@ class _HomePageState extends State<HomePage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final pane = NaviPane.maybeOf(context);
+    if (!identical(pane, _naviPane)) {
+      _naviPane?.setPaneBackHandler(null);
+      _naviPane = pane;
+    }
+    _updatePaneBackHandler();
+  }
+
+  void _updatePaneBackHandler() {
+    _naviPane?.setPaneBackHandler(editMode ? _exitEditMode : null);
+  }
+
+  @override
   void dispose() {
+    _naviPane?.setPaneBackHandler(null);
     appdata.settings.removeListener(_onSettingsChanged);
     super.dispose();
   }
@@ -242,11 +259,13 @@ class _HomePageState extends State<HomePage> {
       layout = normalizeHomeLayout();
       editMode = true;
     });
+    _updatePaneBackHandler();
   }
 
   void _exitEditMode() {
     saveHomeLayout(layout);
     setState(() => editMode = false);
+    _updatePaneBackHandler();
   }
 
   void _resetLayout() {
@@ -1438,6 +1457,11 @@ class _RemoteLibraries extends StatefulWidget {
 }
 
 class _RemoteLibrariesState extends State<_RemoteLibraries> {
+  final _covers = <String, String>{};
+  final _coverVersions = <String, int>{};
+  final _coverAttempted = <String>{};
+  final _coverLoading = <String>{};
+
   void _onSettingsChanged() {
     if (mounted) setState(() {});
   }
@@ -1465,53 +1489,106 @@ class _RemoteLibrariesState extends State<_RemoteLibraries> {
     return name.isEmpty ? '/' : name;
   }
 
-  Widget _folderTile(RemoteLibrary library, String root) {
-    final scheme = context.colorScheme;
-    final textTheme = Theme.of(context).textTheme;
-    return InkWell(
-      onTap: () => context.to(
-        () => RemoteLibraryFolderPage(
-          sourceKey: library.sourceKey,
-          title: '${library.name} · ${_folderName(root)}',
-          root: root,
-        ),
-        // Keep the shell's floating bar (and its page chip) visible here.
-        keepsShellBar: true,
-      ),
-      child: SizedBox(
-        height: 52,
-        child: Row(
-          children: [
-            const SizedBox(width: 16),
-            Icon(Icons.folder_outlined, size: 20, color: scheme.onSurfaceVariant),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Text(
-                    _folderName(root),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: textTheme.bodyMedium,
-                  ),
-                  Text(
-                    root,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
+  static String _rowKey(RemoteLibrary library, String root) =>
+      '${library.id}\u0000$root';
+
+  void _ensureCover(RemoteLibrary library, String root) {
+    final key = _rowKey(library, root);
+    final engine = WebDavLibraryEngines.find(library.sourceKey);
+    final version = engine?.contentVersion.value ?? 0;
+    if (_coverVersions[key] != version) {
+      _coverVersions[key] = version;
+      _coverAttempted.remove(key);
+      _covers.remove(key);
+    }
+    if (engine == null ||
+        _coverAttempted.contains(key) ||
+        _coverLoading.contains(key)) {
+      return;
+    }
+    _coverLoading.add(key);
+    unawaited(() async {
+      try {
+        final res = await engine.loadComicsInRoot(root, 1);
+        if (!res.error && res.data.isNotEmpty) {
+          String cover = '';
+          for (final comic in res.data) {
+            if (comic.cover.trim().isNotEmpty) {
+              cover = comic.cover;
+              break;
+            }
+          }
+          if (cover.isNotEmpty && mounted) {
+            setState(() => _covers[key] = cover);
+          }
+        }
+      } catch (_) {
+        // Cover loading is best-effort; the folder itself still opens.
+      } finally {
+        _coverLoading.remove(key);
+        _coverAttempted.add(key);
+      }
+    }());
+  }
+
+  Widget _buildGrid(List<(RemoteLibrary, String)> rows) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final delegate = SliverGridDelegateWithComics();
+        final scale = delegate.scale;
+        var columns =
+            delegate.columns ??
+            (constraints.maxWidth / (192.0 * scale)).ceil();
+        if (constraints.maxWidth > 0) {
+          final maxColumns = constraints.maxWidth >= 24
+              ? constraints.maxWidth ~/ 24
+              : 1;
+          columns = columns.clamp(1, maxColumns);
+        }
+        columns = columns.clamp(1, 20);
+        const maxRows = 4;
+        final itemCount = rows.length < columns * maxRows
+            ? rows.length
+            : columns * maxRows;
+        return GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+          gridDelegate: delegate,
+          itemCount: itemCount,
+          itemBuilder: (context, index) {
+            final (library, root) = rows[index];
+            _ensureCover(library, root);
+            final title = _folderName(root);
+            final comic = Comic(
+              title,
+              _covers[_rowKey(library, root)] ?? '',
+              root,
+              null,
+              const [],
+              '',
+              library.sourceKey,
+              null,
+              null,
+            );
+            return ComicTile(
+              comic: comic,
+              heroID: Object.hash('remote-library', library.id, root),
+              enableLongPressed: false,
+              enableContextMenu: false,
+              onTap: () => context.to(
+                () => RemoteLibraryFolderPage(
+                  sourceKey: library.sourceKey,
+                  title: '${library.name} · $title',
+                  root: root,
+                ),
+                keepsShellBar: true,
               ),
-            ),
-            _homeChevron(context),
-          ],
-        ),
-      ),
-    );
+            );
+          },
+        );
+      },
+    ).paddingBottom(16);
   }
 
   @override
@@ -1560,7 +1637,7 @@ class _RemoteLibrariesState extends State<_RemoteLibraries> {
                 ),
               )
             else
-              ...rows.map((row) => _folderTile(row.$1, row.$2)),
+              _buildGrid(rows),
           ],
         ),
       ),
