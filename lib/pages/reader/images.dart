@@ -306,12 +306,33 @@ int _decodeWidthFor(BuildContext context) {
   return width.round();
 }
 
+/// Width, in physical pixels, of the cheap first frame shown while a page's
+/// full-size decode is still in flight.
+///
+/// This is the viewport itself, not the zoomed page: a preview exists to make
+/// a turn paint something immediately, and decoding at 1x costs a fraction of
+/// the full scan even on a large desktop window. The cap keeps 4K windows from
+/// turning the preview back into an expensive decode.
+int _previewWidthFor(BuildContext context) {
+  final media = MediaQuery.maybeOf(context);
+  if (media == null) return 0;
+  final width = media.size.width * media.devicePixelRatio;
+  if (!width.isFinite || width <= 0) return 0;
+  return width.round().clamp(1, 1920);
+}
+
+/// Pixel budget for a preview. A normal portrait scan stays close to its
+/// source resolution; a very tall strip is scaled down instead of decoding
+/// several screens' worth of pixels just to paint the first frame.
+const _previewPixelBudget = 3 * 1024 * 1024;
+
 ReaderImageProvider _createImageProviderFromKey(
   String imageKey,
   BuildContext context,
   int page, {
   int? chapter,
   bool preferRaw = false,
+  bool screenPreview = false,
 }) {
   var reader = context.reader;
   final chapterNumber = chapter ?? reader.chapter;
@@ -365,10 +386,10 @@ ReaderImageProvider _createImageProviderFromKey(
   // keep one stable key instead of waiting for the page to be admitted. The
   // admission used to flip the key after the preload had warmed the stamp-0
   // one, so the first frame of every turn requested an undecoded provider.
-  final stableStamp = reader.mode.isGallery
+  final stableStamp = !screenPreview && reader.mode.isGallery
       ? AcnetUpscaler.instance.upgradeStamp(diskCacheKey)
       : 0;
-  final enhanceStamp = preferRaw
+  final enhanceStamp = (preferRaw || screenPreview)
       ? 0
       : (stableStamp != 0 ? stableStamp : admittedStamp);
   return ReaderImageProvider(
@@ -378,11 +399,14 @@ ReaderImageProvider _createImageProviderFromKey(
     eid,
     page,
     enhanceStamp: enhanceStamp,
-    preferRaw: preferRaw,
-    enableResize: reader
-        .mode
-        .isContinuous, // For continuous mode, we need to resize the image to improve performance
-    decodeMaxWidth: _decodeWidthFor(context),
+    preferRaw: preferRaw || screenPreview,
+    // Continuous mode resizes for performance; a preview always does, because
+    // its whole job is to decode faster than the full page.
+    enableResize: screenPreview || reader.mode.isContinuous,
+    decodeMaxWidth: screenPreview
+        ? _previewWidthFor(context)
+        : _decodeWidthFor(context),
+    previewMaxPixels: screenPreview ? _previewPixelBudget : 0,
     translationKey: translationKey,
     legacyTranslationKey: legacyTranslationKey,
     translationConfig: translationConfig,

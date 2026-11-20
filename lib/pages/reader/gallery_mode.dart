@@ -136,6 +136,7 @@ class _GalleryModeState extends State<_GalleryMode>
     for (var i = shownStart; i < shownEnd; i++) {
       _measureImage(i);
       _probeImageSize(i + 1);
+      unawaited(_precachePreview(i));
     }
     // The page being read first: its bytes must be in flight before the
     // preload window's, otherwise the page you are looking at arrives after
@@ -174,7 +175,7 @@ class _GalleryModeState extends State<_GalleryMode>
       final (start, end) = getPageImagesRange(page);
       for (var i = start; i < end; i++) {
         _precacheImage(i + 1, context);
-        _precacheRawPreview(i + 1);
+        unawaited(_precachePreview(i));
         // The header is enough to lay a page out. Reading it now means the
         // turn does not wait for the (enhanced, large) decode to know whether
         // the page is a spread or which half to show.
@@ -196,37 +197,44 @@ class _GalleryModeState extends State<_GalleryMode>
     }
   }
 
-  /// Decodes the original scan of [page] as the preview under its enhanced
-  /// copy. Pages without an enhanced copy already decode the same bytes.
-  void _precacheRawPreview(int page) {
+  /// Warms the screen-sized first frame of [index] (0-based).
+  ///
+  /// This is what the page paints while its full-size decode - and, when it is
+  /// on, its enhanced copy - is still in flight. Decoding it at viewport width
+  /// costs a fraction of the scan, so the turn almost always finds it already
+  /// in the image cache instead of opening on the static placeholder.
+  Future<void> _precachePreview(int index) async {
+    if (!AcnetUpscaler.instance.isEnabled) return;
     final images = reader.images;
-    if (images == null || page < 1 || page > images.length) return;
-    if (isChapterCommentsPage(page)) return;
-    final key = images[page - 1];
-    // A page that has already been displayed has its base provider decoded;
-    // only a page that has never been shown needs the raw scan warmed.
-    if (_rawProviders.containsKey(key)) return;
-    unawaited(() async {
-      final eid =
-          reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ??
-          '0';
-      final diskKey = ImageDownloader.imageCacheKey(
-        key,
-        reader.type.comicSource?.key,
-        reader.cid,
-        eid,
-      );
-      final stamp = await AcnetUpscaler.instance.ensureStamp(diskKey);
-      if (stamp == 0 || !mounted) return;
-      try {
-        await precacheImage(
-          _createImageProviderFromKey(key, context, page, preferRaw: true),
-          context,
-        );
-      } catch (_) {
-        // The normal image path reports failures.
-      }
-    }());
+    if (images == null || index < 0 || index >= images.length) return;
+    // A page that has already been displayed has its full/final provider in
+    // memory; the preview would be a strictly worse copy of it.
+    if (_rawProviders.containsKey(images[index])) return;
+    final provider = _previewProvider(index);
+    final completer = Completer<void>();
+    final stream = provider.resolve(createLocalImageConfiguration(context));
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (info, _) {
+        if (!completer.isCompleted) completer.complete();
+        // Same grace period as precacheImage: keep the live reference until
+        // the next frame so the page can subscribe to it.
+        SchedulerBinding.instance.addPostFrameCallback((_) {
+          info.dispose();
+          stream.removeListener(listener);
+        });
+      },
+      onError: (_, __) {
+        stream.removeListener(listener);
+        if (!completer.isCompleted) completer.complete();
+      },
+      // A warm-up that is cancelled (reader closed, download cancelled) must
+      // not surface as an unhandled image error; the page's own widget reports
+      // real failures.
+      reportErrors: false,
+    );
+    stream.addListener(listener);
+    await completer.future;
   }
 
   // ----- Decoded images -----
@@ -240,7 +248,8 @@ class _GalleryModeState extends State<_GalleryMode>
   final _decoded = <ImageProvider, Size>{};
 
   /// Size listeners retained until visible image widgets take over.
-  final _watching = <ImageProvider, ({Set<int> indices, VoidCallback cancel})>{};
+  final _watching =
+      <ImageProvider, ({Set<int> indices, VoidCallback cancel})>{};
 
   /// Images whose loading placeholders need rebuilding after decode.
   final _awaitingDecode = <int>{};
@@ -271,14 +280,16 @@ class _GalleryModeState extends State<_GalleryMode>
   /// unknown: the raw scan, which decodes much faster than the sharp copy.
   ReaderImageProvider _previewProvider(int index) {
     final sharp = _displayProvider(index);
-    if (!AcnetUpscaler.instance.isEnabled || sharp.enhanceStamp == 0) {
-      return sharp;
-    }
+    // Without super resolution the normal provider is the scan; a resized
+    // copy would only add a second load of the same bytes.
+    if (!AcnetUpscaler.instance.isEnabled) return sharp;
+    // The final image is already decoded: there is nothing cheaper to show.
+    if (_hasFrame(sharp)) return sharp;
     return _createImageProviderFromKey(
       reader.images![index],
       context,
       index + 1,
-      preferRaw: true,
+      screenPreview: true,
     );
   }
 
@@ -299,22 +310,18 @@ class _GalleryModeState extends State<_GalleryMode>
           .readDimensions(() {
             if (!mounted) throw StateError('Reader closed');
           })
-          .then(
-            (size) {
-              _probingSizes.remove(page);
-              if (!mounted) return;
-              ComicImage.rememberPageSize(key, size);
-              if (reader.noteImageSize(page - 1, size)) {
-                _regroupPending = true;
-                _scheduleRegroup();
-              }
-              if (page == reader.page ||
-                  _awaitingDecode.contains(page - 1)) {
-                setState(() {});
-              }
-            },
-            onError: (Object _) => _probingSizes.remove(page),
-          ),
+          .then((size) {
+            _probingSizes.remove(page);
+            if (!mounted) return;
+            ComicImage.rememberPageSize(key, size);
+            if (reader.noteImageSize(page - 1, size)) {
+              _regroupPending = true;
+              _scheduleRegroup();
+            }
+            if (page == reader.page || _awaitingDecode.contains(page - 1)) {
+              setState(() {});
+            }
+          }, onError: (Object _) => _probingSizes.remove(page)),
     );
   }
 
@@ -442,10 +449,80 @@ class _GalleryModeState extends State<_GalleryMode>
     if (provider == _createImageProviderFromKey(key, context, index + 1)) {
       return true;
     }
-    // The gallery may be painting the raw layer while the sharp copy is being
-    // prepared; both describe this page.
+    // The gallery may be painting the preview or raw layer while the full
+    // copy is being prepared; all of them describe this page.
     return provider ==
-        _createImageProviderFromKey(key, context, index + 1, preferRaw: true);
+            _createImageProviderFromKey(
+              key,
+              context,
+              index + 1,
+              preferRaw: true,
+            ) ||
+        provider ==
+            _createImageProviderFromKey(
+              key,
+              context,
+              index + 1,
+              screenPreview: true,
+            );
+  }
+
+  /// Whether [provider] already has a decoded frame in the image cache.
+  bool _hasFrame(ImageProvider provider) {
+    final status = PaintingBinding.instance.imageCache.statusForKey(provider);
+    return !status.pending && (status.keepAlive || status.live);
+  }
+
+  /// Whether every image on [page] can paint its first frame right now.
+  bool _pagePreviewReady(int page) {
+    if (page < 1 || page > totalPages || isChapterCommentsPage(page)) {
+      return true;
+    }
+    final (start, end) = getPageImagesRange(page);
+    if (start >= end) return true;
+    for (var i = start; i < end; i++) {
+      if (!_hasFrame(_previewProvider(i)) && !_hasFrame(_displayProvider(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Waits, briefly, for [page]'s first frame.
+  ///
+  /// A turn used to start immediately and open on whatever slot the pager had
+  /// built; if the destination was still decoding, that slot was the white
+  /// placeholder. The wait is capped at 150 ms so a cold network page cannot
+  /// make the reader feel stuck; a warm preview lands well inside it.
+  Future<void> _ensurePagePreview(int page) async {
+    if (!mounted || _pagePreviewReady(page)) return;
+    final images = reader.images;
+    if (images == null) return;
+    final (start, end) = getPageImagesRange(page);
+    final pending = <Future<void>>[];
+    for (var i = start; i < end && i < images.length; i++) {
+      final preview = _previewProvider(i);
+      final sharp = _displayProvider(i);
+      final previewStatus = PaintingBinding.instance.imageCache.statusForKey(
+        preview,
+      );
+      final sharpStatus = PaintingBinding.instance.imageCache.statusForKey(
+        sharp,
+      );
+      if (previewStatus.pending || sharpStatus.pending) {
+        pending.add(_precachePreview(i));
+      } else {
+        // Nothing is in flight: a cold page may still take seconds. Start the
+        // preview, but do not make the turn wait for the network.
+        unawaited(_precachePreview(i));
+      }
+    }
+    if (pending.isEmpty) return;
+    try {
+      await Future.wait(pending).timeout(const Duration(milliseconds: 100));
+    } catch (_) {
+      // Timeout or decode failure: paint the best layer available.
+    }
   }
 
   void _noteImageSizes(Iterable<int> indices, Size size) {
@@ -786,7 +863,8 @@ class _GalleryModeState extends State<_GalleryMode>
               childSize: viewportSize,
               controller: photoViewControllers[index],
               initialScale: PhotoViewComputedScale.contained * spreadFactor,
-              minScale: PhotoViewComputedScale.contained *
+              minScale:
+                  PhotoViewComputedScale.contained *
                   math.min(1.0, spreadFactor),
               maxScale: PhotoViewComputedScale.covered * 10.0,
               child: buildPageImages(pageImages, startIndex),
@@ -905,6 +983,7 @@ class _GalleryModeState extends State<_GalleryMode>
       ReaderImageProvider image, {
       VoidCallback? onImageReady,
       bool track = true,
+      bool preview = false,
     }) {
       return ComicImage(
         gaplessPlayback: true,
@@ -913,6 +992,12 @@ class _GalleryModeState extends State<_GalleryMode>
         height: height,
         fit: fit,
         alignment: alignment,
+        // A preview is already a downscaled stand-in; filtering it again only
+        // costs raster time. The final layer stays sharp when the reader is
+        // at rest and drops to low while a turn animates.
+        filterQuality: preview || reader.isPageAnimating
+            ? FilterQuality.low
+            : FilterQuality.medium,
         loadingPlaceholder: _staticPagePlaceholder(),
         // The pager only builds the pages around the one on screen, so a turn
         // must start decoding at once. ScrollAwareImageProvider would postpone
@@ -925,39 +1010,52 @@ class _GalleryModeState extends State<_GalleryMode>
     }
 
     if (!AcnetUpscaler.instance.isEnabled) {
-      return bitmap(_createImageProviderFromKey(imageKey, context, page));
-    }
-    final sharp = _createImageProviderFromKey(imageKey, context, page);
-    // Once the sharp copy is decoded (or there is none yet), show it as the
-    // base. The layered shape is kept for the page's whole life, so when the
-    // provider stamp changes the widget (and its decoded frame) survives.
-    if (sharp.enhanceStamp == 0 || _isDecoded(sharp)) {
-      _rawProviders[imageKey] = sharp;
-      return _PageLayers(
-        base: bitmap(sharp),
-        sharpKind: null,
-        initiallyReady: false,
-        sharpIdentity: null,
-        sharpBuilder: (_) => null,
+      // Without an enhanced copy there is no second, much larger decode to
+      // hide: the normal provider is the scan itself and the preload window
+      // already keeps it warm.
+      return RepaintBoundary(
+        child: bitmap(_createImageProviderFromKey(imageKey, context, page)),
       );
     }
-    // Admitted, and the sharp copy is still decoding: the page's current
-    // provider is the warm base (or its raw scan when this page was never
-    // displayed before) and the sharp layer fades in over it.
-    final base =
-        _rawProviders[imageKey] ??
-        _createImageProviderFromKey(
-          imageKey,
-          context,
-          page,
-          preferRaw: true,
-        );
-    return _PageLayers(
-      base: bitmap(base, track: false),
-      sharpKind: _SharpLayerKind.bitmap,
-      initiallyReady: false,
-      sharpIdentity: sharp.enhanceStamp,
-      sharpBuilder: (onReady) => bitmap(sharp, onImageReady: onReady),
+    final sharp = _createImageProviderFromKey(imageKey, context, page);
+    // The final image is already decoded: draw it directly. The layered shape
+    // is kept for pages that still need a first frame, so when the provider
+    // stamp changes the widget (and its decoded frame) survives.
+    if (_isDecoded(sharp)) {
+      _rawProviders[imageKey] = sharp;
+      return RepaintBoundary(
+        child: _PageLayers(
+          base: bitmap(sharp),
+          sharpKind: null,
+          initiallyReady: false,
+          sharpIdentity: null,
+          sharpBuilder: (_) => null,
+        ),
+      );
+    }
+    // Still decoding: paint the screen-sized preview at once and fade the real
+    // page in over it. Without this the first frame of a turn was the page's
+    // background (white in the light theme) for as long as a full scan took to
+    // decode. It applies whether or not an enhanced copy exists.
+    final cachedBase = _rawProviders[imageKey];
+    final base = cachedBase ?? _previewProvider(page - 1);
+    return RepaintBoundary(
+      child: _PageLayers(
+        base: bitmap(base, track: false, preview: cachedBase == null),
+        sharpKind: _SharpLayerKind.bitmap,
+        initiallyReady: false,
+        sharpIdentity: sharp,
+        sharpBuilder: (onReady) => bitmap(
+          sharp,
+          onImageReady: () {
+            // Warm base for the next provider swap (raw -> enhanced copy).
+            if (_isCurrentImage(sharp, page - 1)) {
+              _rawProviders[imageKey] = sharp;
+            }
+            onReady();
+          },
+        ),
+      ),
     );
   }
 
@@ -986,7 +1084,9 @@ class _GalleryModeState extends State<_GalleryMode>
     if (size == null) {
       _awaitingDecode.add(imageIndex);
       return PhotoViewGalleryPageOptions(
-        filterQuality: FilterQuality.medium,
+        filterQuality: reader.isPageAnimating
+            ? FilterQuality.low
+            : FilterQuality.medium,
         controller: controller,
         imageProvider: _previewProvider(imageIndex),
         initialScale: initialScale,
@@ -1132,11 +1232,16 @@ class _GalleryModeState extends State<_GalleryMode>
   }
 
   @override
-  Future<void> animateToPage(int page) {
+  Future<void> animateToPage(int page) async {
+    // Surface-ready gate: start the slide only once the destination can paint
+    // a frame. The outgoing page stays on screen during the (capped) wait, so
+    // this is not a blank frame either.
+    await _ensurePagePreview(page);
+    if (!mounted) return;
     if ((page - controller.page!.round()).abs() > 1) {
       controller.jumpToPage(page > controller.page! ? page - 1 : page + 1);
     }
-    return controller.animateToPage(
+    await controller.animateToPage(
       page,
       duration: const Duration(milliseconds: 200),
       curve: Curves.ease,
@@ -1145,6 +1250,9 @@ class _GalleryModeState extends State<_GalleryMode>
 
   @override
   void toPage(int page) {
+    // No animation to cover a cold page: start its preview now anyway. The
+    // jump itself must stay synchronous so the reader/page model agree.
+    if (!_pagePreviewReady(page)) unawaited(_ensurePagePreview(page));
     controller.jumpToPage(page);
   }
 

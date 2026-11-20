@@ -54,6 +54,7 @@ class ReaderImageProvider
     this.chapterTitle = '',
     this.enhanceStamp = 0,
     this.preferRaw = false,
+    this.previewMaxPixels = 0,
   });
 
   final String imageKey;
@@ -101,6 +102,13 @@ class ReaderImageProvider
   /// let [loadImage] materialise the enhanced RGBA pixels, or a fling would
   /// still pay the 17~36 ms UI-isolate copy the fallback is meant to avoid.
   final bool preferRaw;
+
+  /// Pixel budget for a screen preview decode; 0 keeps the normal budget.
+  final int previewMaxPixels;
+
+  @override
+  int get decodePixelBudget =>
+      previewMaxPixels > 0 ? previewMaxPixels : super.decodePixelBudget;
 
   @override
   final bool enableResize;
@@ -379,6 +387,7 @@ class ReaderImageProvider
       // it in the key made every gallery provider change key with the viewport
       // (a rotation re-decoded pages that are drawn whole anyway).
       "${enableResize ? '@w$decodeMaxWidth' : ''}"
+      "${previewMaxPixels == 0 ? '' : '@px$previewMaxPixels'}"
       "${translationKey == null ? '' : '@tr:$translated'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
       "${preferRaw ? '~raw' : ''}";

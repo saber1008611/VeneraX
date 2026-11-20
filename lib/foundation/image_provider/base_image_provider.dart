@@ -19,6 +19,11 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   /// does not bound the pixel count of a very tall strip.
   static const int maxDecodePixels = 12 * 1024 * 1024;
 
+  /// Pixel budget used when [enableResize] decodes the image. Previews lower
+  /// it so a very tall strip cannot turn its cheap first frame into a
+  /// full-size decode again.
+  int get decodePixelBudget => maxDecodePixels;
+
   /// Width, in physical pixels, the reader paints this image at; 0 when the
   /// caller cannot know it.
   ///
@@ -42,8 +47,9 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     // nothing.
     var targetWidth = width <= maxWidth ? width : maxWidth;
     var targetHeight = (height * targetWidth / width).round();
-    if (targetWidth * targetHeight > maxDecodePixels) {
-      final ratio = sqrt(maxDecodePixels / (targetWidth * targetHeight));
+    final budget = decodePixelBudget;
+    if (targetWidth * targetHeight > budget) {
+      final ratio = sqrt(budget / (targetWidth * targetHeight));
       targetWidth = (targetWidth * ratio).round();
       targetHeight = (targetHeight * ratio).round();
     }
@@ -63,7 +69,10 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     // resize if too large
     if (width * height > maxImagePixel) {
       final ratio = sqrt(maxImagePixel / (width * height));
-      return TargetImageSize(width: (width * ratio).round(), height: (height * ratio).round());
+      return TargetImageSize(
+        width: (width * ratio).round(),
+        height: (height * ratio).round(),
+      );
     }
     return TargetImageSize(width: width, height: height);
   }
@@ -170,8 +179,9 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         if (data.length < 2 * 1024) {
           // data is too short, it's likely that the data is text, not image
           try {
-            var text =
-                const Utf8Codec(allowMalformed: false).decoder.convert(data);
+            var text = const Utf8Codec(
+              allowMalformed: false,
+            ).decoder.convert(data);
             throw Exception("Expected image data, but got text: $text");
           } catch (e) {
             // ignore
