@@ -155,21 +155,32 @@ class _GalleryModeState extends State<_GalleryMode>
           i == startPage - 1 || (i > startPage && i <= startPage + decodeAhead);
       _cachePage(i, shouldPreCache);
     }
-    // A turn reaches these two next. When the page has an enhanced copy the
+    // A turn reaches these two next. When a page has an enhanced copy the
     // gallery draws its raw scan underneath until the sharp decode lands, so
-    // that layer has to be ready before the tap rather than during it.
-    // A turn reaches these two next. Decode them whatever the preload setting
-    // says: a tap must not open on a blank page just because the decoder is
-    // only starting now. `precacheImage` dedupes with the loop above.
-    _precacheImage(startPage - 1, context);
-    _precacheImage(startPage + 1, context);
-    _precacheRawPreview(startPage - 1);
-    _precacheRawPreview(startPage + 1);
-    // The header is enough to lay a page out. Reading it now means the turn
-    // does not have to wait for the (enhanced, large) decode to know whether
-    // the page is a spread or which half to show.
-    _probeImageSize(startPage - 1);
-    _probeImageSize(startPage + 1);
+    // that layer has to be ready before the tap rather than during it. Decode
+    // them whatever the preload setting says: a tap must not open on a blank
+    // page just because the decoder is only starting now. `precacheImage`
+    // dedupes with the loop above.
+    //
+    // These helpers take *image* numbers, while [startPage] is a gallery page
+    // number. On a two-image screen the two differ, so walk each neighbour's
+    // image range instead of assuming one image per page: otherwise the wrong
+    // images were warmed and the incoming spread still opened on its white
+    // placeholder.
+    for (final page in [startPage - 1, startPage + 1]) {
+      if (page <= 0 || page > totalPages || isChapterCommentsPage(page)) {
+        continue;
+      }
+      final (start, end) = getPageImagesRange(page);
+      for (var i = start; i < end; i++) {
+        _precacheImage(i + 1, context);
+        _precacheRawPreview(i + 1);
+        // The header is enough to lay a page out. Reading it now means the
+        // turn does not wait for the (enhanced, large) decode to know whether
+        // the page is a spread or which half to show.
+        _probeImageSize(i + 1);
+      }
+    }
   }
 
   void _cachePage(int page, bool shouldPreCache) {
