@@ -1,9 +1,9 @@
+import 'dart:async';
+
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/log.dart';
-import 'package:venera/foundation/perf_probe.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/utils/io.dart';
 
@@ -81,9 +81,11 @@ class CacheManager {
 
   static CacheManager? instance;
 
-  late Database _db;
+  late final DatabaseIsolate _db;
 
   late final Future<void> ready;
+
+  bool _opened = false;
 
   int? _currentSize;
 
@@ -94,66 +96,51 @@ class CacheManager {
 
   int _limitSize = 2 * 1024 * 1024 * 1024;
 
-  static Future<int> _scanDir(String dbPath, String dir) async {
-    // Runs on a fresh connection inside an isolate rather than sharing the
-    // main isolate's handle: the sqlite3 package attaches a NativeFinalizer to
-    // every Database, so a wrapper built from a shared pointer could close the
-    // connection the main isolate is still using (double-free / use-after-free,
-    // a native heap abort). isolateOp serializes on the gateway chain so this
-    // scan never runs concurrently with another background DB isolate.
-    var res = await DatabaseGateway.instance.isolateOp(dbPath, (db) async {
-      int totalSize = 0;
-      List<String> unmanagedFiles = [];
-      await for (var file in Directory(
-        dir,
-      ).list(recursive: true, followLinks: false)) {
-        if (file is File) {
-          var size = await file.length();
-          var segments = file.uri.pathSegments;
-          var name = segments.last;
-          var dir = segments.elementAtOrNull(segments.length - 2) ?? "*";
-          var res = db.select(
-            '''
-                SELECT 1 FROM cache
-                WHERE dir = ? AND name = ?
-                LIMIT 1
-              ''',
-            [dir, name],
-          );
-          if (res.isEmpty) {
-            unmanagedFiles.add(file.path);
-          } else {
-            totalSize += size;
-          }
-        }
+  /// Scans the cache directory against the database. Runs after the worker is
+  /// ready, so the UI isolate only performs async file IO.
+  Future<int> _scanDir() async {
+    final rows = await _db.select('SELECT dir, name FROM cache');
+    final managed = <String>{
+      for (final row in rows) '${row['dir']}/${row['name']}',
+    };
+    var totalSize = 0;
+    final unmanaged = <String>[];
+    await for (final entity in Directory(
+      _cachePath,
+    ).list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final segments = entity.uri.pathSegments;
+      final name = segments.last;
+      final dir = segments.elementAtOrNull(segments.length - 2) ?? '*';
+      if (managed.contains('$dir/$name')) {
+        totalSize += await entity.length();
+      } else {
+        unmanaged.add(entity.path);
       }
-      return {'totalSize': totalSize, 'unmanagedFiles': unmanagedFiles};
-    });
-    // delete unmanaged files
-    // Only modify the database in the main isolate to avoid deadlock
-    for (var filePath in res['unmanagedFiles'] as List<String>) {
-      var file = File(filePath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      var segments = file.uri.pathSegments;
-      var name = segments.last;
-      var dir = segments.elementAtOrNull(segments.length - 2) ?? "*";
-      CacheManager()._db.execute(
-        '''
-        DELETE FROM cache
-        WHERE dir = ? AND name = ?
-      ''',
-        [dir, name],
-      );
     }
-    return res['totalSize'] as int;
+    for (final filePath in unmanaged) {
+      try {
+        await File(filePath).delete();
+      } catch (_) {}
+    }
+    return totalSize;
   }
 
   CacheManager._create(this._cachePath, this._dbPath) {
     Directory(_cachePath).createSync(recursive: true);
-    _db = DatabaseGateway.instance.openManaged(_dbPath);
-    _db.execute('''
+    ready = _open().catchError((Object error, StackTrace stack) {
+      Log.error('Cache', 'Failed to open cache database: $error', stack);
+    });
+  }
+
+  Future<void> _open() async {
+    final worker = await DatabaseIsolate.spawn(
+      _dbPath,
+      walAutocheckpoint: 1000,
+    );
+    _db = worker;
+    _opened = true;
+    await _db.execute('''
       CREATE TABLE IF NOT EXISTS cache (
         key TEXT PRIMARY KEY NOT NULL,
         dir TEXT NOT NULL,
@@ -162,17 +149,22 @@ class CacheManager {
         type TEXT
       )
     ''');
-    _db.execute('''
+    await _db.execute('''
       CREATE INDEX IF NOT EXISTS cache_file_location ON cache (dir, name)
     ''');
-    ready = _scanDir(_dbPath, _cachePath)
-        .then((value) async {
-          _currentSize = value;
-          await checkCache();
-        })
-        .catchError((Object error, StackTrace stack) {
-          Log.error('Cache', 'Failed to scan cache: $error', stack);
-        });
+    _currentSize = await _scanDir();
+    await checkCache();
+  }
+
+  /// Releases the background database connection. Only needed when the
+  /// singleton is replaced (tests); the app keeps one manager per process.
+  Future<void> close() async {
+    try {
+      await ready;
+    } catch (_) {}
+    if (!_opened) return;
+    _opened = false;
+    await _db.close();
   }
 
   /// Get the singleton instance of CacheManager.
@@ -211,26 +203,50 @@ class CacheManager {
   ]) async {
     // Startup cleanup must not classify a partially written file as an orphan.
     await ready;
-    await delete(key);
-    this.dir++;
-    this.dir %= 100;
-    var dir = this.dir;
-    var name = md5.convert(key.codeUnits).toString();
-    var file = File('$cachePath/$dir/$name');
+    final name = md5.convert(key.codeUnits).toString();
+    // Stable two-character shard: a rewrite of the same key lands on the same
+    // path, so the hot path needs one UPSERT instead of SELECT + DELETE +
+    // INSERT. Old rows keep their stored location and are cleaned on scan.
+    final dir = name.substring(0, 2);
+    final file = File('$_cachePath/$dir/$name');
+    final previous = await _db.select(
+      'SELECT dir, name FROM cache WHERE key = ? LIMIT 1',
+      [key],
+    );
+    var oldSize = 0;
+    if (previous.isNotEmpty) {
+      final oldDir = previous.first['dir'] as String;
+      final oldName = previous.first['name'] as String;
+      final oldPath = '$_cachePath/$oldDir/$oldName';
+      if (oldPath != file.path) {
+        final old = File(oldPath);
+        if (await old.exists()) {
+          oldSize = await old.length();
+          try {
+            await old.delete();
+          } catch (_) {}
+        }
+      } else if (await file.exists()) {
+        oldSize = await file.length();
+      }
+    }
     await file.create(recursive: true);
     await file.writeAsBytes(data);
-    var expires = DateTime.now().millisecondsSinceEpoch + duration;
-    PerfProbe.sync(
-      'cache.write',
-      () => _db.execute(
-        '''
-      INSERT OR REPLACE INTO cache (key, dir, name, expires) VALUES (?, ?, ?, ?)
+    final expires = DateTime.now().millisecondsSinceEpoch + duration;
+    await _db.execute(
+      '''
+      INSERT INTO cache (key, dir, name, expires, type)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        dir = excluded.dir,
+        name = excluded.name,
+        expires = excluded.expires,
+        type = excluded.type
     ''',
-        [key, dir.toString(), name, expires],
-      ),
+      [key, dir, name, expires, null],
     );
     if (_currentSize != null) {
-      _currentSize = _currentSize! + data.length;
+      _currentSize = _currentSize! - oldSize + data.length;
     }
     checkCacheIfRequired();
   }
@@ -243,64 +259,54 @@ class CacheManager {
     String key, [
     int duration = 7 * 24 * 60 * 60 * 1000,
   ]) async {
-    var res = PerfProbe.sync(
-      'cache.find',
-      () => _db.select(
-        '''
-      SELECT * FROM cache
-      WHERE key = ?
-    ''',
-        [key],
-      ),
+    await ready;
+    final res = await _db.select(
+      'SELECT dir, name, expires FROM cache WHERE key = ? LIMIT 1',
+      [key],
     );
     if (res.isEmpty) {
       return null;
     }
-    var row = res.first;
-    var dir = row[1] as String;
-    var name = row[2] as String;
-    var expires = row[3] as int;
-    var file = File('$cachePath/$dir/$name');
-    var now = DateTime.now().millisecondsSinceEpoch;
+    final row = res.first;
+    final dir = row['dir'] as String;
+    final name = row['name'] as String;
+    final expires = row['expires'] as int;
+    final file = File('$_cachePath/$dir/$name');
+    final now = DateTime.now().millisecondsSinceEpoch;
     if (expires < now) {
-      // expired
-      _db.execute(
-        '''
-        DELETE FROM cache
-        WHERE key = ?
-      ''',
-        [key],
-      );
-      if (await file.exists()) {
-        await file.delete();
-      }
+      await _removeEntry(key, dir, name);
       return null;
     }
     if (await file.exists()) {
-      // update time
-      var expires = now + duration;
-      PerfProbe.sync(
-        'cache.touch',
-        () => _db.execute(
-          '''
-        UPDATE cache
-        SET expires = ?
-        WHERE key = ?
-      ''',
-          [expires, key],
-        ),
-      );
+      // Sliding expiry only needs to move while the entry is close to expiry;
+      // rewriting it on every hit was a synchronous 10-14 ms UI stall.
+      if (expires - now < duration ~/ 2) {
+        unawaited(
+          _db
+              .execute('UPDATE cache SET expires = ? WHERE key = ?', [
+                now + duration,
+                key,
+              ])
+              .catchError((Object _) {}),
+        );
+      }
       return file;
     } else {
-      _db.execute(
-        '''
-        DELETE FROM cache
-        WHERE key = ?
-      ''',
-        [key],
-      );
+      await _db.execute('DELETE FROM cache WHERE key = ?', [key]);
     }
     return null;
+  }
+
+  Future<void> _removeEntry(String key, String dir, String name) async {
+    final file = File('$_cachePath/$dir/$name');
+    if (await file.exists()) {
+      final size = await file.length();
+      if (_currentSize != null) _currentSize = _currentSize! - size;
+      try {
+        await file.delete();
+      } catch (_) {}
+    }
+    await _db.execute('DELETE FROM cache WHERE key = ?', [key]);
   }
 
   bool _isChecking = false;
@@ -309,7 +315,11 @@ class CacheManager {
   /// Only check cache if current size is greater than limit size.
   void checkCacheIfRequired() {
     if (_currentSize != null && _currentSize! > _limitSize) {
-      checkCache();
+      unawaited(
+        checkCache().catchError((Object error, StackTrace stack) {
+          Log.error('Cache', 'Failed to trim cache: $error', stack);
+        }),
+      );
     }
   }
 
@@ -321,144 +331,107 @@ class CacheManager {
       return;
     }
     _isChecking = true;
-    var res = _db.select(
-      '''
-      SELECT * FROM cache
-      WHERE expires < ?
-    ''',
-      [DateTime.now().millisecondsSinceEpoch],
-    );
-    for (var row in res) {
-      var dir = row[1] as String;
-      var name = row[2] as String;
-      var file = File('$cachePath/$dir/$name');
-      if (await file.exists()) {
-        var size = await file.length();
-        _currentSize = _currentSize! - size;
-        await file.delete();
-      }
-    }
-    if (res.isNotEmpty) {
-      _db.execute(
-        '''
-      DELETE FROM cache
-      WHERE expires < ?
-    ''',
-        [DateTime.now().millisecondsSinceEpoch],
+    try {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final expired = await _db.select(
+        'SELECT key, dir, name FROM cache WHERE expires < ?',
+        [now],
       );
-    }
-
-    while (_currentSize != null && _currentSize! > _limitSize) {
-      var res = _db.select('''
-        SELECT * FROM cache
-        ORDER BY expires ASC
-        limit 10
-      ''');
-      if (res.isEmpty) {
-        // There are many files unmanaged by the cache manager.
-        // Clear all cache.
-        await Directory(cachePath).delete(recursive: true);
-        Directory(cachePath).createSync(recursive: true);
-        break;
-      }
-      for (var row in res) {
-        var key = row[0] as String;
-        var dir = row[1] as String;
-        var name = row[2] as String;
-        var file = File('$cachePath/$dir/$name');
+      for (final row in expired) {
+        final dir = row['dir'] as String;
+        final name = row['name'] as String;
+        final file = File('$_cachePath/$dir/$name');
         if (await file.exists()) {
-          var size = await file.length();
-          await file.delete();
-          _db.execute(
-            '''
-            DELETE FROM cache
-            WHERE key = ?
-          ''',
-            [key],
-          );
-          _currentSize = _currentSize! - size;
-          if (_currentSize! <= _limitSize) {
-            break;
-          }
-        } else {
-          _db.execute(
-            '''
-            DELETE FROM cache
-            WHERE key = ?
-          ''',
-            [key],
-          );
+          final size = await file.length();
+          if (_currentSize != null) _currentSize = _currentSize! - size;
+          try {
+            await file.delete();
+          } catch (_) {}
         }
       }
+      if (expired.isNotEmpty) {
+        await _db.execute('DELETE FROM cache WHERE expires < ?', [now]);
+      }
+
+      while (_currentSize != null && _currentSize! > _limitSize) {
+        final rows = await _db.select(
+          'SELECT key, dir, name FROM cache ORDER BY expires ASC LIMIT 10',
+        );
+        if (rows.isEmpty) {
+          // There are many files unmanaged by the cache manager.
+          // Clear all cache.
+          if (await Directory(_cachePath).exists()) {
+            await Directory(_cachePath).delete(recursive: true);
+          }
+          Directory(_cachePath).createSync(recursive: true);
+          break;
+        }
+        for (final row in rows) {
+          final key = row['key'] as String;
+          final dir = row['dir'] as String;
+          final name = row['name'] as String;
+          final file = File('$_cachePath/$dir/$name');
+          if (await file.exists()) {
+            final size = await file.length();
+            try {
+              await file.delete();
+            } catch (_) {}
+            _currentSize = _currentSize! - size;
+          }
+          await _db.execute('DELETE FROM cache WHERE key = ?', [key]);
+          if (_currentSize! <= _limitSize) break;
+        }
+      }
+    } finally {
+      _isChecking = false;
     }
-    _isChecking = false;
   }
 
   /// Delete cache by key.
   Future<void> delete(String key) async {
-    var res = _db.select(
-      '''
-      SELECT * FROM cache
-      WHERE key = ?
-    ''',
+    await ready;
+    final res = await _db.select(
+      'SELECT dir, name FROM cache WHERE key = ? LIMIT 1',
       [key],
     );
     if (res.isEmpty) {
       return;
     }
-    var row = res.first;
-    var dir = row[1] as String;
-    var name = row[2] as String;
-    var file = File('$cachePath/$dir/$name');
-    var fileSize = 0;
-    if (await file.exists()) {
-      fileSize = await file.length();
-      await file.delete();
-    }
-    _db.execute(
-      '''
-      DELETE FROM cache
-      WHERE key = ?
-    ''',
-      [key],
+    await _removeEntry(
+      key,
+      res.first['dir'] as String,
+      res.first['name'] as String,
     );
-    if (_currentSize != null) {
-      _currentSize = _currentSize! - fileSize;
-    }
   }
 
   /// Deletes every cache entry whose key starts with [prefix], returning the
   /// number removed. Used to invalidate a scope of derived cache (e.g. all
   /// translated pages of one comic) without touching unrelated entries.
   Future<int> deleteByPrefix(String prefix) async {
-    var rows = _db.select(
-      '''
-      SELECT key, dir, name FROM cache
-      WHERE key LIKE ? ESCAPE '\\'
-    ''',
+    await ready;
+    final rows = await _db.select(
+      "SELECT key, dir, name FROM cache WHERE key LIKE ? ESCAPE '\\'",
       ['${_escapeLike(prefix)}%'],
     );
-    var removed = 0;
-    for (var row in rows) {
-      var dir = row[1] as String;
-      var name = row[2] as String;
-      var file = File('$cachePath/$dir/$name');
+    for (final row in rows) {
+      final dir = row['dir'] as String;
+      final name = row['name'] as String;
+      final file = File('$_cachePath/$dir/$name');
       if (await file.exists()) {
         if (_currentSize != null) {
           _currentSize = _currentSize! - await file.length();
         }
-        await file.delete();
+        try {
+          await file.delete();
+        } catch (_) {}
       }
-      removed++;
     }
-    _db.execute(
-      '''
-      DELETE FROM cache
-      WHERE key LIKE ? ESCAPE '\\'
-    ''',
-      ['${_escapeLike(prefix)}%'],
-    );
-    return removed;
+    if (rows.isNotEmpty) {
+      await _db.execute("DELETE FROM cache WHERE key LIKE ? ESCAPE '\\'", [
+        '${_escapeLike(prefix)}%',
+      ]);
+    }
+    return rows.length;
   }
 
   /// Escapes LIKE wildcards so a prefix containing '%' or '_' matches literally.
@@ -471,11 +444,12 @@ class CacheManager {
 
   /// Delete all cache.
   Future<void> clear() async {
-    await Directory(cachePath).delete(recursive: true);
-    Directory(cachePath).createSync(recursive: true);
-    _db.execute('''
-      DELETE FROM cache
-    ''');
+    await ready;
+    if (await Directory(_cachePath).exists()) {
+      await Directory(_cachePath).delete(recursive: true);
+    }
+    Directory(_cachePath).createSync(recursive: true);
+    await _db.execute('DELETE FROM cache');
     _currentSize = 0;
   }
 }

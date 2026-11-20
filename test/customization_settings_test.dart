@@ -52,6 +52,7 @@ void main() {
     LocalManager().path = '${temp.path}/comics';
     appdata.settings['language'] = 'zh-CN';
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await CacheManager().ready;
     final provider = LlmProvider(
@@ -72,6 +73,7 @@ void main() {
   tearDown(() async {
     await CacheManager.instance?.ready;
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     appdata.settings[CacheManager.directorySetting] = '';
     appdata.settings['imageTranslationProviders'] = [];

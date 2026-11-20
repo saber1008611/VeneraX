@@ -10,6 +10,12 @@ const Set<PointerDeviceKind> _kTouchLikeDeviceTypes = <PointerDeviceKind>{
 
 const double _kChangeChapterOffset = 160;
 
+/// Draw continuous pages from their enhanced bitmap instead of the external
+/// texture layer. The texture path is faster on paper, but mixing it with the
+/// scroll raster makes the page content move unevenly; the bitmap keeps the
+/// same sharp image before and after the scroll settles, so there is no swap.
+const bool _kUsePageTextures = true;
+
 class _ContinuousMode extends StatefulWidget {
   const _ContinuousMode({super.key});
 
@@ -179,21 +185,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// simpleperf profile of the reader).
   List<String> _entryKeyNames = const [];
 
-  /// Pages whose raw scan has already been shown in this reader session.
-  /// Used to decide whether a later enhancement needs the layered transition
-  /// or can be painted directly on first appearance.
-  final Set<String> _rawShownKeys = <String>{};
-
   /// Placeholder height/width chosen for an undecoded page from its chapter's
   /// already-known page sizes, keyed by image URL.
   final Map<String, double> _placeholderAspectRatios = <String, double>{};
-
-  void _noteRawShown(String key) {
-    if (!_rawShownKeys.add(key)) return;
-    if (_rawShownKeys.length > 64) {
-      _rawShownKeys.remove(_rawShownKeys.first);
-    }
-  }
 
   /// Entry index by item key, rebuilt with [_entries].
   ///
@@ -1566,17 +1560,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
       eid,
     );
     final upscaler = AcnetUpscaler.instance;
-    // Pack the three independent signals into disjoint bits. The old
-    // `stamp * 2 + texture + 4` collided: (stamp 2, no texture, still) and
-    // (stamp 0, no texture, scrolling) both produced 4, so a page could keep
-    // its old provider across a scroll transition. The low bit is the scroll
-    // state, the next bit is the texture state, and the stamp owns the rest.
-    return upscaler.upgradeStampFor(diskKey, entry.page) * 4 +
-        (upscaler.textureFor(diskKey) != null ? 2 : 0) +
-        // Rebuild the page when a scroll starts or settles, so it can drop
-        // back to the raw scan while moving and take the sharp copy again
-        // once the view is still.
-        (AcnetUpscaler.activelyScrolling ? 1 : 0);
+    // Rebuild only when this page's enhanced copy (or the texture standing in
+    // for it) changes. The scroll state is deliberately *not* part of this
+    // value: rebuilding every page when a fling starts and again when it
+    // settles re-binds the visible image twice, which is what made the content
+    // pop and stutter instead of following the finger.
+    return upscaler.upgradeStampFor(diskKey, entry.page) * 2 +
+        (upscaler.textureFor(diskKey) != null ? 1 : 0);
   }
 
   /// Reserves the height an undecoded page will eventually occupy.
@@ -1689,67 +1679,63 @@ class _ContinuousModeState extends State<_ContinuousMode>
         onDispose: (state) => imageStates.remove(state),
         onImageReady: onImageReady,
       );
-      final rawShown = _rawShownKeys.contains(key);
-      // While the view is moving, every page draws its raw scan through the
-      // normal image layer. External textures are composited through a
-      // separate surface path; mixing them with bitmaps during a drag makes
-      // the page content appear to move in steps even though the scroll offset
-      // is perfectly smooth. Textures and enhanced bitmaps come back in the
-      // rebuild that follows the scroll settling.
-      if (AcnetUpscaler.activelyScrolling) {
-        _noteRawShown(key);
-        return bitmap(preferRaw: true);
-      }
-      // Vertical scrolling only: the texture path needs a bounded width to work
-      // out the page height from its aspect ratio.
-      final textureSlot = _pageTextureFromKey(
-        key,
-        context,
-        page,
-        chapter: entry.chapter,
-      );
-      if (textureSlot != null) {
-        final sharp = PageTextureView(slot: textureSlot);
-        if (!rawShown) return sharp;
-        return _LayeredSharpSwap(
-          identity: key,
-          raw: bitmap(preferRaw: true),
-          sharpBuilder: (_) => sharp,
-          initiallyReady: true,
-        );
-      }
-      final bands = _enhancedBandsOf(key, page);
-      if (bands != null) {
-        final sharp = BandedPage(
-          data: bands,
-          width: width,
-          height: height,
-          fit: BoxFit.contain,
-        );
-        if (!rawShown) return sharp;
-        return _LayeredSharpSwap(
-          identity: key,
-          raw: bitmap(preferRaw: true),
-          sharpBuilder: (_) => sharp,
-          initiallyReady: true,
-        );
-      }
+      // The raw scan is the one layer that is always present, always the same
+      // provider, and never replaced when the enhanced copy arrives. This is
+      // the mihon-webdav invariant: the visible page view is not re-bound, so
+      // there is no frame in which it has no bitmap to paint.
+      final raw = bitmap(preferRaw: true);
+      if (!upscaler.isEnabled) return raw;
+
       final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
-      if (sharpStamp == 0) {
-        _noteRawShown(key);
-        return bitmap(preferRaw: true);
+      PageTextureSlot? textureSlot;
+      if (_kUsePageTextures) {
+        // Vertical scrolling only: the texture path needs a bounded width to
+        // work out the page height from its aspect ratio.
+        textureSlot = _pageTextureFromKey(
+          key,
+          context,
+          page,
+          chapter: entry.chapter,
+        );
       }
-      if (!rawShown) {
-        return bitmap(preferRaw: false);
-      }
-      // mihon-webdav's order: enhanced layer underneath, raw layer on top.
-      // The raw layer fades out only after the enhanced layer reports ready,
-      // so there is never a transparent frame between them.
-      return _LayeredSharpSwap(
-        identity: key,
-        raw: bitmap(preferRaw: true),
-        sharpBuilder: (onReady) =>
-            bitmap(preferRaw: false, onImageReady: onReady),
+      final bands = textureSlot == null ? _enhancedBandsOf(key, page) : null;
+      final _SharpLayerKind? kind = textureSlot != null
+          ? _SharpLayerKind.texture
+          : bands != null
+          ? _SharpLayerKind.bands
+          : sharpStamp != 0
+          ? _SharpLayerKind.bitmap
+          : null;
+      // Even a page that has no enhanced copy yet keeps this shape. The raw
+      // image therefore stays the same element when the enhanced copy lands,
+      // instead of being torn down and resolved again (which is a blank frame
+      // whenever the image cache no longer holds it).
+      return _PageLayers(
+        base: raw,
+        sharpKind: kind,
+        // A texture or band layer paints its pixels the moment it is built;
+        // only the bitmap variant has to tell us when its decode finished.
+        initiallyReady: kind != null && kind != _SharpLayerKind.bitmap,
+        // Changes only when the enhanced copy itself changes. Re-using the
+        // same value across rebuilds is what keeps the raw layer faded out.
+        sharpIdentity: textureSlot?.textureId ?? sharpStamp,
+        sharpBuilder: (onReady) {
+          switch (kind) {
+            case _SharpLayerKind.texture:
+              return PageTextureView(slot: textureSlot!);
+            case _SharpLayerKind.bands:
+              return BandedPage(
+                data: bands!,
+                width: width,
+                height: height,
+                fit: BoxFit.contain,
+              );
+            case _SharpLayerKind.bitmap:
+              return bitmap(preferRaw: false, onImageReady: onReady);
+            case null:
+              return null;
+          }
+        },
       );
     }
 
@@ -2989,101 +2975,139 @@ class _ProgressPainter extends CustomPainter {
 /// has actually decoded. Then only the top layer fades out (120ms), so there is
 /// no transparent frame and no second independently-sized image appearing
 /// over the first one.
-class _LayeredSharpSwap extends StatefulWidget {
-  const _LayeredSharpSwap({
-    required this.identity,
-    required this.raw,
+enum _SharpLayerKind { texture, bands, bitmap }
+
+/// One page, in the same widget shape for its whole life.
+///
+/// [base] (the raw scan) is always in the tree and always on top. The enhanced
+/// layer is inserted *underneath* it, and the raw layer is faded out only once
+/// the enhanced layer has actually been painted. If the enhanced layer later
+/// disappears (its texture slot was recycled), the raw layer is put back in the
+/// same frame instead of leaving a transparent one.
+///
+/// This mirrors mihon-webdav's `setProcessedSource`: the view that is already
+/// showing the page is never re-bound, and the incoming copy is only revealed
+/// after its own ready callback. Nothing here depends on the scroll state, so a
+/// fling never rebuilds or re-binds the visible image.
+class _PageLayers extends StatefulWidget {
+  const _PageLayers({
+    required this.base,
+    required this.sharpKind,
+    required this.initiallyReady,
+    required this.sharpIdentity,
     required this.sharpBuilder,
-    this.initiallyReady = false,
   });
 
-  final String identity;
-  final Widget raw;
+  final Widget base;
+  final _SharpLayerKind? sharpKind;
 
-  /// Built lazily so the enhanced layer can hand us its on-ready callback.
-  final Widget Function(VoidCallback onReady) sharpBuilder;
-
-  /// Texture/band layers are already painted when the widget is built; they
-  /// do not have a decode callback of their own.
+  /// Texture and band layers paint their pixels as soon as they are built;
+  /// the bitmap variant reports readiness through the builder's callback.
   final bool initiallyReady;
 
+  /// Identifies the enhanced copy itself. A new value means a different copy
+  /// is being installed underneath, so the raw layer has to cover it again
+  /// until it is painted.
+  final Object? sharpIdentity;
+
+  final Widget? Function(VoidCallback onReady) sharpBuilder;
+
+  bool get hasSharp => sharpKind != null;
+
   @override
-  State<_LayeredSharpSwap> createState() => _LayeredSharpSwapState();
+  State<_PageLayers> createState() => _PageLayersState();
 }
 
-class _LayeredSharpSwapState extends State<_LayeredSharpSwap>
-    with SingleTickerProviderStateMixin {
-  static final Set<String> _adoptedIdentities = <String>{};
-
-  late final AnimationController _controller;
-  late final Animation<double> _rawOpacity;
-  bool _sharpReady = false;
-  bool _adopted = false;
+class _PageLayersState extends State<_PageLayers> {
+  bool _baseVisible = true;
+  bool _instant = true;
 
   @override
   void initState() {
     super.initState();
-    _adopted = _adoptedIdentities.contains(widget.identity);
-    if (widget.initiallyReady) {
-      _sharpReady = true;
-      // A texture/band layer reports "ready" before the compositor has
-      // actually produced its first frame. Starting the 120 ms fade in the
-      // same frame occasionally revealed a blank sharp layer (the "sometimes
-      // it flashes" case). Give it two frames to reach the screen first.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _startReveal();
-        });
-      });
+    if (widget.hasSharp && widget.initiallyReady) _revealAfterRaster();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PageLayers oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.hasSharp) {
+      // No enhanced copy any more. Snap the raw layer back; fading here would
+      // expose an empty layer for 120 ms.
+      _baseVisible = true;
+      _instant = true;
+      return;
     }
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 120),
-    );
-    _rawOpacity = Tween<double>(
-      begin: 1,
-      end: 0,
-    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOut));
+    final changed = !oldWidget.hasSharp ||
+        oldWidget.sharpKind != widget.sharpKind ||
+        oldWidget.sharpIdentity != widget.sharpIdentity;
+    if (!changed) return;
+    _baseVisible = true;
+    _instant = true;
+    if (widget.initiallyReady) _revealAfterRaster();
+  }
+
+  void _reveal() {
+    if (!mounted || !widget.hasSharp || !_baseVisible) return;
+    setState(() {
+      _instant = false;
+      _baseVisible = false;
+    });
   }
 
   void _onSharpReady() {
-    if (!mounted) return;
-    _sharpReady = true;
-    _startReveal();
+    if (!mounted || !widget.hasSharp) return;
+    _reveal();
   }
 
-  void _startReveal() {
-    if (!mounted || _adopted || !_sharpReady || _controller.isAnimating) {
-      return;
+  /// Waits until a frame containing the enhanced layer has been rasterized.
+  ///
+  /// A post-frame callback only proves the layer was built; for an external
+  /// texture that is not the same as its first frame having been sampled. The
+  /// frame-timing callback fires after the raster thread finished, which is the
+  /// earliest point at which fading the raw layer cannot expose an empty
+  /// texture. The timer covers platforms that do not report frame timings.
+  void _revealAfterRaster() {
+    if (!mounted || !widget.hasSharp) return;
+    final scheduler = SchedulerBinding.instance;
+    var done = false;
+    void finish() {
+      if (done || !mounted) return;
+      done = true;
+      _reveal();
     }
-    _controller.forward(from: _controller.value).whenComplete(() {
-      if (mounted && _sharpReady) {
-        _adoptedIdentities.add(widget.identity);
-        if (_adoptedIdentities.length > 64) {
-          _adoptedIdentities.remove(_adoptedIdentities.first);
-        }
-        setState(() => _adopted = true);
-      }
+
+    void onTimings(List<FrameTiming> timings) {
+      if (timings.isEmpty) return;
+      scheduler.removeTimingsCallback(onTimings);
+      finish();
+    }
+
+    scheduler.addTimingsCallback(onTimings);
+    scheduler.scheduleFrame();
+    Future<void>.delayed(const Duration(milliseconds: 80), () {
+      scheduler.removeTimingsCallback(onTimings);
+      finish();
     });
   }
 
   @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final sharp = widget.sharpBuilder(_onSharpReady);
-    if (_adopted) return sharp;
+    final sharp = widget.hasSharp ? widget.sharpBuilder(_onSharpReady) : null;
     return ClipRect(
       child: Stack(
         alignment: Alignment.topCenter,
         children: [
-          Positioned.fill(child: IgnorePointer(child: sharp)),
-          FadeTransition(opacity: _rawOpacity, child: widget.raw),
+          if (sharp != null)
+            Positioned.fill(child: IgnorePointer(child: sharp)),
+          AnimatedOpacity(
+            opacity: _baseVisible ? 1 : 0,
+            duration: _instant
+                ? Duration.zero
+                : const Duration(milliseconds: 120),
+            curve: Curves.easeOut,
+            child: widget.base,
+          ),
         ],
       ),
     );

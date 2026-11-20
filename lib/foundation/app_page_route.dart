@@ -117,9 +117,14 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
   /// the "opening a chapter stutters" window, so the reader opts out.
   bool get instantTransition => false;
 
+  /// 滑动转场会逐帧重绘整页（详情页的全屏封面尤其明显）。Windows 上
+  /// 这套动画直接导致卡顿，桌面端因此改为直接出现/消失；安卓端现在
+  /// 沿用同一策略，详情页和列表页都不再播放 240ms 的滑动动画。
+  bool get _instant => instantTransition || App.isWindows || App.isAndroid;
+
   @override
   Duration get transitionDuration =>
-      instantTransition ? Duration.zero : const Duration(milliseconds: 240);
+      _instant ? Duration.zero : const Duration(milliseconds: 240);
 
   @override
   Color? get barrierColor => null;
@@ -222,7 +227,7 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    if (instantTransition) {
+    if (_instant) {
       return child;
     }
     PageTransitionsBuilder builder;

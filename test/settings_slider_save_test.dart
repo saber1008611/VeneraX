@@ -53,6 +53,7 @@ void main() {
   });
   tearDownAll(() async {
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await temporary.delete(recursive: true);
   });

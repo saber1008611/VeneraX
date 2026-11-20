@@ -918,13 +918,34 @@ class AcnetUpscaler {
   /// when its instantaneous velocity is zero at a direction change.
   static void noteScrollDragging(bool dragging) {
     _scrollDragging = dragging;
-    if (dragging) _refreshActiveScroll();
+    if (dragging) {
+      _refreshActiveScroll();
+    } else if (_scrollVelocity <= scrollSlowVelocity) {
+      // Finger up while the view is already coasting slowly: nothing is left
+      // that needs the GPU, so start rebuilding the sharp copy now instead of
+      // waiting out the 900 ms quiet window.
+      _resumeNow();
+    }
   }
 
   /// Tracks the scroll velocity of the current activity (fling/ballistic).
   static void noteScrollVelocity(double velocity) {
     _scrollVelocity = velocity.isFinite ? velocity.abs() : 0;
+    final wasMoving = _activelyScrolling;
     _refreshActiveScroll();
+    if (wasMoving && !_activelyScrolling && !_scrollDragging) {
+      // A fling has decayed below [scrollSlowVelocity]. The frame budget has
+      // room again, so do not keep the upscaler parked for the rest of the
+      // quiet window.
+      _resumeNow();
+    }
+  }
+
+  static void _resumeNow() {
+    _scrollIdleTimer?.cancel();
+    _scrollIdleTimer = null;
+    _lastScrollNotifyMs = 0;
+    busy = false;
   }
 
   static void _refreshActiveScroll() {
@@ -943,6 +964,14 @@ class AcnetUpscaler {
 
   static void notifyScrollActivity() {
     AcnetNcnn.instance?.touch();
+    // Only a finger on the screen or a fast fling needs the GPU for
+    // compositing. While the view coasts slowly (or is still) the upscaler is
+    // allowed to keep running; parking it here was why the GPU sat idle for
+    // the whole of a slow scroll.
+    if (!_scrollDragging && _scrollVelocity <= scrollSlowVelocity) {
+      if (busy) _resumeNow();
+      return;
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final rearm =
         !busy ||
@@ -1292,8 +1321,18 @@ class AcnetUpscaler {
     // The first reader open is also the first moment both the model and a GPU
     // context exist, so measure the device here. It costs one page of work and
     // only runs until a tier is stored.
-    if (tier == AcnetTier.unknown) unawaited(_benchmarkWhenQuiet());
+    if (tier == AcnetTier.unknown || _benchmarkVersion != _storedBenchmarkVersion) {
+      unawaited(_benchmarkWhenQuiet());
+    }
   }
+
+  /// Bump when the measurement itself changes meaning (precision, tile size,
+  /// scheduling). A stored tier from an older build was measured on a slower
+  /// pipeline and would keep the reader on the `mid` windows forever.
+  static const int _benchmarkVersion = 2;
+
+  int get _storedBenchmarkVersion =>
+      ((appdata.settings['readerAcnetBenchmarkVersion'] as num?) ?? 0).toInt();
 
   /// Runs [benchmarkDevice] once the reader is quiet.
   ///
@@ -1396,6 +1435,7 @@ class AcnetUpscaler {
         : AcnetTier.slow;
     appdata.settings['readerAcnetTier'] = measured.name;
     appdata.settings['readerAcnetBenchmarkMs'] = msPerMegapixel.round();
+    appdata.settings['readerAcnetBenchmarkVersion'] = _benchmarkVersion;
     Log.info(
       'AcnetUpscaler',
       'Benchmark $outWidth'

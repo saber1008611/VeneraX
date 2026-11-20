@@ -30,6 +30,7 @@ void main() {
     App.dataPath = root.path;
     App.cachePath = root.path;
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     final release = Completer<void>();
     final gate = DatabaseGateway.instance.runExclusive(() => release.future);
@@ -53,6 +54,7 @@ void main() {
       await gate;
       await manager.ready;
       DatabaseGateway.instance.closeManaged('${root.path}/cache.db');
+      await manager.close();
       CacheManager.instance = null;
       root.deleteSync(recursive: true);
     }
@@ -63,6 +65,7 @@ void main() {
     App.dataPath = root.path;
     App.cachePath = root.path;
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     final dbPath = '${root.path}/cache.db';
     final db = sqlite3.open(dbPath);
@@ -92,6 +95,7 @@ void main() {
     } finally {
       await CacheManager.instance?.ready;
       DatabaseGateway.instance.closeManaged(dbPath);
+      await CacheManager.instance?.close();
       CacheManager.instance = null;
       root.deleteSync(recursive: true);
     }

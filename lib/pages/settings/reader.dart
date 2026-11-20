@@ -112,6 +112,24 @@ class _ReaderSettingsState extends State<ReaderSettings> {
         (mode == 'galleryLeftToRight' || mode == 'galleryRightToLeft');
   }
 
+  /// The spacing slider belongs to continuous reading, and on Windows also to
+  /// gallery reading: there it separates the two images of a landscape spread.
+  bool get _showsPageSpacing {
+    final mode = _effectiveSetting('readerMode') as String?;
+    if (mode == null) return false;
+    if (mode.startsWith('continuous')) return true;
+    return App.isWindows && mode.startsWith('gallery');
+  }
+
+  String? get _pageSpacingDescription {
+    final mode = _effectiveSetting('readerMode') as String?;
+    if (App.isWindows && (mode?.startsWith('gallery') ?? false)) {
+      return 'Only applies in landscape when two or more images share a screen.'
+          .tl;
+    }
+    return null;
+  }
+
   void refreshSettings() {
     if (mounted) setState(() {});
   }
@@ -761,12 +779,10 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                       : null,
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
-              if ((_effectiveSetting('readerMode') as String?)?.startsWith(
-                    'continuous',
-                  ) ??
-                  false)
+              if (_showsPageSpacing)
                 _SliderSetting(
                   title: "Spacing between pages".tl,
+                  description: _pageSpacingDescription,
                   settingsIndex: "readerPageSpacing",
                   interval: 2,
                   min: 0,

@@ -94,6 +94,7 @@ void main() {
     await LocalFavoritesManager().init();
     appdata.settings['language'] = 'en-US';
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     cache = CacheManager();
     await cache.ready;
@@ -106,6 +107,7 @@ void main() {
     ComicSourceManager().remove(_sourceKey);
     ComicDetailsCache().close();
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await appdata.saveData(false);
     LocalFavoritesManager().close();

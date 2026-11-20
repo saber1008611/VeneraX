@@ -137,6 +137,7 @@ void main() {
     HistoryManager().close();
     LocalManager().close();
     JsEngine().dispose();
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     Log.isMuted = false;
     debugDefaultTargetPlatformOverride = null;

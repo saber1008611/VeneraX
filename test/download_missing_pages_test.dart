@@ -90,6 +90,7 @@ void main() {
     await ComicSourceManager().init();
     await LocalManager().init();
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await CacheManager().ready;
     debugDefaultTargetPlatformOverride = null;
@@ -99,6 +100,7 @@ void main() {
   tearDownAll(() async {
     ComicSourceManager().remove(_sourceKey);
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await appdata.saveData(false);
     try {

@@ -18,6 +18,7 @@ void main() {
     DatabaseGateway.instance.closeManaged(
       p.join(custom, 'venera-cache', 'cache.db'),
     );
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
   }
 
@@ -27,6 +28,7 @@ void main() {
     App.cachePath = p.join(root.path, 'default');
     custom = p.join(root.path, 'other-drive', 'nested');
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await CacheManager().ready;
   });

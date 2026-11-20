@@ -73,6 +73,7 @@ void main() {
     await AppTranslation.init();
     await appdata.init();
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await CacheManager().ready;
     await LocalFavoritesManager().init();
@@ -125,6 +126,7 @@ void main() {
     LocalFavoritesManager().close();
     await CacheManager.instance?.ready;
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     App.dataPath = originalDataPath;
     App.cachePath = originalCachePath;

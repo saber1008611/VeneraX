@@ -843,9 +843,38 @@ class _GalleryModeState extends State<_GalleryMode>
       }).toList();
     }
 
+    // 桌面端画廊的“页面间隙”：横屏且同一屏放了两张以上图片时，
+    // 在图片之间留出连续模式同一个设置值，让并排/上下两张图有明确边界。
+    // 手机端保持原来的无间隙排版，避免影响现有观感。
+    final gap = App.isWindows && !reader.isPortrait && images.length >= 2
+        ? _galleryPageGap
+        : 0.0;
+    if (gap <= 0) {
+      return axis == Axis.vertical
+          ? Column(children: imageWidgets)
+          : Row(children: imageWidgets);
+    }
+    final spaced = <Widget>[];
+    for (var i = 0; i < imageWidgets.length; i++) {
+      if (i > 0) {
+        spaced.add(
+          axis == Axis.vertical ? SizedBox(height: gap) : SizedBox(width: gap),
+        );
+      }
+      spaced.add(imageWidgets[i]);
+    }
     return axis == Axis.vertical
-        ? Column(children: imageWidgets)
-        : Row(children: imageWidgets);
+        ? Column(children: spaced)
+        : Row(children: spaced);
+  }
+
+  double get _galleryPageGap {
+    final raw = appdata.settings.getReaderSetting(
+      reader.cid,
+      reader.type.sourceKey,
+      'readerPageSpacing',
+    );
+    return raw is num ? raw.toDouble() : 0.0;
   }
 
   @override

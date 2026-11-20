@@ -2867,23 +2867,35 @@ class WebDavLibrarySource {
       if (state.disposed) throw StateError('Remote library is closed');
       final memoryKey = jsonEncode([config.cacheKey, work.id]);
       final current = _snapshotCache[memoryKey];
-      if (!identical(current?.work, work)) {
-        throw const FormatException('Comic volumes changed. Reopen the comic');
+      final currentWork = current?.work;
+      final currentVolume = currentWork?.volume(volumeId);
+      // The snapshot object can be replaced while a slow archive index is
+      // being built (a metadata write refresh, the cover path, or a second
+      // snapshot load racing this one). The volume id is the stable part, so
+      // resolve by it instead of requiring object identity: reopening the
+      // reader used to fail here even though the volume had not changed.
+      if (currentWork != null && currentVolume == null) {
+        throw const FormatException(
+          'Comic volume is unavailable. Reopen the comic',
+        );
       }
       volume.archive = member.archive!;
-      final cached = _cache.find(config.cacheKey, work.id)!;
+      currentVolume?.archive = member.archive!;
+      final targetSnapshot = currentWork != null ? current! : snapshot;
+      final targetWork = currentWork ?? work;
+      final cached = _cache.find(config.cacheKey, targetWork.id);
       _cache.upsertSnapshot(
         config.cacheKey,
         WebDavLibraryCachedComic(
-          id: work.id,
-          sortIndex: cached.sortIndex,
-          title: snapshot.title,
-          author: snapshot.author,
-          tags: snapshot.tags,
-          cover: snapshot.cover,
-          snapshot: snapshot.toJson(),
-          remoteETag: cached.remoteETag,
-          remoteModifiedAt: cached.remoteModifiedAt,
+          id: targetWork.id,
+          sortIndex: cached?.sortIndex ?? 0,
+          title: targetSnapshot.title,
+          author: targetSnapshot.author,
+          tags: targetSnapshot.tags,
+          cover: targetSnapshot.cover,
+          snapshot: targetSnapshot.toJson(),
+          remoteETag: cached?.remoteETag,
+          remoteModifiedAt: cached?.remoteModifiedAt,
         ),
       );
       return volume.archive;

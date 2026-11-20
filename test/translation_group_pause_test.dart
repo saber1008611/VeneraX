@@ -38,6 +38,7 @@ void main() {
   tearDown(() async {
     TranslationStore().close();
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     App.dataPath = oldDataPath;
     App.cachePath = oldCachePath;

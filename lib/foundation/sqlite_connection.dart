@@ -25,13 +25,13 @@ void _configureSqliteLibrary() {
 /// [DatabaseGateway.openManaged] so restores can prove no handle is alive
 /// before swapping files, and background-isolate work goes through
 /// [DatabaseGateway.isolateOp]. Kept public for tests.
-Database openSqliteDatabase(String path) {
+Database openSqliteDatabase(String path, {int walAutocheckpoint = 200}) {
   _configureSqliteLibrary();
   final db = sqlite3.open(path);
   try {
     db.execute('PRAGMA foreign_keys = ON;');
     db.execute('PRAGMA journal_mode = WAL;');
-    db.execute('PRAGMA wal_autocheckpoint = 200;');
+    db.execute('PRAGMA wal_autocheckpoint = $walAutocheckpoint;');
     db.execute('PRAGMA synchronous = NORMAL;');
     db.execute('PRAGMA busy_timeout = 5000;');
   } catch (_) {
@@ -166,6 +166,224 @@ class DatabaseGateway {
       gate.complete();
     }
   }
+}
+
+/// A long-lived background isolate that owns one SQLite connection.
+///
+/// The reader writes cache metadata for every downloaded page. Running those
+/// statements on the UI isolate blocked it for 10-16 ms per page (measured by
+/// the reader frame probe), which is two frames on a 144 Hz device. This worker
+/// keeps the connection alive so callers only pay an async message round-trip;
+/// it also batches statements and checkpoints off the UI isolate.
+class DatabaseIsolate {
+  DatabaseIsolate._(this._isolate, this._responses);
+
+  final Isolate _isolate;
+  final ReceivePort _responses;
+  final Map<int, Completer<Object?>> _pending = {};
+  final Completer<SendPort> _ready = Completer<SendPort>();
+
+  SendPort? _commands;
+  int _nextId = 0;
+  bool _closed = false;
+
+  /// Spawns a worker that opens [path] with the standard pragmas. The caller
+  /// owns the returned handle and must [close] it before a database file swap.
+  static Future<DatabaseIsolate> spawn(
+    String path, {
+    int walAutocheckpoint = 1000,
+  }) async {
+    final responses = ReceivePort();
+    final errors = ReceivePort();
+    final exits = ReceivePort();
+    final isolate = await Isolate.spawn(
+      _databaseIsolateMain,
+      [path, walAutocheckpoint, responses.sendPort],
+      onError: errors.sendPort,
+      onExit: exits.sendPort,
+      errorsAreFatal: true,
+      debugName: 'db-worker',
+    );
+    final worker = DatabaseIsolate._(isolate, responses);
+    responses.listen(worker._onResponse);
+    errors.listen((message) {
+      final text = message is List && message.isNotEmpty
+          ? message.first.toString()
+          : message.toString();
+      final error = StateError('Database worker failed: $text');
+      if (!worker._ready.isCompleted) {
+        worker._ready.completeError(error);
+      }
+      worker._failPending(error);
+    });
+    exits.listen((_) {
+      if (!worker._ready.isCompleted) {
+        worker._ready.completeError(
+          StateError('Database worker exited during startup'),
+        );
+      }
+      worker._failPending(StateError('Database worker exited'));
+    });
+    worker._commands = await worker._ready.future.timeout(
+      const Duration(seconds: 10),
+    );
+    return worker;
+  }
+
+  void _onResponse(Object? message) {
+    if (message is List && message.length >= 2 && message.first == 'ready') {
+      final port = message[1];
+      if (port is SendPort && !_ready.isCompleted) _ready.complete(port);
+      return;
+    }
+    if (message is! List || message.length < 3 || message.first is! int) {
+      return;
+    }
+    final id = message.first as int;
+    final pending = _pending.remove(id);
+    if (pending == null || pending.isCompleted) return;
+    if (message[1] == true) {
+      pending.complete(message[2]);
+    } else {
+      final error = message.length > 3 ? message[3] : 'unknown error';
+      final stack = message.length > 4 ? message[4] : '';
+      pending.completeError(StateError('Database worker: $error\n$stack'));
+    }
+  }
+
+  void _failPending(Object error) {
+    for (final pending in _pending.values) {
+      if (!pending.isCompleted) pending.completeError(error);
+    }
+    _pending.clear();
+  }
+
+  Future<Object?> _send(String op, Map<String, Object?> payload) {
+    if (_closed) return Future.error(StateError('Database worker is closed'));
+    final commands = _commands;
+    if (commands == null) {
+      return Future.error(StateError('Database worker is not ready'));
+    }
+    final id = _nextId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    commands.send([id, op, payload]);
+    return completer.future;
+  }
+
+  Future<List<Map<String, Object?>>> select(
+    String sql, [
+    List<Object?> params = const [],
+  ]) async {
+    final result = await _send('select', {'sql': sql, 'params': params});
+    if (result is! List) return const [];
+    return [for (final row in result) Map<String, Object?>.from(row as Map)];
+  }
+
+  Future<void> execute(String sql, [List<Object?> params = const []]) async {
+    await _send('execute', {'sql': sql, 'params': params});
+  }
+
+  /// Runs [statements] in one transaction. Each entry is `(sql, params)`.
+  Future<void> executeMany(List<(String, List<Object?>)> statements) async {
+    if (statements.isEmpty) return;
+    await _send('executeMany', {
+      'statements': [
+        for (final (sql, params) in statements) {'sql': sql, 'params': params},
+      ],
+    });
+  }
+
+  Future<void> checkpoint({bool truncate = false}) async {
+    await _send('checkpoint', {'truncate': truncate});
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    try {
+      await _send('close', const {}).timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    _closed = true;
+    _failPending(StateError('Database worker is closed'));
+    _responses.close();
+    _isolate.kill(priority: Isolate.immediate);
+  }
+}
+
+void _databaseIsolateMain(List<Object?> args) {
+  final path = args[0] as String;
+  final walAutocheckpoint = args[1] as int;
+  final ready = args[2] as SendPort;
+  final db = openSqliteDatabase(path, walAutocheckpoint: walAutocheckpoint);
+  final commands = ReceivePort();
+  ready.send(['ready', commands.sendPort]);
+  commands.listen((message) {
+    if (message is! List || message.length < 3 || message[0] is! int) {
+      return;
+    }
+    final id = message[0] as int;
+    final op = message[1] as String;
+    final payload = message[2] is Map
+        ? Map<String, Object?>.from(message[2] as Map)
+        : const <String, Object?>{};
+    try {
+      switch (op) {
+        case 'select':
+          final rows = db.select(
+            payload['sql'] as String,
+            (payload['params'] as List?)?.cast<Object?>() ?? const [],
+          );
+          final columns = rows.columnNames;
+          ready.send([
+            id,
+            true,
+            [
+              for (final row in rows)
+                {for (final column in columns) column: row[column]},
+            ],
+          ]);
+        case 'execute':
+          db.execute(
+            payload['sql'] as String,
+            (payload['params'] as List?)?.cast<Object?>() ?? const [],
+          );
+          ready.send([id, true, null]);
+        case 'executeMany':
+          final statements = (payload['statements'] as List?) ?? const [];
+          db.execute('BEGIN IMMEDIATE;');
+          try {
+            for (final raw in statements) {
+              final statement = Map<String, Object?>.from(raw as Map);
+              db.execute(
+                statement['sql'] as String,
+                (statement['params'] as List?)?.cast<Object?>() ?? const [],
+              );
+            }
+            db.execute('COMMIT;');
+          } catch (_) {
+            try {
+              db.execute('ROLLBACK;');
+            } catch (_) {}
+            rethrow;
+          }
+          ready.send([id, true, null]);
+        case 'checkpoint':
+          db.execute(
+            'PRAGMA wal_checkpoint(${payload['truncate'] == true ? 'TRUNCATE' : 'PASSIVE'});',
+          );
+          ready.send([id, true, null]);
+        case 'close':
+          db.dispose();
+          ready.send([id, true, null]);
+          commands.close();
+          return;
+        default:
+          throw StateError('Unknown database worker op: $op');
+      }
+    } catch (error, stack) {
+      ready.send([id, false, null, error.toString(), stack.toString()]);
+    }
+  });
 }
 
 /// Replaces each target database file (key) with its source file (value) by

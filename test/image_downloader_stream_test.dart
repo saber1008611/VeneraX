@@ -60,6 +60,7 @@ void main() {
     root = await Directory.systemTemp.createTemp('venera_image_stream_test');
     App.dataPath = root.path;
     App.cachePath = root.path;
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     ComicSourceManager().add(buildSource());
   });
@@ -69,6 +70,7 @@ void main() {
     ComicSourceManager().remove(sourceKey);
     await CacheManager().clear();
     DatabaseGateway.instance.closeManaged('${App.dataPath}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     await root.delete(recursive: true);
   });

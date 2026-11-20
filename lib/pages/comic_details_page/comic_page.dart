@@ -901,6 +901,13 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       ],
     );
 
+    // Windows 继续沿用旧版紧凑头部：左侧固定宽度封面，右侧信息，最右一列
+    // 阅读按钮；新版半屏封面留给移动端。全屏背景层在两种布局下都保留。
+    if (App.isWindows) {
+      yield _buildLegacyDetailsHeader(horizontalInset);
+      return;
+    }
+
     yield SliverToBoxAdapter(
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -977,46 +984,113 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     );
   }
 
+  Widget _buildLegacyDetailsHeader(double horizontalInset) {
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(horizontalInset, 12, horizontalInset, 0),
+      sliver: SliverLazyToBoxAdapter(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final isWide = constraints.maxWidth >= _comicDetailsWideBreakpoint;
+            final coverWidth = isWide
+                ? 162.0
+                : constraints.maxWidth < 400
+                ? 96.0
+                : 112.0;
+            final coverHeight = coverWidth / 0.72;
+            final cover = _buildDetailsCover(coverWidth);
+            final summary = _buildComicSummary(isWide);
+            final readingActions = _buildReadingActions(
+              isWide: isWide,
+              maxHeight: coverHeight,
+            );
+            return isWide
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      cover,
+                      const SizedBox(width: 24),
+                      Expanded(child: summary),
+                      const SizedBox(width: 24),
+                      SizedBox(width: 220, child: readingActions),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          cover,
+                          const SizedBox(width: 16),
+                          Expanded(child: summary),
+                        ],
+                      ),
+                      const SizedBox(height: 18),
+                      readingActions,
+                    ],
+                  );
+          },
+        ),
+      ),
+    );
+  }
+
   Widget _buildFullScreenBackground() {
     final scheme = Theme.of(context).colorScheme;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Image(
-          key: ValueKey('details-cover-page-background-$_coverRefreshVersion'),
-          image: comicDetailCoverProvider(
-            sourceKey: comic.sourceKey,
-            id: comic.id,
-            cover: _coverUrl,
-            localComic: _localComic,
+    // The cover fills the window. On Windows a full-screen image sampled with
+    // mipmaps and re-rasterized on every scroll/route frame is what made
+    // opening and closing the details page stutter; keep the layer but put it
+    // in its own repaint boundary and use the cheap sampling path. The image
+    // sits under a 52~72% surface gradient, so the quality difference is not
+    // visible.
+    return RepaintBoundary(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Image(
+            key: ValueKey(
+              'details-cover-page-background-$_coverRefreshVersion',
+            ),
+            image: comicDetailCoverProvider(
+              sourceKey: comic.sourceKey,
+              id: comic.id,
+              cover: _coverUrl,
+              localComic: _localComic,
+            ),
+            fit: BoxFit.cover,
+            filterQuality: App.isWindows
+                ? FilterQuality.low
+                : FilterQuality.medium,
+            gaplessPlayback: true,
+            errorBuilder: (context, error, stackTrace) =>
+                ColoredBox(color: scheme.surface),
           ),
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
-          errorBuilder: (context, error, stackTrace) =>
-              ColoredBox(color: scheme.surface),
-        ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                scheme.surface.withValues(alpha: 0.52),
-                scheme.surface.withValues(alpha: 0.72),
-              ],
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  scheme.surface.withValues(alpha: 0.52),
+                  scheme.surface.withValues(alpha: 0.72),
+                ],
+              ),
             ),
           ),
-        ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [Colors.white.withValues(alpha: 0.06), Colors.transparent],
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Colors.white.withValues(alpha: 0.06),
+                  Colors.transparent,
+                ],
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

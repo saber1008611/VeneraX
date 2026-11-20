@@ -35,6 +35,7 @@ void main() {
     App.dataPath = root.path;
     App.cachePath = root.path;
     appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     manager = CacheManager();
     await manager.ready;
@@ -45,6 +46,7 @@ void main() {
     PaintingBinding.instance.imageCache.clear();
     AvifFallbackRegistry.instance.clear();
     DatabaseGateway.instance.closeManaged('${root.path}/cache.db');
+    await CacheManager.instance?.close();
     CacheManager.instance = null;
     root.deleteSync(recursive: true);
   });
@@ -62,6 +64,7 @@ void main() {
           .millisecondsSinceEpoch;
       expect(expires(key), greaterThan(beforeRestart));
       DatabaseGateway.instance.closeManaged('${root.path}/cache.db');
+      await CacheManager.instance?.close();
       CacheManager.instance = null;
       manager = CacheManager();
       await manager.ready;

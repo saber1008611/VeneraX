@@ -132,16 +132,16 @@ class AcnetNcnn {
     final param = paramPath.toNativeUtf8();
     final bin = binPath.toNativeUtf8();
     try {
-      // precision 1 = FP32. The ACNet weights are tiny so FP16 buys nothing,
-      // and Mali/Immortalis renders visible artifacts with it.
+      // precision 0 = FP16 fused. The native side keeps FP32 on ARM GPUs
+      // (Immortalis renders artifacts with FP16), but Adreno keeps FP16:
+      // the GPU, not the CPU, is the bottleneck, and FP16 throughput is
+      // roughly double there.
       //
-      // Tile edge 192, matching mihon-webdav. The old 96 was chosen while
-      // inference could keep submitting during a fling; with the reader now
-      // fully parking the native pass on scroll, the smaller tile only added
-      // fixed submit overhead (the source comment measured ~20% slower page
-      // times). The native side still clamps to its heap budget (ARM 128 /
-      // low-end 128~192).
-      final ret = _init(param, bin, 1, 0, 192, continuous ? 1 : 0);
+      // Tile edge 256 is the native cap for a >=768 MB heap budget; the native
+      // side clamps it to 128 on ARM GPUs and to the device's actual budget.
+      // A bigger tile means fewer submits for the same page (measured here:
+      // 192 -> 35 tiles, 256 -> about 20), and every submit has a fixed cost.
+      final ret = _init(param, bin, 0, 1, 256, continuous ? 1 : 0);
       _initialized = ret == 0;
       _loadedParamPath = _initialized ? paramPath : null;
       if (!_initialized) {
