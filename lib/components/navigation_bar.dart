@@ -302,14 +302,19 @@ class NaviPaneState extends State<NaviPane>
           if (_navigatorStackLength > 1) {
             widget.navigatorKey.currentState?.pop();
           } else if (!App.isDesktop && _currentPage != 0) {
-            _paneBackHandler = null;
-            setState(() {
-              _currentPage = 0;
-            });
-            widget.onPageChanged(0);
+            // Reuse the pane switch: it also rebuilds the route content, so
+            // the bar and the page change together. Setting the index alone
+            // only updated the bar and left the pane on screen.
+            updatePage(0);
           } else {
             final handler = _paneBackHandler;
-            handler?.call();
+            if (handler != null) {
+              handler();
+            } else if (App.isAndroid || App.isOhos) {
+              // At the home pane there is nothing left to pop: system back
+              // leaves the app instead of being swallowed.
+              unawaited(SystemNavigator.pop());
+            }
           }
         },
         child: NotificationListener<NavigationNotification>(

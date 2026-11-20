@@ -373,7 +373,12 @@ class ReaderImageProvider
 
   @override
   String get key =>
-      "$imageKey@$sourceKey@$cid@$eid@$enableResize@w$decodeMaxWidth"
+      "$imageKey@$sourceKey@$cid@$eid@$enableResize"
+      // The decode width only applies when the decoder resizes the image.
+      // Without it the width is not part of this image's identity, and keeping
+      // it in the key made every gallery provider change key with the viewport
+      // (a rotation re-decoded pages that are drawn whole anyway).
+      "${enableResize ? '@w$decodeMaxWidth' : ''}"
       "${translationKey == null ? '' : '@tr:$translated'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
       "${preferRaw ? '~raw' : ''}";

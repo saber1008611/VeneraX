@@ -40,6 +40,7 @@ class ComicImage extends StatefulWidget {
     this.pageKey,
     this.placeholderAspectRatio = unknownPageAspectRatio,
     this.deferImageLoading = true,
+    this.loadingPlaceholder,
   }) : image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
        assert(cacheWidth == null || cacheWidth > 0),
        assert(cacheHeight == null || cacheHeight > 0);
@@ -117,6 +118,11 @@ class ComicImage extends StatefulWidget {
   /// on screen must keep loading even while moving, otherwise they arrive as
   /// blank placeholders and pop in after the scroll stops.
   final bool deferImageLoading;
+
+  /// Paint this instead of the animated loading indicator while the image is
+  /// still decoding. Gallery turns use a static page shape so a page switch
+  /// does not read as an animation when page animations are off.
+  final Widget? loadingPlaceholder;
 
   static void clear() => _ComicImageState.clear();
 
@@ -579,6 +585,14 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
           return result;
         } else {
           // build progress
+          final placeholder = widget.loadingPlaceholder;
+          if (placeholder != null) {
+            return SizedBox(
+              width: width,
+              height: height,
+              child: Center(child: placeholder),
+            );
+          }
           return SizedBox(
             width: width,
             height: height,

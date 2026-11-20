@@ -404,6 +404,28 @@ class AcnetUpscaler {
   /// enhanced copy lands so the image cache does not replay the original.
   int upgradeStamp(String diskCacheKey) => _stamps[_keyOf(diskCacheKey)] ?? 0;
 
+  /// The stamp for an enhanced copy already on disk, checked without reading
+  /// its bytes. This lets the reader warm the exact provider key that will be
+  /// requested once the page is admitted; otherwise it warmed the stamp-0 key
+  /// and the admission changed the key, so the page opened on a blank frame.
+  Future<int> ensureStamp(String diskCacheKey) async {
+    if (!isEnabled) return 0;
+    final key = _keyOf(diskCacheKey);
+    final existing = _stamps[key] ?? 0;
+    if (existing != 0) return existing;
+    try {
+      if (!await File('$_cacheDir/$key.png').exists()) return 0;
+    } catch (_) {
+      return 0;
+    }
+    // Same bookkeeping as [cachedBytes], but without loading the image.
+    if (!_done.contains(key)) {
+      _done.add(key);
+      _stamps[key] = (_stamps[key] ?? 0) + 1;
+    }
+    return _stamps[key] ?? 0;
+  }
+
   /// Same as [upgradeStamp], but only pages that were already on screen while
   /// the view was still may show the enhanced copy.
   ///

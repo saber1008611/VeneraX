@@ -51,6 +51,8 @@ void main() {
       MaterialApp(
         navigatorKey: App.rootNavigatorKey,
         home: NaviPane(
+          initialPage: 0,
+          onPageChanged: (_) {},
           paneItems: [
             PaneItemEntry(
               label: 'Home',
@@ -58,7 +60,6 @@ void main() {
               activeIcon: Icons.home,
             ),
           ],
-          paneActions: [],
           pageBuilder: (_) => const HomePage(),
           observer: NaviObserver(),
           navigatorKey: mainNavigatorKey,

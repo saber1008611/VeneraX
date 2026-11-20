@@ -49,8 +49,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
         imageCount: images.length,
         isCancelled: () => !mounted || !identical(reader.images, images),
         readSize: (index) async {
-          final provider =
-              _createImageProvider(index + 1, context) as ReaderImageProvider;
+          final provider = _createImageProvider(index + 1, context);
           final size = await provider.readDimensions(() {
             if (!mounted ||
                 !_probingLayout ||
@@ -307,7 +306,7 @@ int _decodeWidthFor(BuildContext context) {
   return width.round();
 }
 
-ImageProvider _createImageProviderFromKey(
+ReaderImageProvider _createImageProviderFromKey(
   String imageKey,
   BuildContext context,
   int page, {
@@ -352,17 +351,26 @@ ImageProvider _createImageProviderFromKey(
       translationConfig.mode,
     );
   }
+  final diskCacheKey = ImageDownloader.imageCacheKey(
+    imageKey,
+    reader.type.comicSource?.key,
+    reader.cid,
+    eid,
+  );
+  final admittedStamp = AcnetUpscaler.instance.upgradeStampFor(
+    diskCacheKey,
+    page,
+  );
+  // Gallery pages turn in discrete steps, so a sharp copy already on disk can
+  // keep one stable key instead of waiting for the page to be admitted. The
+  // admission used to flip the key after the preload had warmed the stamp-0
+  // one, so the first frame of every turn requested an undecoded provider.
+  final stableStamp = reader.mode.isGallery
+      ? AcnetUpscaler.instance.upgradeStamp(diskCacheKey)
+      : 0;
   final enhanceStamp = preferRaw
       ? 0
-      : AcnetUpscaler.instance.upgradeStampFor(
-          ImageDownloader.imageCacheKey(
-            imageKey,
-            reader.type.comicSource?.key,
-            reader.cid,
-            eid,
-          ),
-          page,
-        );
+      : (stableStamp != 0 ? stableStamp : admittedStamp);
   return ReaderImageProvider(
     imageKey,
     reader.type.comicSource?.key,
@@ -436,7 +444,7 @@ PageTextureSlot? _pageTextureFromKey(
   return null;
 }
 
-ImageProvider _createImageProvider(int page, BuildContext context) {
+ReaderImageProvider _createImageProvider(int page, BuildContext context) {
   var reader = context.reader;
   var imageKey = reader.images![page - 1];
   return _createImageProviderFromKey(imageKey, context, page);
@@ -446,10 +454,38 @@ ImageProvider _createImageProvider(int page, BuildContext context) {
 /// The image is cached using the flutter's [precacheImage] method.
 /// The image will be downloaded and decoded into memory.
 void _precacheImage(int page, BuildContext context) {
-  if (page <= 0 || page > context.reader.images!.length) {
-    return;
-  }
-  precacheImage(_createImageProvider(page, context), context);
+  final reader = context.reader;
+  final images = reader.images;
+  if (images == null || page <= 0 || page > images.length) return;
+  final imageKey = images[page - 1];
+  // This resolves the page's display provider. Loading it is what enqueues a
+  // page for enhancement, so it must stay the normal provider even when the
+  // gallery is currently painting that page from its raw scan.
+  unawaited(() async {
+    if (AcnetUpscaler.instance.isEnabled && reader.mode.isGallery) {
+      final eid =
+          reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ??
+          '0';
+      final diskKey = ImageDownloader.imageCacheKey(
+        imageKey,
+        reader.type.comicSource?.key,
+        reader.cid,
+        eid,
+      );
+      // Learn the key the answer will be cached under before warming it: the
+      // page is admitted when it is shown, and that flips the provider key.
+      await AcnetUpscaler.instance.ensureStamp(diskKey);
+    }
+    if (!context.mounted) return;
+    try {
+      await precacheImage(
+        _createImageProviderFromKey(imageKey, context, page),
+        context,
+      );
+    } catch (_) {
+      // The normal image path reports failures.
+    }
+  }());
 }
 
 /// [_preDownloadImage] is used to download the image for the given page.

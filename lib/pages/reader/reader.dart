@@ -454,6 +454,9 @@ class _ReaderState extends State<Reader>
     // copy through the provider key (see ReaderImageProvider.enhanceStamp).
     AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);
     AcnetUpscaler.instance.resetSession();
+    // Page-size memory is per reader session: a reused image key from an old
+    // reader must not decide the new reader's grouping before it decodes.
+    ComicImage.clear();
     // 开章后先让 GPU 空一下（见 AcnetUpscaler.holdAfterOpen 的注释）。
     if (AcnetUpscaler.instance.isEnabled) {
       AcnetUpscaler.holdAfterOpen();
@@ -1162,7 +1165,14 @@ abstract mixin class _ImagePerPageHandler {
   /// The decoded size of image [index], once it has been seen.
   Size? imageSizeOf(int index) {
     _syncLayoutChapter();
-    return _imageSizes[index];
+    final decoded = _imageSizes[index];
+    if (decoded != null) return decoded;
+    final key = images?.elementAtOrNull(index);
+    if (key == null) return null;
+    // The preloader parsed the encoded header while the page was still being
+    // downloaded. Use that size for layout instead of waiting for a full
+    // decode; a later decode replaces it if the real dimensions differ.
+    return ComicImage.knownPageSize(key);
   }
 
   /// Records the decoded [size] of image [index]. True if that shows a new
@@ -1187,6 +1197,21 @@ abstract mixin class _ImagePerPageHandler {
     _layout = after;
     if (page > before.screenCount) return after.screenCount + 1;
     return after.screenMatching(before, page, backward: backward);
+  }
+
+  /// Regroups with the wide images known so far without moving the page being
+  /// read. Returns true when the grouping changed and this page kept its
+  /// number, so the caller can draw the final screens in the same build
+  /// instead of showing a pending page until the next post-frame regroup.
+  bool regroupGalleryInPlace({bool backward = false}) {
+    final before = galleryLayout;
+    final after = before.regroupedAround(page, _wideImages);
+    if (after.sameScreensAs(before)) return false;
+    if (after.screenMatching(before, page, backward: backward) != page) {
+      return false;
+    }
+    _layout = after;
+    return true;
   }
 
   /// Calculate maxPage with a specific imagesPerPage value
@@ -1448,6 +1473,7 @@ abstract mixin class _ReaderLocation {
     if (!mounted || view == null || !identical(view, _imageViewController)) {
       return;
     }
+    _turnedBack = page < this.page;
     this.page = page;
     update();
     view.toPage(page);
@@ -1500,6 +1526,7 @@ abstract mixin class _ReaderLocation {
           settleTurn();
         });
       } else {
+        _turnedBack = page < this.page;
         this.page = page;
         update();
         _imageViewController!.toPage(page);
