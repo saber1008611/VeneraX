@@ -130,6 +130,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   var imageStates = <State<ComicImage>>{};
 
+  /// Cache file lookups for the native band path, keyed by the image cache key.
+  final _bandedFiles = <String, Future<String?>>{};
+
   // ----- Sliding window of loaded chapters -----
   // Only a handful of chapters are ever held in memory at once. Images,
   // in-flight loads and errors are tracked per chapter.
@@ -1619,6 +1622,64 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return ratio;
   }
 
+  /// Native banded raw rendering for very tall vertical strips.
+  ///
+  /// Only pages already present in the disk cache are routed here: the native
+  /// decoder needs a file path, and a page that is still downloading must keep
+  /// the normal Flutter path. Enhanced copies and their texture/band layers
+  /// win over this, because those already avoid the full-page upload.
+  Widget? _bandedRawFor(_ContinuousReaderEntry entry, Widget fallback) {
+    if (!App.isAndroid ||
+        reader.mode != ReaderMode.continuousTopToBottom ||
+        entry.imageKey == null) {
+      return null;
+    }
+    final key = entry.imageKey!;
+    final size = ComicImage.knownPageSize(key);
+    if (size == null || size.width <= 0) return null;
+    if (size.height / size.width < 4) return null;
+    final eid =
+        reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+    final diskKey = ImageDownloader.imageCacheKey(
+      key,
+      reader.type.comicSource?.key,
+      reader.cid,
+      eid,
+    );
+    final upscaler = AcnetUpscaler.instance;
+    if (upscaler.textureFor(diskKey) != null ||
+        _enhancedBandsOf(key, entry.page) != null) {
+      return null;
+    }
+    final future = _bandedFiles.putIfAbsent(
+      diskKey,
+      () => _bandedFileFor(diskKey, key),
+    );
+    return FutureBuilder<String?>(
+      future: future,
+      builder: (context, snapshot) {
+        final path = snapshot.data;
+        if (path == null) return fallback;
+        return BandedRawImage(
+          path: path,
+          imageWidth: size.width.round(),
+          imageHeight: size.height.round(),
+          backgroundColor: reader.readerBackgroundColor,
+        );
+      },
+    );
+  }
+
+  Future<String?> _bandedFileFor(String diskKey, String imageKey) async {
+    if (imageKey.startsWith('file://')) return imageKey.substring(7);
+    try {
+      final file = await CacheManager().findCache(diskKey);
+      return file?.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Widget _buildImageEntryBody(_ContinuousReaderEntry entry) {
     double? width, height;
     if (reader.mode == ReaderMode.continuousLeftToRight ||
@@ -1747,7 +1808,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final pairKey = entry.pairImageKey;
     Widget content;
     if (pairKey == null) {
-      content = _scaleSingleImage(imageOf(entry.imageKey!, entry.page));
+      final fallback = imageOf(entry.imageKey!, entry.page);
+      content = _scaleSingleImage(_bandedRawFor(entry, fallback) ?? fallback);
     } else {
       // A merged spread: two pages inside the column this entry occupies. A
       // vertical strip has room beside each other; a horizontal one stacks them

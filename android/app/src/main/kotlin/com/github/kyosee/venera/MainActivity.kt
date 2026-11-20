@@ -153,6 +153,10 @@ class MainActivity : FlutterFragmentActivity() {
         readerTextures = ReaderTextures(flutterEngine.renderer)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/reader_texture")
             .also { readerTextures?.attach(it) }
+        // Raw long-strip pages: decode only the visible band, not the whole scan.
+        ReaderBandDecoder.attach(
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/reader_bands")
+        )
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/openlist")
             .setMethodCallHandler { call, result ->
                 if (call.method != "invoke") {

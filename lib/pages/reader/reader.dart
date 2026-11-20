@@ -39,6 +39,7 @@ import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/foundation/image_header_size.dart';
 import 'package:venera/pages/reader/banded_page.dart';
+import 'package:venera/pages/reader/banded_raw_image.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_warmup.dart';
 import 'package:venera/foundation/reader_texture.dart';
