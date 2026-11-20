@@ -1719,6 +1719,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
         // Changes only when the enhanced copy itself changes. Re-using the
         // same value across rebuilds is what keeps the raw layer faded out.
         sharpIdentity: textureSlot?.textureId ?? sharpStamp,
+        // A page that finishes while the view is moving must not start a
+        // full-screen 120 ms opacity animation: that is a saveLayer plus a
+        // compositing pass on every frame of the fling. Snap instead; the
+        // fade is only worth it when the reader is still.
+        snapWhen: _snapLayerReveal,
         sharpBuilder: (onReady) {
           switch (kind) {
             case _SharpLayerKind.texture:
@@ -1810,6 +1815,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Applies the reader-wide "图片缩放" factor to a single (non-merged) page.
   /// 1 fills the column as before; below 1 the page shrinks with a margin on
   /// both sides; above 1 it grows past the column and the overhang is clipped.
+  /// Whether an enhanced layer should replace its raw scan without the fade.
+  bool _snapLayerReveal() {
+    if (AcnetUpscaler.activelyScrolling) return true;
+    if (!_scrollController.hasClients) return false;
+    return _scrollController.position.isScrollingNotifier.value;
+  }
+
   Widget _scaleSingleImage(Widget child) {
     final factor = _mergeSpreadWidthFactor;
     if ((factor - 1.0).abs() < 0.005) return child;
@@ -1871,12 +1883,16 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return child;
   }
 
-  ScrollPhysics get _physics =>
-      isCTRLPressed || _isMouseScrolling || disableScroll
-      ? const NeverScrollableScrollPhysics()
-      : isZoomedIn
-      ? const ClampingScrollPhysics()
-      : const BouncingScrollPhysics();
+  ScrollPhysics get _physics {
+    if (isCTRLPressed || _isMouseScrolling || disableScroll) {
+      return const NeverScrollableScrollPhysics();
+    }
+    return _SnapStopScrollPhysics(
+      parent: isZoomedIn
+          ? const ClampingScrollPhysics()
+          : const BouncingScrollPhysics(),
+    );
+  }
 
   ScrollBehavior get _scrollBehavior => const MaterialScrollBehavior().copyWith(
     scrollbars: false,
@@ -2989,6 +3005,78 @@ enum _SharpLayerKind { texture, bands, bitmap }
 /// showing the page is never re-bound, and the incoming copy is only revealed
 /// after its own ready callback. Nothing here depends on the scroll state, so a
 /// fling never rebuilds or re-binds the visible image.
+/// Ends a fling as soon as it has decayed to [snapStopVelocity].
+///
+/// The reader asks for an abrupt stop: after the useful part of the fling the
+/// remaining coast is a second of slow motion that competes with image decode
+/// and enhancement for the frame budget. Stopping there keeps the tail of a
+/// scroll identical to a still frame, instead of slowly losing frames while
+/// the sharp copies resume.
+class _SnapStopScrollPhysics extends ScrollPhysics {
+  const _SnapStopScrollPhysics({super.parent});
+
+  static const double snapStopVelocity = 500;
+
+  @override
+  _SnapStopScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      _SnapStopScrollPhysics(parent: buildParent(ancestor));
+
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) {
+    final simulation = super.createBallisticSimulation(position, velocity);
+    if (simulation == null) return null;
+    return _SnapStopSimulation(
+      simulation,
+      snapStopVelocity,
+      min: position.minScrollExtent,
+      max: position.maxScrollExtent,
+    );
+  }
+}
+
+class _SnapStopSimulation extends Simulation {
+  _SnapStopSimulation(
+    this.inner,
+    this.stopVelocity, {
+    required this.min,
+    required this.max,
+  });
+
+  final Simulation inner;
+  final double stopVelocity;
+  final double min;
+  final double max;
+
+  bool _stopped = false;
+  double _stopAt = 0;
+
+  bool _shouldStop(double time) {
+    if (_stopped) return true;
+    if (inner.dx(time).abs() > stopVelocity) return false;
+    final value = inner.x(time);
+    // Never freeze an overscroll: the bounce still has to bring it back.
+    if (value < min || value > max) return false;
+    _stopped = true;
+    _stopAt = value;
+    return true;
+  }
+
+  @override
+  double x(double time) => _shouldStop(time) ? _stopAt : inner.x(time);
+
+  @override
+  double dx(double time) => _shouldStop(time) ? 0 : inner.dx(time);
+
+  @override
+  bool isDone(double time) => _shouldStop(time) || inner.isDone(time);
+
+  @override
+  Tolerance get tolerance => inner.tolerance;
+}
+
 class _PageLayers extends StatefulWidget {
   const _PageLayers({
     required this.base,
@@ -2996,6 +3084,7 @@ class _PageLayers extends StatefulWidget {
     required this.initiallyReady,
     required this.sharpIdentity,
     required this.sharpBuilder,
+    this.snapWhen,
   });
 
   final Widget base;
@@ -3011,6 +3100,11 @@ class _PageLayers extends StatefulWidget {
   final Object? sharpIdentity;
 
   final Widget? Function(VoidCallback onReady) sharpBuilder;
+
+  /// Whether the incoming layer should replace the base without fading. The
+  /// continuous reader passes its scroll state here so a landing page does not
+  /// start a full-screen opacity animation mid-fling.
+  final bool Function()? snapWhen;
 
   bool get hasSharp => sharpKind != null;
 
@@ -3038,7 +3132,8 @@ class _PageLayersState extends State<_PageLayers> {
       _instant = true;
       return;
     }
-    final changed = !oldWidget.hasSharp ||
+    final changed =
+        !oldWidget.hasSharp ||
         oldWidget.sharpKind != widget.sharpKind ||
         oldWidget.sharpIdentity != widget.sharpIdentity;
     if (!changed) return;
@@ -3050,7 +3145,7 @@ class _PageLayersState extends State<_PageLayers> {
   void _reveal() {
     if (!mounted || !widget.hasSharp || !_baseVisible) return;
     setState(() {
-      _instant = false;
+      _instant = widget.snapWhen?.call() ?? false;
       _baseVisible = false;
     });
   }
@@ -3094,12 +3189,16 @@ class _PageLayersState extends State<_PageLayers> {
   @override
   Widget build(BuildContext context) {
     final sharp = widget.hasSharp ? widget.sharpBuilder(_onSharpReady) : null;
+    // Nothing to cross-fade yet: keep the raw page as a plain child instead of
+    // wrapping every built (but not enhanced) page in an extra opacity layer.
+    // The sliver keeps several screens alive, so this is one less compositing
+    // node per page during a scroll.
+    if (sharp == null) return ClipRect(child: widget.base);
     return ClipRect(
       child: Stack(
         alignment: Alignment.topCenter,
         children: [
-          if (sharp != null)
-            Positioned.fill(child: IgnorePointer(child: sharp)),
+          Positioned.fill(child: IgnorePointer(child: sharp)),
           AnimatedOpacity(
             opacity: _baseVisible ? 1 : 0,
             duration: _instant
