@@ -340,6 +340,42 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// already-known page sizes, keyed by image URL.
   final Map<String, double> _placeholderAspectRatios = <String, double>{};
 
+  /// Rebuilds the one page whose pinned height a later measurement contradicted.
+  ///
+  /// [ComicImage.rememberPageSize] notices a page that is off by more than the
+  /// lock tolerance — one that would letterbox visibly, e.g. a landscape spread
+  /// first estimated at a portrait ratio — and names it. Only that entry is
+  /// rebuilt: the row height comes out of its own `LayoutBuilder`, but the
+  /// locked ratio is read during build, so a layout pass alone would reuse the
+  /// stale one. The ordinary few-percent case never gets here, so this cannot
+  /// put a rebuild in the middle of a scroll.
+  void _onLayoutOutlier() {
+    final pageKey = ComicImage.layoutOutlier.value;
+    if (!mounted || pageKey == null) return;
+    RenderBox? target;
+    for (final entry in _entries) {
+      if (entry.imageKey != pageKey && entry.pairImageKey != pageKey) continue;
+      final box = _itemKeys['${entry.chapter}:${entry.page}']?.currentContext
+          ?.findRenderObject();
+      if (box is RenderBox && box.owner != null) target = box;
+      break;
+    }
+    final box = target;
+    if (box == null) return;
+    void relayout() {
+      if (mounted && box.owner != null) box.markNeedsLayout();
+    }
+
+    // During a build (a page records the size of its texture in initState)
+    // marking anything dirty throws; defer that one relayout to the frame end.
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) => relayout());
+    } else {
+      relayout();
+    }
+  }
+
   /// Entry index by item key, rebuilt with [_entries].
   ///
   /// [SliverChildBuilderDelegate] wraps each child key in a salted
@@ -443,6 +479,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       navigate: _navigateTurnTarget,
     );
     _rebuildEntries();
+    ComicImage.layoutOutlier.addListener(_onLayoutOutlier);
     _scrollController.addListener(onScroll);
     // Warm up around the anchor once the first frame is laid out.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -488,6 +525,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _autoScrollResumeTimer?.cancel();
     _autoScrollEndTimer?.cancel();
     _pageTurnCoordinator.cancel();
+    ComicImage.layoutOutlier.removeListener(_onLayoutOutlier);
     _scrollController.removeListener(onScroll);
     _scrollController.dispose();
     photoViewController.dispose();
@@ -647,6 +685,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
             _continuousChapterErrors.remove(chapter);
             _rebuildEntries();
           });
+          _measureChapterSizes(chapter, images);
           final currentIndex = _indexOfEntry(reader.chapter, reader.page);
           if (_entries.isNotEmpty && _entries[currentIndex].isImage) {
             _cacheAround(_entries[currentIndex]);
@@ -671,6 +710,24 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _continuousChapterLoads[chapter] = future;
     _rebuildEntries();
     return future;
+  }
+
+  /// Measures every page of [chapter] whose bytes are already on disk.
+  ///
+  /// Runs after the page list arrives, before the sliver builds those pages, so
+  /// they are pinned at their real height on their first layout. Chapters the
+  /// user has read before are normally all on disk, which makes a re-read's
+  /// pin exact instead of an estimate.
+  void _measureChapterSizes(int chapter, List<String> images) {
+    final sourceKey = reader.type.comicSource?.key;
+    final eid = reader.widget.chapters?.ids.elementAtOrNull(chapter - 1) ?? '0';
+    unawaited(
+      ComicImage.measureChapterFromCache(
+        images,
+        (pageKey) =>
+            ImageDownloader.imageCacheKey(pageKey, sourceKey, reader.cid, eid),
+      ),
+    );
   }
 
   Future<List<String>> _loadContinuousChapterImages(int chapter) async {
@@ -1538,6 +1595,30 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // visible page waits behind every other preload. Ask for it at page
     // priority; the provider then reuses that stream.
     _preDownloadImageEntry(current, context, priority: ImageLoadQueue.page);
+    // The pages directly above and below are the ones whose reflow would move
+    // what is on screen, and they are the next to be laid out. Ask for their
+    // sizes before they enter the cache extent. `_preDownloadAround` skips the
+    // neighbours it already asked for, so this does not duplicate a request.
+    final currentIndex = _indexOfEntry(current.chapter, current.page);
+    for (var step = -1; step <= 1; step += 2) {
+      for (
+        var i = currentIndex + step;
+        i >= 0 && i < _entries.length;
+        i += step
+      ) {
+        final entry = _entries[i];
+        if (!entry.isImage) continue;
+        final cacheKey = '${entry.chapter}:${entry.page}:${entry.imageKey}';
+        if (_continuousCachedImages.add(cacheKey)) {
+          _preDownloadImageEntry(
+            entry,
+            context,
+            priority: step < 0 ? ImageLoadQueue.page : ImageLoadQueue.preload,
+          );
+        }
+        break;
+      }
+    }
     _lastCacheAroundChapter = current.chapter;
     _lastCacheAroundPage = current.page;
     ImageLoadQueue.noteVisible(
@@ -1900,13 +1981,23 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// height on decode and shift the content under a slow scroll. Use a nearby
   /// known page first, then the chapter's median known ratio; this mirrors the
   /// `knownAspectRatio` reservation in mihon-webdav's WebtoonPageHolder.
+  ///
+  /// When the chapter has no measured page yet (every reader session starts
+  /// that way, because [ComicImage.clear] drops the previous session's sizes),
+  /// fall back to the median of every page this reader has measured instead of
+  /// the fixed constant: pages of one comic share a scan run, and the constant
+  /// is 5% off the real 1.58 shape on this device.
   double _placeholderAspectRatioFor(int chapter, int page, String key) {
-    final cached = _placeholderAspectRatios[key];
-    if (cached != null) return cached;
+    // Only a ratio derived from a measured page is cached. Caching the
+    // fallback would freeze a page to whatever estimate was current at its
+    // first build, and the measurements that arrive a frame later — the very
+    // next page's, usually — could never reach it.
     final images = _continuousChapterImages[chapter];
     if (images == null || images.isEmpty) {
-      return ComicImage.unknownPageAspectRatio;
+      return ComicImage.defaultAspectRatio;
     }
+    final cached = _placeholderAspectRatios[key];
+    if (cached != null) return cached;
     final index = (page - 1).clamp(0, images.length - 1);
     double? nearby;
     for (
@@ -1936,7 +2027,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       final ratio = size.height / size.width;
       if (ratio.isFinite && ratio >= 0.2 && ratio <= 12) known.add(ratio);
     }
-    if (known.isEmpty) return ComicImage.unknownPageAspectRatio;
+    if (known.isEmpty) return ComicImage.defaultAspectRatio;
     known.sort();
     final ratio = known[known.length ~/ 2];
     _placeholderAspectRatios[key] = ratio;

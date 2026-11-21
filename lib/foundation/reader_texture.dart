@@ -162,9 +162,17 @@ class _PageTextureViewState extends State<PageTextureView> {
   Widget build(BuildContext context) {
     final slot = widget.slot;
     final aspect = slot.height == 0 ? 0.75 : slot.width / slot.height;
-    return AspectRatio(
-      aspectRatio: aspect,
-      child: Texture(textureId: slot.textureId),
+    // AspectRatio would be overruled by tight constraints: the continuous
+    // reader places this with Positioned.fill inside a page box whose height is
+    // pinned to a (possibly estimated) ratio, and a `Texture` stretches to
+    // whatever box it is given. Fitting a box of its own aspect ratio inside
+    // that space keeps the enhanced copy undistorted even when the pin is a few
+    // percent off — the same letterbox the raw layer gets from BoxFit.contain.
+    return Center(
+      child: AspectRatio(
+        aspectRatio: aspect,
+        child: Texture(textureId: slot.textureId),
+      ),
     );
   }
 }

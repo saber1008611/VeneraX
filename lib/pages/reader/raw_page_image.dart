@@ -315,6 +315,25 @@ class _RawPageImageState extends State<RawPageImage> {
           }
         }
 
+        // Same pinned row height as ComicImage: a page that lands on the
+        // texture path after its bitmap sibling already fixed its height has to
+        // keep that height, or the swap alone would shift the page. See
+        // [ComicImage.resolveLayout].
+        final freeAxis =
+            widget.width == double.infinity || widget.height == double.infinity;
+        if (freeAxis && width != null && width > 0 && height != null) {
+          final pinned = ComicImage.resolveLayout(
+            widget.pageKey,
+            height / width,
+            exact: texture != null || cacheSize != null,
+          );
+          if (widget.height == double.infinity) {
+            width = height / pinned;
+          } else {
+            height = width * pinned;
+          }
+        }
+
         Widget result;
         if (texture == null) {
           final preview = _preview;

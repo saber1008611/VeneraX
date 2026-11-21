@@ -60,6 +60,30 @@ class _ReaderImagesState extends State<_ReaderImages> {
   Future<void> _prepareImages(List<String> images) async {
     reader.images = images;
     reader._syncLayoutChapter();
+    // Measure the pages that are already on disk before anything lays them
+    // out. Continuous mode pins a page's height at its first layout, so a
+    // measured height is what keeps that pin invisible; without this the first
+    // pages are pinned to an estimate and the rest catch up only as their
+    // downloads land. Local pages have no cache to read.
+    // `mode` is not assigned until the end of this method; the preferred mode
+    // is what the reader is about to open in.
+    if (reader.type != ComicType.local && reader._preferredMode.isContinuous) {
+      final sourceKey = reader.type.comicSource?.key;
+      final eid =
+          reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ??
+          '0';
+      unawaited(
+        ComicImage.measureChapterFromCache(
+          images,
+          (pageKey) => ImageDownloader.imageCacheKey(
+            pageKey,
+            sourceKey,
+            reader.cid,
+            eid,
+          ),
+        ),
+      );
+    }
     if (reader.effectiveSetting('adaptiveReading') == true &&
         reader._adaptiveLayout == null) {
       _probingLayout = true;
@@ -571,6 +595,21 @@ void _preDownloadImageEntry(
   final reader = context.reader;
   final eid =
       reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+  // A page already on disk can be measured right now, without waiting for its
+  // download stream. That matters because continuous mode pins a page's height
+  // at its first layout: the earlier the real size is known, the less of the
+  // pin's tolerance budget is spent on an estimate.
+  unawaited(
+    ComicImage.measureFromCache(
+      imageKey,
+      ImageDownloader.imageCacheKey(
+        imageKey,
+        reader.type.comicSource?.key,
+        reader.cid,
+        eid,
+      ),
+    ),
+  );
   final stream = ImageDownloader.loadComicImage(
     imageKey,
     reader.type.comicSource?.key,

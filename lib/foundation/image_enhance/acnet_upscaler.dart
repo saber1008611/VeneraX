@@ -697,9 +697,11 @@ class AcnetUpscaler {
   ///
   /// The native sink can only copy an upscaled page into a slot that already
   /// exists, so a pool created on the first landing loses that first page and
-  /// every page upscaled while it is still empty. The size here is only the
-  /// initial allocation; the native side grows a slot to the full 2x page when
-  /// the first result is published.
+  /// every page upscaled while it is still empty. The size here is the slot's
+  /// ceiling: the native side fits each page inside it, at up to 1x, with an
+  /// area-average downscale (see flutter_texture.cpp:FitInto), so the texture
+  /// the compositor samples is already near the size the reader draws it at
+  /// instead of being minified on every raster frame.
   Future<void> preparePageTextures(int width, int height) async {
     if (!isEnabled || width <= 0 || height <= 0) return;
     await PageTextureSlots.ensure(_pageSlotCount, width, height);

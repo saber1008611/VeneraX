@@ -5,6 +5,19 @@
 // GL side samples the very same AHardwareBuffer through an EGLImage, so the
 // reader can draw the page with Flutter's Texture widget without materialising a
 // ui.Image or uploading a fresh texture.
+//
+// The copy also rescales. ACNet always returns 2x the page (a 1025x1600 scan
+// becomes 2050x3200), while the reader draws it at roughly the viewport width
+// (1840 px on the reference tablet). Leaving that to Flutter's sampler means the
+// raster thread pays a bilinear minification at a non-integer ratio - 2050/1840
+// ~= 1.114 - on every frame the page moves, reading two source rows per
+// destination row out of a 26 MB surface. Doing it here instead costs one pass
+// on the upscale worker, and the compositor then samples a texture at 1:1.
+//
+// The filter is an exact area average (box), the same one
+// acnet_ffi.cpp:resize_area_rgba uses on the CPU: every source texel is weighted
+// by how much of the destination pixel it covers. With dst == src the loop
+// degenerates to a single tap with weight 1, so the 1:1 case is unchanged.
 
 #version 450
 
@@ -17,21 +30,71 @@ layout(binding = 0) readonly buffer Src {
 layout(binding = 1, rgba8) writeonly uniform image2D dst_image;
 
 layout(push_constant) uniform P {
-    int width;
-    int height;
-    int base;  // offset into src_data, in 32-bit words
+    int src_w;
+    int src_h;
+    int base;   // offset into src_data, in 32-bit words
+    int dst_w;
+    int dst_h;
 } p;
 
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
-    if (g.x >= p.width || g.y >= p.height) {
+    if (g.x >= p.dst_w || g.y >= p.dst_h) {
         return;
     }
-    uint packed = src.src_data[p.base + g.y * p.width + g.x];
-    vec4 color = vec4(
-        float(packed & 0xffu),
-        float((packed >> 8) & 0xffu),
-        float((packed >> 16) & 0xffu),
-        float((packed >> 24) & 0xffu)) / 255.0;
-    imageStore(dst_image, g, color);
+
+    // Source rectangle covered by this destination pixel.
+    const float fx0 = float(g.x) * float(p.src_w) / float(p.dst_w);
+    const float fx1 = float(g.x + 1) * float(p.src_w) / float(p.dst_w);
+    const float fy0 = float(g.y) * float(p.src_h) / float(p.dst_h);
+    const float fy1 = float(g.y + 1) * float(p.src_h) / float(p.dst_h);
+
+    const int ix0 = clamp(int(floor(fx0)), 0, p.src_w - 1);
+    const int ix1 = clamp(int(ceil(fx1)), 1, p.src_w);
+    const int iy0 = clamp(int(floor(fy0)), 0, p.src_h - 1);
+    const int iy1 = clamp(int(ceil(fy1)), 1, p.src_h);
+
+    vec4 sum = vec4(0.0);
+    float weight_sum = 0.0;
+    for (int sy = iy0; sy < iy1; ++sy) {
+        const float wy =
+            min(fy1, float(sy + 1)) - max(fy0, float(sy));
+        if (wy <= 0.0) {
+            continue;
+        }
+        for (int sx = ix0; sx < ix1; ++sx) {
+            const float wx =
+                min(fx1, float(sx + 1)) - max(fx0, float(sx));
+            if (wx <= 0.0) {
+                continue;
+            }
+            const float weight = wx * wy;
+            const uint packed = src.src_data[p.base + sy * p.src_w + sx];
+            sum += vec4(
+                       float(packed & 0xffu),
+                       float((packed >> 8) & 0xffu),
+                       float((packed >> 16) & 0xffu),
+                       float((packed >> 24) & 0xffu)) *
+                   weight;
+            weight_sum += weight;
+        }
+    }
+
+    // A degenerate rectangle (can only happen with rounding at the border)
+    // falls back to the nearest texel so no destination pixel is left empty.
+    if (weight_sum <= 0.0) {
+        const int cx = clamp(g.x * p.src_w / p.dst_w, 0, p.src_w - 1);
+        const int cy = clamp(g.y * p.src_h / p.dst_h, 0, p.src_h - 1);
+        const uint packed = src.src_data[p.base + cy * p.src_w + cx];
+        sum = vec4(
+            float(packed & 0xffu),
+            float((packed >> 8) & 0xffu),
+            float((packed >> 16) & 0xffu),
+            float((packed >> 24) & 0xffu));
+        weight_sum = 1.0;
+    }
+
+    // No +0.5 here: writing an rgba8 UNORM image already rounds to nearest.
+    // (The CPU counterpart adds 0.5 because it truncates on the cast to uint8_t.)
+    imageStore(dst_image, g, sum / weight_sum / 255.0);
 }

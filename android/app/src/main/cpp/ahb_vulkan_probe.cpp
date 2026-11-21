@@ -11,6 +11,11 @@
 //   * VeneraAhbCopyPackedBuffer  - copies ncnn's packed RGBA8888 GPU buffer into
 //                                  the page's AHardwareBuffer (the zero-copy hop)
 //
+// The copy also rescales: ACNet's 2x result is area-averaged down to the size
+// the reader actually draws, so Flutter samples the texture at 1:1 instead of
+// minifying a 26 MB surface on the raster thread every frame. See
+// waifu2x_ahb_copy.comp.
+//
 // Nothing is read back to the CPU: the GL side samples the same AHardwareBuffer
 // through an EGLImage (see flutter_texture.cpp).
 
@@ -125,7 +130,9 @@ bool EnsureReady(Writer& writer, BindingKind kind, void* device, void* queue,
 
     VkPushConstantRange push_range = {};
     push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    push_range.size = sizeof(int32_t) * 3;
+    // 5 dwords: the copy shader takes source and destination dimensions so it
+    // can rescale. The pattern writer only reads the first three.
+    push_range.size = sizeof(int32_t) * 5;
     VkPipelineLayoutCreateInfo layout_info = {};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout_info.setLayoutCount = 1;
@@ -287,7 +294,7 @@ bool ImportImage(Writer& writer, AHardwareBuffer* ahb, int width, int height, Vk
 // kind needs it. Blocking: submits and waits for idle.
 bool Dispatch(Writer& writer, AHardwareBuffer* ahb, int width, int height, void* src_buffer,
               uint32_t src_size_bytes, uint32_t src_offset_bytes, const int32_t* constants,
-              char* error, int error_len) {
+              uint32_t constant_count, char* error, int error_len) {
     const VkDevice vk_device = writer.device;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -392,7 +399,7 @@ bool Dispatch(Writer& writer, AHardwareBuffer* ahb, int width, int height, void*
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, writer.pipeline_layout, 0,
                             1, &set, 0, nullptr);
     vkCmdPushConstants(command, writer.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                       sizeof(int32_t) * 3, constants);
+                       sizeof(int32_t) * constant_count, constants);
     vkCmdDispatch(command, (static_cast<uint32_t>(width) + 7) / 8,
                   (static_cast<uint32_t>(height) + 7) / 8, 1);
 
@@ -446,21 +453,27 @@ extern "C" int VeneraAhbWriteWithVulkan(void* device, void* queue, unsigned queu
         return -1;
     }
     const int32_t constants[3] = {width, height, phase};
-    if (!Dispatch(g_pattern_writer, ahb, width, height, nullptr, 0, 0, constants, error,
+    if (!Dispatch(g_pattern_writer, ahb, width, height, nullptr, 0, 0, constants, 3, error,
                   error_len)) {
         return -1;
     }
     return 0;
 }
 
-// Copies ncnn's packed RGBA8888 GPU buffer straight into the hardware buffer.
-// `src_offset_bytes` is the buffer offset reported by ncnn::VkMat.
+// Copies ncnn's packed RGBA8888 GPU buffer into the hardware buffer, rescaling
+// from src_w x src_h down to dst_w x dst_h in the same pass. `src_offset_bytes`
+// is the buffer offset reported by ncnn::VkMat. Passing dst == src skips the
+// rescale (every tap has weight one).
 extern "C" int VeneraAhbCopyPackedBuffer(void* device, void* queue, unsigned queue_family,
-                                         AHardwareBuffer* ahb, int width, int height,
-                                         void* src_buffer, uint32_t src_size_bytes,
+                                         AHardwareBuffer* ahb, int src_w, int src_h, int dst_w,
+                                         int dst_h, void* src_buffer, uint32_t src_size_bytes,
                                          uint32_t src_offset_bytes, const uint32_t* spv,
                                          size_t spv_size, char* error, int error_len) {
     if (error == nullptr || error_len <= 0 || src_buffer == nullptr) {
+        return -1;
+    }
+    if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        snprintf(error, error_len, "bad dimensions %dx%d -> %dx%d", src_w, src_h, dst_w, dst_h);
         return -1;
     }
     error[0] = '\0';
@@ -471,10 +484,11 @@ extern "C" int VeneraAhbCopyPackedBuffer(void* device, void* queue, unsigned que
     }
     // The copy shader indexes the buffer in 32-bit words, so fold ncnn's byte
     // offset into the push constant and bind the whole buffer from byte 0.
-    const int32_t constants[3] = {width, height,
-                                  static_cast<int32_t>(src_offset_bytes / 4u)};
-    if (!Dispatch(g_copy_writer, ahb, width, height, src_buffer, src_size_bytes + src_offset_bytes,
-                  src_offset_bytes, constants, error, error_len)) {
+    const int32_t constants[5] = {src_w, src_h, static_cast<int32_t>(src_offset_bytes / 4u), dst_w,
+                                  dst_h};
+    if (!Dispatch(g_copy_writer, ahb, dst_w, dst_h, src_buffer,
+                  src_size_bytes + src_offset_bytes, src_offset_bytes, constants, 5, error,
+                  error_len)) {
         return -1;
     }
     return 0;

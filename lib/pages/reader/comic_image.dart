@@ -10,6 +10,16 @@ class ComicImage extends StatefulWidget {
   /// until the codec or the header probe reports the real size.
   static const double unknownPageAspectRatio = 1.5;
 
+  /// Best guess at a typical page shape for pages nobody has measured yet.
+  ///
+  /// The fixed [unknownPageAspectRatio] is off by 5% against the real 1.58
+  /// shape of this device's scans, and 5% of a 1200 px page is 60 px of shift
+  /// the moment the page grows to its real height. A chapter's pages nearly
+  /// always come from one scan run, so the median of the pages measured so far
+  /// in this reader predicts an unmeasured one to well under a percent — which
+  /// is what keeps [resolveLayout]'s pin invisible instead of a letterbox.
+  static double get defaultAspectRatio => _ComicImageState._defaultAspectRatio;
+
   /// Modified from flutter Image
   ComicImage({
     required ImageProvider image,
@@ -134,6 +144,17 @@ class ComicImage extends StatefulWidget {
   static Size? knownPageSize(String pageKey) =>
       _ComicImageState._pageSizes[pageKey];
 
+  /// The page key whose pinned height a later measurement contradicted.
+  ///
+  /// This is the escape hatch from [resolveLayout]'s pin. It stays silent while
+  /// the estimate holds, so learning sizes never reflows a page during a
+  /// scroll; only a page whose estimate was far enough out to be visible as a
+  /// letterbox (a landscape spread estimated as a portrait page, say) asks for
+  /// a relayout — and it gets one relayout, once.
+  static final ValueNotifier<String?> layoutOutlier = ValueNotifier<String?>(
+    null,
+  );
+
   /// Records [size] for [pageKey] before the first decode finishes.
   ///
   /// The reader learns it from the encoded header while preloading the page,
@@ -141,7 +162,104 @@ class ComicImage extends StatefulWidget {
   static void rememberPageSize(String pageKey, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
     _ComicImageState._pageSizes[pageKey] = size;
+    final ratio = size.height / size.width;
+    _noteAspectRatio(ratio);
+    final pinned = _ComicImageState._lockedLayouts[pageKey];
+    if (pinned != null && !_lockTolerance(pinned, ratio)) {
+      // Clear first so re-adopting the same key fires again after a rebuild.
+      layoutOutlier.value = null;
+      layoutOutlier.value = pageKey;
+    }
   }
+
+  static void _noteAspectRatio(double ratio) =>
+      _ComicImageState._noteAspectRatio(ratio);
+
+  /// Measures [pageKey] from the encoded header already on disk, so the page
+  /// has its real height before its first layout instead of starting at an
+  /// estimate. No-op when the bytes are not cached yet.
+  ///
+  /// Reads 4 KB, which covers the SOF marker of any JPEG a comic source
+  /// serves and the IHDR chunk of a PNG.
+  static Future<void> measureFromCache(String pageKey, String diskKey) async {
+    if (_ComicImageState._pageSizes.containsKey(pageKey)) return;
+    try {
+      final file = await CacheManager().findCache(diskKey);
+      if (file == null) return;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in file.openRead(0, 4096)) {
+        builder.add(chunk);
+        if (builder.length >= 4096) break;
+      }
+      if (builder.isEmpty) return;
+      final size = ImageHeaderSize.parse(builder.takeBytes());
+      if (size != null) rememberPageSize(pageKey, size);
+    } catch (_) {
+      // Only an optimisation: the codec reports the size when it decodes.
+    }
+  }
+
+  /// Measures many pages at once, for a chapter whose page list just arrived.
+  ///
+  /// Same idea as [measureFromCache], but it walks the whole chapter so the
+  /// pages that have not been built yet are already measured when their turn
+  /// comes — which is what lets continuous mode pin their heights at the real
+  /// ratio instead of at an estimate. Only the cached files are read, and only
+  /// their headers; a page that is not on disk is left for its download.
+  static Future<void> measureChapterFromCache(
+    List<String> pageKeys,
+    String Function(String pageKey) diskKeyOf,
+  ) async {
+    var measured = 0;
+    for (final pageKey in pageKeys) {
+      if (_ComicImageState._pageSizes.containsKey(pageKey)) continue;
+      await measureFromCache(pageKey, diskKeyOf(pageKey));
+      if (_ComicImageState._pageSizes.containsKey(pageKey)) measured++;
+    }
+    if (measured > 0) {
+      Log.info(
+        'ReaderSize',
+        'source=disk-header pages=$measured/${pageKeys.length} '
+            'default=${_ComicImageState._defaultAspectRatio.toStringAsFixed(3)}',
+      );
+    }
+  }
+
+  /// Pins [pageKey] to [ratio] (height / width) unless a close enough lock
+  /// already exists, and returns the ratio to use.
+  ///
+  /// [exact] says the caller read [ratio] from a decoded or known page size
+  /// rather than from the placeholder estimate. A lock taken from an estimate
+  /// is only a guess, so it has to yield to a real size that differs from it by
+  /// more than [_lockTolerance] — otherwise a landscape scan first seen before
+  /// its header arrived would stay pinned to a portrait placeholder height for
+  /// the whole session, letterboxing it to half its size. Within the
+  /// tolerance the estimate is kept: a couple of percent of letterboxing is
+  /// invisible, while the reflow it avoids is exactly the jump being fixed.
+  static double resolveLayout(
+    String pageKey,
+    double ratio, {
+    required bool exact,
+  }) {
+    if (!ratio.isFinite || ratio <= 0) return ratio;
+    final locked = _ComicImageState._lockedLayouts[pageKey];
+    if (locked != null) {
+      final withinTolerance = _lockTolerance(locked, ratio);
+      if (withinTolerance || !exact) return locked;
+      // A real size that disagrees with the estimate wins; the page is showing
+      // its pixels at that point, so the height has to match them.
+      _ComicImageState._lockedLayouts[pageKey] = ratio;
+      return ratio;
+    }
+    _ComicImageState._lockedLayouts[pageKey] = ratio;
+    return ratio;
+  }
+
+  /// How far a real size may differ from an estimated lock before the estimate
+  /// is discarded. Long pages compare in log space so the tolerance scales
+  /// with the page's own height instead of favouring short pages.
+  static bool _lockTolerance(double locked, double actual) =>
+      (math.log(actual / locked)).abs() <= 0.08;
 
   @override
   State<ComicImage> createState() => _ComicImageState();
@@ -165,9 +283,49 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   /// Last decoded size per [ComicImage.pageKey].
   static final Map<String, Size> _pageSizes = {};
 
+  /// The row height (as height / width) each page has been pinned to.
+  ///
+  /// Reserving an estimate is only half the job: the estimate is a guess, and
+  /// when the real size arrives the page's row grows or shrinks. Inside the
+  /// continuous reader that is a positional jump — a page *above* the viewport
+  /// grows by 5% and shoves the picture under the finger by exactly that much,
+  /// and a page that grows while it is on screen rescales visibly. Nobody
+  /// notices a page whose height is a few percent off at the far end of a
+  /// scroll; everybody notices the picture sliding under the finger. So the
+  /// height a page is first laid out at is kept and `BoxFit.contain` centres
+  /// the picture inside it. The estimate comes from the neighbouring pages of
+  /// the same chapter, so the error is a few percent rather than the 20~30% a
+  /// fixed ratio would give a landscape or long-strip page. See
+  /// [ComicImage.resolveLayout] for when a real size overrides the estimate.
+  static final Map<String, double> _lockedLayouts = {};
+
+  /// Ratios of the pages this reader has learned a size for (bounded).
+  static final List<double> _aspectSamples = <double>[];
+
+  /// Median of [_aspectSamples], used for pages nobody has measured yet.
+  static double _defaultAspectRatio = ComicImage.unknownPageAspectRatio;
+
+  static void _noteAspectRatio(double ratio) {
+    // Portrait pages only. A chapter's opening pages are often a landscape
+    // spread (a cover, a double-page illustration), and with only a handful of
+    // measurements the median of a mixed sample landed on the landscape page —
+    // measured default=0.943 from five pages, i.e. every unmeasured page
+    // reserved at 6% less than the portrait constant it replaced. The estimate
+    // is for the shape of a *page*, and in a reflowed strip that is the
+    // portrait shape.
+    if (!ratio.isFinite || ratio < 1.0 || ratio > 12) return;
+    if (_aspectSamples.length >= 16) _aspectSamples.removeAt(0);
+    _aspectSamples.add(ratio);
+    final sorted = List<double>.of(_aspectSamples)..sort();
+    _defaultAspectRatio = sorted[sorted.length ~/ 2];
+  }
+
   static clear() {
     _cache.clear();
     _pageSizes.clear();
+    _lockedLayouts.clear();
+    _aspectSamples.clear();
+    _defaultAspectRatio = ComicImage.unknownPageAspectRatio;
   }
 
   /// Whether the page is laid out as two stacked halves.
@@ -548,6 +706,32 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
           } else if (height == double.infinity) {
             height = constrains.maxHeight;
             width = height / widget.placeholderAspectRatio;
+          }
+        }
+
+        // The continuous reader lets one axis run unbounded and keeps a stable
+        // [pageKey]; that pair is what lets a page's extent be pinned.
+        final pageKey = widget.pageKey;
+        final freeAxis =
+            widget.width == double.infinity || widget.height == double.infinity;
+        if (pageKey != null &&
+            freeAxis &&
+            width != null &&
+            width > 0 &&
+            height != null) {
+          // A split page's shape comes from the real size, so it only exists
+          // once that is known; every other path is the estimate or the decode.
+          final known =
+              _imageInfo != null || ComicImage.knownPageSize(pageKey) != null;
+          final pinned = ComicImage.resolveLayout(
+            pageKey,
+            height / width,
+            exact: known,
+          );
+          if (widget.height == double.infinity) {
+            width = height / pinned;
+          } else {
+            height = width * pinned;
           }
         }
 

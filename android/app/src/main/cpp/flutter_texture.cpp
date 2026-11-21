@@ -28,7 +28,9 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -792,8 +794,8 @@ Java_io_github_kyosee_venera_ReaderTextures_nativeAhbProbeVulkan(
 #include "waifu2x.h"
 
 extern "C" int VeneraAhbCopyPackedBuffer(void* device, void* queue, unsigned queue_family,
-                                         AHardwareBuffer* ahb, int width, int height,
-                                         void* src_buffer, uint32_t src_size_bytes,
+                                         AHardwareBuffer* ahb, int src_w, int src_h, int dst_w,
+                                         int dst_h, void* src_buffer, uint32_t src_size_bytes,
                                          uint32_t src_offset_bytes, const uint32_t* spv,
                                          size_t spv_size, char* error, int error_len);
 
@@ -813,6 +815,121 @@ struct PageSlot {
 std::mutex g_page_mutex;
 std::vector<PageSlot*> g_page_slots;
 uint64_t g_page_stamp = 0;
+
+// Largest rectangle with the source's aspect ratio that fits the slot's EGL
+// surface, used as the AHardwareBuffer size.
+//
+// The page is published at roughly 1x here, not at ACNet's 2x. The surface is
+// already about the width the reader draws at, so leaving the page at 2x meant
+// every present paid a bilinear minification of a 26 MB buffer, and Flutter then
+// sampled the result at a third, non-integer ratio (2050 into 1840 px). Doing
+// the reduction once, as an exact area average in the copy shader, keeps the
+// picture band-limited so whatever sampling is left cannot alias.
+//
+// The buffer keeps the page's own aspect rather than the surface's, because
+// DrawFrame stretches the buffer to fill the surface and the reader sizes the
+// page box from the buffer's aspect. Those two stretch factors are inverses, so
+// the page is not distorted - and the page box is unchanged from before this
+// size change, which keeps layout (and therefore the scroll offset) stable.
+void FitInto(int src_w, int src_h, int max_w, int max_h, int* dst_w, int* dst_h) {
+    if (src_w <= 0 || src_h <= 0 || max_w <= 0 || max_h <= 0) {
+        *dst_w = src_w > 0 ? src_w : 1;
+        *dst_h = src_h > 0 ? src_h : 1;
+        return;
+    }
+    // Shrinking only. A page narrower than the slot keeps its size: enlarging it
+    // here would add no detail and would make the compositor magnify, which is
+    // strictly worse than sampling the model's own output at 1:1.
+    if (src_w <= max_w && src_h <= max_h) {
+        *dst_w = src_w;
+        *dst_h = src_h;
+        return;
+    }
+    const double src_aspect = static_cast<double>(src_w) / src_h;
+    const double max_aspect = static_cast<double>(max_w) / max_h;
+    int w = max_w;
+    int h = max_h;
+    if (src_aspect > max_aspect) {
+        h = static_cast<int>(std::lround(max_w / src_aspect));
+    } else {
+        w = static_cast<int>(std::lround(max_h * src_aspect));
+    }
+    *dst_w = std::max(1, w);
+    *dst_h = std::max(1, h);
+}
+
+// Area-averaging RGBA downscale on the CPU, mirroring the copy shader.
+//
+// Only the cached-page path uses it: a page restored from an earlier session is
+// a 2x PNG on disk with no GPU buffer behind it, so it is decoded and scaled
+// here before the AHardwareBuffer write. Same target size and same filter as
+// the Vulkan path keeps a restored page indistinguishable from one upscaled in
+// this session - notably, the same aspect ratio, so the page box does not
+// change height.
+void DownscaleRgbaArea(const uint8_t* src, int src_w, int src_h, uint8_t* dst, int dst_w,
+                       int dst_h) {
+    // Per-destination-column taps, computed once (same layout as
+    // acnet_ffi.cpp:resize_area_rgba). A 6.5 MP page shrinks by ~1.1x here, so
+    // each axis averages two or three samples; precomputing removes the weight
+    // arithmetic from the inner loop.
+    std::vector<int> x_begin(dst_w);
+    std::vector<float> x_weights(static_cast<size_t>(dst_w) * 3);
+    std::vector<int> x_taps(dst_w);
+    const double scale_x = static_cast<double>(src_w) / dst_w;
+    for (int dx = 0; dx < dst_w; ++dx) {
+        const double start = dx * scale_x;
+        const double end = (dx + 1) * scale_x;
+        const int first = std::clamp(static_cast<int>(std::floor(start)), 0, src_w - 1);
+        const int last = std::clamp(static_cast<int>(std::ceil(end)), first + 1, src_w);
+        x_begin[dx] = first;
+        x_taps[dx] = last - first;
+        for (int sx = first; sx < last; ++sx) {
+            const double overlap =
+                std::min(end, sx + 1.0) - std::max(start, static_cast<double>(sx));
+            x_weights[static_cast<size_t>(dx) * 3 + (sx - first)] =
+                static_cast<float>(std::max(0.0, overlap) / scale_x);
+        }
+    }
+
+    const double scale_y = static_cast<double>(src_h) / dst_h;
+    const size_t row_stride = static_cast<size_t>(src_w) * 4;
+    for (int dy = 0; dy < dst_h; ++dy) {
+        const double start_y = dy * scale_y;
+        const double end_y = (dy + 1) * scale_y;
+        const int first_y = std::clamp(static_cast<int>(std::floor(start_y)), 0, src_h - 1);
+        const int last_y = std::clamp(static_cast<int>(std::ceil(end_y)), first_y + 1, src_h);
+        uint8_t* dst_row = dst + static_cast<size_t>(dy) * dst_w * 4;
+        for (int dx = 0; dx < dst_w; ++dx) {
+            float sum[4] = {0.f, 0.f, 0.f, 0.f};
+            float weight_sum = 0.f;
+            const float* wx = &x_weights[static_cast<size_t>(dx) * 3];
+            const int taps = x_taps[dx];
+            const uint8_t* src_row =
+                src + static_cast<size_t>(first_y) * row_stride + x_begin[dx] * 4;
+            for (int sy = first_y; sy < last_y; ++sy) {
+                const float wy = static_cast<float>(
+                    (std::min(end_y, sy + 1.0) - std::max(start_y, static_cast<double>(sy))) /
+                    scale_y);
+                if (wy > 0.f) {
+                    for (int i = 0; i < taps; ++i) {
+                        const float weight = wy * wx[i];
+                        const uint8_t* pixel = src_row + static_cast<size_t>(i) * 4;
+                        for (int c = 0; c < 4; ++c) sum[c] += pixel[c] * weight;
+                        weight_sum += weight;
+                    }
+                }
+                src_row += row_stride;
+            }
+            // weight_sum is always > 0 here: the rectangle above is clamped to
+            // at least one source texel and its overlap with the texel is
+            // positive by construction.
+            for (int c = 0; c < 4; ++c) {
+                dst_row[dx * 4 + c] = static_cast<uint8_t>(
+                    std::clamp(sum[c] / weight_sum + 0.5f, 0.f, 255.f));
+            }
+        }
+    }
+}
 
 PageSlot* PickWritableSlotLocked() {
     PageSlot* best = nullptr;
@@ -846,8 +963,11 @@ void OnPageTexture(long long token, void* buffer, size_t offset, int width, int 
     }
     slot->busy.store(true);
     bool ok = false;
+    int dst_w = width;
+    int dst_h = height;
     if (slot->target != nullptr) {
-        if (EnsureAhbBuffer(slot->target, width, height)) {
+        FitInto(width, height, slot->target->width, slot->target->height, &dst_w, &dst_h);
+        if (EnsureAhbBuffer(slot->target, dst_w, dst_h)) {
             char error[192];
             const uint32_t size_bytes = static_cast<uint32_t>(width) * height * 4u;
             const uint32_t queue_family = vkdev->info.compute_queue_family_index();
@@ -857,8 +977,8 @@ void OnPageTexture(long long token, void* buffer, size_t offset, int width, int 
             if (queue != nullptr) {
                 result = VeneraAhbCopyPackedBuffer(
                     vkdev->vkdevice(), queue, queue_family, slot->target->ahb, width, height,
-                    buffer, size_bytes, static_cast<uint32_t>(offset), waifu2x_ahb_copy_spv,
-                    sizeof(waifu2x_ahb_copy_spv), error, sizeof(error));
+                    dst_w, dst_h, buffer, size_bytes, static_cast<uint32_t>(offset),
+                    waifu2x_ahb_copy_spv, sizeof(waifu2x_ahb_copy_spv), error, sizeof(error));
                 vkdev->reclaim_queue(queue_family, queue);
             } else {
                 snprintf(error, sizeof(error), "no vulkan compute queue");
@@ -866,7 +986,8 @@ void OnPageTexture(long long token, void* buffer, size_t offset, int width, int 
             const auto copy_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - copy_start).count();
             if (copy_us >= 5000) {
-                LOGI("page texture copy token=%lld took %.1fms", token, copy_us / 1000.0);
+                LOGI("page texture copy token=%lld %dx%d -> %dx%d took %.1fms", token, width,
+                     height, dst_w, dst_h, copy_us / 1000.0);
             }
             ok = result == 0;
             if (!ok) {
@@ -878,11 +999,11 @@ void OnPageTexture(long long token, void* buffer, size_t offset, int width, int 
         std::lock_guard<std::mutex> guard(g_page_mutex);
         if (ok) {
             slot->token = token;
-            slot->width = width;
-            slot->height = height;
+            slot->width = dst_w;
+            slot->height = dst_h;
             slot->has_content = true;
             slot->stamp = ++g_page_stamp;
-            LOGI("page texture ready token=%lld %dx%d", token, width, height);
+            LOGI("page texture ready token=%lld %dx%d", token, dst_w, dst_h);
         }
     }
     slot->busy.store(false);
@@ -1011,10 +1132,25 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPutPixels(JNIEnv* env,
     }
     slot->busy.store(true);
     bool ok = false;
-    if (EnsureAhbBuffer(slot->target, width, height)) {
+    int dst_w = width;
+    int dst_h = height;
+    if (slot->target != nullptr) {
+        FitInto(width, height, slot->target->width, slot->target->height, &dst_w, &dst_h);
+    }
+    if (slot->target != nullptr && EnsureAhbBuffer(slot->target, dst_w, dst_h)) {
         const jsize length = env->GetArrayLength(pixels);
         jbyte* src = env->GetByteArrayElements(pixels, nullptr);
         if (src != nullptr && length >= width * height * 4) {
+            const auto* src_bytes = reinterpret_cast<const uint8_t*>(src);
+            // Only pay for a scratch copy when the page actually has to shrink;
+            // a 1:1 write stays a straight row copy.
+            std::vector<uint8_t> scaled;
+            const uint8_t* write_src = src_bytes;
+            if (dst_w != width || dst_h != height) {
+                scaled.resize(static_cast<size_t>(dst_w) * dst_h * 4);
+                DownscaleRgbaArea(src_bytes, width, height, scaled.data(), dst_w, dst_h);
+                write_src = scaled.data();
+            }
             AHardwareBuffer_Desc desc;
             GetAhbApi().describe(slot->target->ahb, &desc);
             const int32_t stride_bytes = static_cast<int32_t>(desc.stride) * 4;
@@ -1022,10 +1158,10 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPutPixels(JNIEnv* env,
             if (GetAhbApi().lock(slot->target->ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
                                  nullptr, &dst) == 0 &&
                 dst != nullptr) {
-                const int32_t row_bytes = width * 4;
-                for (int y = 0; y < height; ++y) {
+                const int32_t row_bytes = dst_w * 4;
+                for (int y = 0; y < dst_h; ++y) {
                     memcpy(static_cast<uint8_t*>(dst) + static_cast<size_t>(y) * stride_bytes,
-                           src + static_cast<size_t>(y) * row_bytes, row_bytes);
+                           write_src + static_cast<size_t>(y) * row_bytes, row_bytes);
                 }
                 ok = GetAhbApi().unlock(slot->target->ahb, nullptr) == 0;
             }
@@ -1038,11 +1174,12 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPutPixels(JNIEnv* env,
         std::lock_guard<std::mutex> guard(g_page_mutex);
         if (ok) {
             slot->token = token;
-            slot->width = width;
-            slot->height = height;
+            slot->width = dst_w;
+            slot->height = dst_h;
             slot->has_content = true;
             slot->stamp = ++g_page_stamp;
-            LOGI("page texture uploaded token=%lld %dx%d", token, width, height);
+            LOGI("page texture uploaded token=%lld %dx%d -> %dx%d", token, width, height, dst_w,
+                 dst_h);
         }
     }
     slot->busy.store(false);
