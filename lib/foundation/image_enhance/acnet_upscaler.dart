@@ -559,6 +559,15 @@ class AcnetUpscaler {
       _dropTextureMapping(key);
       return null;
     }
+    // A page that finished while the user is still moving must keep its raw
+    // scan until the view settles. Otherwise the first frame that samples the
+    // new external texture pays a 40~80 ms raster upload right under the
+    // finger. Pages that were already admitted before the drag keep their
+    // texture, so scrolling back over a sharpened page does not downgrade it.
+    final page = _texturePages[key];
+    if (busy && page != null && !_enhancedPages.contains(page)) {
+      return null;
+    }
     return slot;
   }
 
@@ -942,32 +951,18 @@ class AcnetUpscaler {
     _scrollDragging = dragging;
     if (dragging) {
       _refreshActiveScroll();
-    } else if (_scrollVelocity <= scrollSlowVelocity) {
-      // Finger up while the view is already coasting slowly: nothing is left
-      // that needs the GPU, so start rebuilding the sharp copy now instead of
-      // waiting out the 900 ms quiet window.
-      _resumeNow();
+    } else if (busy) {
+      // Start the quiet window when the finger leaves, not at the last move.
+      // A long press that ends without another move must still give the GPU
+      // the full 900 ms before it starts a page under the reader's eyes.
+      _armScrollIdleTimer();
     }
   }
 
   /// Tracks the scroll velocity of the current activity (fling/ballistic).
   static void noteScrollVelocity(double velocity) {
     _scrollVelocity = velocity.isFinite ? velocity.abs() : 0;
-    final wasMoving = _activelyScrolling;
     _refreshActiveScroll();
-    if (wasMoving && !_activelyScrolling && !_scrollDragging) {
-      // A fling has decayed below [scrollSlowVelocity]. The frame budget has
-      // room again, so do not keep the upscaler parked for the rest of the
-      // quiet window.
-      _resumeNow();
-    }
-  }
-
-  static void _resumeNow() {
-    _scrollIdleTimer?.cancel();
-    _scrollIdleTimer = null;
-    _lastScrollNotifyMs = 0;
-    busy = false;
   }
 
   static void _refreshActiveScroll() {
@@ -986,14 +981,10 @@ class AcnetUpscaler {
 
   static void notifyScrollActivity() {
     AcnetNcnn.instance?.touch();
-    // Only a finger on the screen or a fast fling needs the GPU for
-    // compositing. While the view coasts slowly (or is still) the upscaler is
-    // allowed to keep running; parking it here was why the GPU sat idle for
-    // the whole of a slow scroll.
-    if (!_scrollDragging && _scrollVelocity <= scrollSlowVelocity) {
-      if (busy) _resumeNow();
-      return;
-    }
+    // mihon-webdav re-arms its 900 ms yield on every scroll callback, including
+    // the slow tail of a fling. Only re-arming for a finger or a fast fling let
+    // inference restart while the view was still moving, and the next page's
+    // upload landed on top of a running GPU batch.
     final now = DateTime.now().millisecondsSinceEpoch;
     final rearm =
         !busy ||
@@ -1005,11 +996,23 @@ class AcnetUpscaler {
     // the 120 ms throttle unreachable, so the 900 ms idle timer was never
     // reset and fired in the middle of a continuous drag.
     _lastScrollNotifyMs = now;
-    _scrollIdleTimer?.cancel();
     busy = true;
+    _armScrollIdleTimer();
+  }
+
+  static void _armScrollIdleTimer() {
+    _scrollIdleTimer?.cancel();
     _scrollIdleTimer = Timer(const Duration(milliseconds: scrollQuietMs), () {
       _scrollIdleTimer = null;
       _lastScrollNotifyMs = 0;
+      // Holding a finger still is not "the user stopped reading". Keep the
+      // GPU parked until the finger actually leaves; otherwise a pause in the
+      // middle of a long drag starts a 45 ms batch that the next movement runs
+      // straight into.
+      if (_scrollDragging) {
+        _armScrollIdleTimer();
+        return;
+      }
       busy = false;
     });
   }

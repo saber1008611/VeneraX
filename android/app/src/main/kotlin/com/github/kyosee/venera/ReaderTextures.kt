@@ -83,7 +83,26 @@ class ReaderTextures(private val registry: TextureRegistry) {
 
                     "presentPageSlot" -> {
                         val index = call.argument<Int>("index") ?: -1
-                        result.success(presentPageSlot(index))
+                        // eglSwapBuffers can block for tens of milliseconds when the
+                        // producer's buffer queue is full. Running it on the platform
+                        // thread delayed input and vsync delivery (measured 41.9 ms).
+                        // Serialize presents on a worker and reply from there.
+                        presentExecutor.execute {
+                            val ok = presentPageSlot(index)
+                            mainHandler.post {
+                                if (ok) {
+                                    pageSlots.getOrNull(index)?.producer?.scheduleFrame()
+                                }
+                                // Give the compositor one frame with the freshly
+                                // produced buffer before Dart swaps the page to
+                                // this texture. Reporting immediately made the
+                                // first sampled frame white.
+                                mainHandler.postDelayed(
+                                    { result.success(ok) },
+                                    32L,
+                                )
+                            }
+                        }
                     }
 
                     "pinTokens" -> {
@@ -130,6 +149,7 @@ class ReaderTextures(private val registry: TextureRegistry) {
     }
 
     private val pagePixelExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val presentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     // Decodes an enhanced page from the disk cache and hands the pixels to the
@@ -232,10 +252,8 @@ class ReaderTextures(private val registry: TextureRegistry) {
     }
 
     private fun presentPageSlot(index: Int): Boolean {
-        val entry = pageSlots.getOrNull(index) ?: return false
-        val ok = nativePageSlotPresent(index)
-        entry.producer.scheduleFrame()
-        return ok
+        if (pageSlots.getOrNull(index) == null) return false
+        return nativePageSlotPresent(index)
     }
 
     private fun pinTokens(tokens: LongArray) {

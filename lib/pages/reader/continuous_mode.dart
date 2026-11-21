@@ -14,7 +14,11 @@ const double _kChangeChapterOffset = 160;
 /// texture layer. The texture path is faster on paper, but mixing it with the
 /// scroll raster makes the page content move unevenly; the bitmap keeps the
 /// same sharp image before and after the scroll settles, so there is no swap.
-const bool _kUsePageTextures = true;
+// External textures avoid a full-page upload, but the first sample after the
+// 900 ms swap could land on an empty producer buffer and show a white page.
+// The bitmap path waits for onImageReady before revealing, so it is the safe
+// choice until the texture hand-off is proven frame-perfect.
+const bool _kUsePageTextures = false;
 
 class _ContinuousMode extends StatefulWidget {
   const _ContinuousMode({super.key});
@@ -307,6 +311,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         // Best-effort warm-up; never let it break reader startup.
       }
       _onScrollPositionSettled();
+      _scheduleTextureWarmup();
       // A chapter switched to while auto scrolling carries on, after a beat
       // to take in the new chapter's top.
       if (reader.autoScrollRunning) _scheduleAutoScrollResume();
@@ -318,6 +323,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   void dispose() {
     _idlePrecacheTimer?.cancel();
     _scaffoldUpdateTimer?.cancel();
+    _textureWarmTimer?.cancel();
     _autoScrollResumeTimer?.cancel();
     _autoScrollEndTimer?.cancel();
     _pageTurnCoordinator.cancel();
@@ -556,6 +562,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   Timer? _scaffoldUpdateTimer;
 
+  Timer? _textureWarmTimer;
+  bool _warmingTextures = false;
+
   /// Coalesces the toolbar rebuild so a fling does not rebuild the reader
   /// subtree on every page it passes.
   void _scheduleScaffoldUpdate() {
@@ -564,6 +573,56 @@ class _ContinuousModeState extends State<_ContinuousMode>
       if (!mounted) return;
       PerfProbe.sync('scaffold', context.readerScaffold.update);
     });
+  }
+
+  /// Uploads the next pages' textures while the reader is standing still.
+  ///
+  /// Flutter decodes ahead but creates the GPU texture on the first frame that
+  /// *draws* the image. That upload is ~24 ms of raster work and is the hitch
+  /// when a new page arrives, with or without enhancement. The warmer draws the
+  /// page into a 1x1 offscreen surface, so the upload is paid here instead of
+  /// under the finger.
+  void _scheduleTextureWarmup() {
+    _textureWarmTimer?.cancel();
+    _textureWarmTimer = Timer(const Duration(milliseconds: 300), () {
+      unawaited(_warmAheadTextures());
+    });
+  }
+
+  Future<void> _warmAheadTextures() async {
+    if (!mounted || _warmingTextures || !_scrollController.hasClients) return;
+    if (_scrollController.position.isScrollingNotifier.value) return;
+    _warmingTextures = true;
+    try {
+      final base =
+          _lastResolvedIndex ?? _indexOfEntry(reader.chapter, reader.page);
+      if (base < 0) return;
+      final last = math.min(base + 2, _entries.length - 1);
+      for (var i = base + 1; i <= last; i++) {
+        if (!mounted || _scrollController.position.isScrollingNotifier.value) {
+          break;
+        }
+        final entry = _entries[i];
+        if (!entry.isImage || entry.imageKey == null) continue;
+        final provider = _createImageProviderFromKey(
+          entry.imageKey!,
+          context,
+          entry.page,
+          chapter: entry.chapter,
+          preferRaw: true,
+        );
+        if (!PaintingBinding.instance.imageCache.containsKey(provider)) {
+          continue;
+        }
+        final ms = await ImageTextureWarmer.warm(provider);
+        if (ms != null) {
+          Log.info('ReaderWarmup', 'page=${entry.page} upload=${ms}ms');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      }
+    } finally {
+      _warmingTextures = false;
+    }
   }
 
   /// Whether the geometry walk is already scheduled for the next frame, so
@@ -578,6 +637,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   bool _readingComments = false;
 
   void onScroll() {
+    _textureWarmTimer?.cancel();
     if (_scrollController.hasClients) {
       final now = DateTime.now().microsecondsSinceEpoch;
       final pixels = _scrollController.position.pixels;
@@ -1949,11 +2009,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (isCTRLPressed || _isMouseScrolling || disableScroll) {
       return const NeverScrollableScrollPhysics();
     }
-    return _SnapStopScrollPhysics(
-      parent: isZoomedIn
-          ? const ClampingScrollPhysics()
-          : const BouncingScrollPhysics(),
-    );
+    // The abrupt 500 px/s stop made every fling end with a visible jerk.
+    return isZoomedIn
+        ? const ClampingScrollPhysics()
+        : const BouncingScrollPhysics();
   }
 
   ScrollBehavior get _scrollBehavior => const MaterialScrollBehavior().copyWith(
@@ -2135,10 +2194,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
         }
       },
       onPointerMove: (event) {
-        if (AcnetUpscaler.instance.isEnabled) {
-          AcnetUpscaler.noteScrollDragging(true);
-          AcnetUpscaler.notifyScrollActivity();
-        }
+        // The scroll listener already pauses inference and refreshes its idle
+        // timer; repeating it for every raw touch sample is pure overhead at
+        // the panel's ~286 move events per second.
         Offset value = event.delta;
         if (photoViewController.scale == 1 || fingers != 1) {
           return;
@@ -2198,6 +2256,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           _lastScrollPixels = null;
           _lastScrollAtUs = null;
           delayedSetIsScrolling(false);
+          _scheduleTextureWarmup();
           if (reader.autoScrollRunning) _scheduleAutoScrollResume();
         }
 
@@ -3067,78 +3126,6 @@ enum _SharpLayerKind { texture, bands, bitmap }
 /// showing the page is never re-bound, and the incoming copy is only revealed
 /// after its own ready callback. Nothing here depends on the scroll state, so a
 /// fling never rebuilds or re-binds the visible image.
-/// Ends a fling as soon as it has decayed to [snapStopVelocity].
-///
-/// The reader asks for an abrupt stop: after the useful part of the fling the
-/// remaining coast is a second of slow motion that competes with image decode
-/// and enhancement for the frame budget. Stopping there keeps the tail of a
-/// scroll identical to a still frame, instead of slowly losing frames while
-/// the sharp copies resume.
-class _SnapStopScrollPhysics extends ScrollPhysics {
-  const _SnapStopScrollPhysics({super.parent});
-
-  static const double snapStopVelocity = 500;
-
-  @override
-  _SnapStopScrollPhysics applyTo(ScrollPhysics? ancestor) =>
-      _SnapStopScrollPhysics(parent: buildParent(ancestor));
-
-  @override
-  Simulation? createBallisticSimulation(
-    ScrollMetrics position,
-    double velocity,
-  ) {
-    final simulation = super.createBallisticSimulation(position, velocity);
-    if (simulation == null) return null;
-    return _SnapStopSimulation(
-      simulation,
-      snapStopVelocity,
-      min: position.minScrollExtent,
-      max: position.maxScrollExtent,
-    );
-  }
-}
-
-class _SnapStopSimulation extends Simulation {
-  _SnapStopSimulation(
-    this.inner,
-    this.stopVelocity, {
-    required this.min,
-    required this.max,
-  });
-
-  final Simulation inner;
-  final double stopVelocity;
-  final double min;
-  final double max;
-
-  bool _stopped = false;
-  double _stopAt = 0;
-
-  bool _shouldStop(double time) {
-    if (_stopped) return true;
-    if (inner.dx(time).abs() > stopVelocity) return false;
-    final value = inner.x(time);
-    // Never freeze an overscroll: the bounce still has to bring it back.
-    if (value < min || value > max) return false;
-    _stopped = true;
-    _stopAt = value;
-    return true;
-  }
-
-  @override
-  double x(double time) => _shouldStop(time) ? _stopAt : inner.x(time);
-
-  @override
-  double dx(double time) => _shouldStop(time) ? 0 : inner.dx(time);
-
-  @override
-  bool isDone(double time) => _shouldStop(time) || inner.isDone(time);
-
-  @override
-  Tolerance get tolerance => inner.tolerance;
-}
-
 class _PageLayers extends StatefulWidget {
   const _PageLayers({
     required this.base,
