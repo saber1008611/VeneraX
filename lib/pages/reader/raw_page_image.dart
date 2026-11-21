@@ -334,7 +334,7 @@ class _RawPageImageState extends State<RawPageImage> {
         } else {
           result = Texture(
             textureId: texture.textureId,
-            filterQuality: _textureFilterQuality(),
+            filterQuality: FilterQuality.low,
           );
         }
         if (!widget.excludeFromSemantics) {
@@ -353,23 +353,6 @@ class _RawPageImageState extends State<RawPageImage> {
       },
     );
   }
-
-  /// How the page texture is sampled.
-  ///
-  /// The texture is produced at 2x the page (ACNet always outputs 2x) and drawn
-  /// at roughly 1x, so the sampler is almost always minifying. Bilinear
-  /// minification of a 6.5 MP surface measured 33~39 ms of raster work per
-  /// scroll frame on the tablet (≈25 fps for a page that is merely moving),
-  /// because every destination pixel reads a 2x2 source footprint with a
-  /// separable filter. Nearest-neighbour reads one texel and drops the
-  /// filtering cost outright.
-  ///
-  /// The visible cost is mild aliasing on downscaled detail: a 2x source
-  /// averaged down to 1x still carries its detail within a texel, so the
-  /// picture stays readable. Android only — the other platforms draw the
-  /// source at its native size, where nearest would just look worse.
-  FilterQuality _textureFilterQuality() =>
-      App.isAndroid ? FilterQuality.none : FilterQuality.low;
 
   Widget _buildSplitTexture(
     ReaderRawTexture texture,
@@ -392,7 +375,13 @@ class _RawPageImageState extends State<RawPageImage> {
           alignment: side,
           child: Texture(
             textureId: texture.textureId,
-            filterQuality: _textureFilterQuality(),
+            // The texture is produced at 2x the page (ACNet always outputs 2x)
+            // and drawn at roughly 1x, so the sampler is always minifying.
+            // Nearest-neighbour drops every other texel and the 2040->1840
+            // ratio is not an integer, so the dropped rows and columns land on
+            // a visible periodic grid — the "chequerboard" artefact users
+            // reported on enhanced pages. Bilinear is the correct filter here.
+            filterQuality: FilterQuality.low,
           ),
         ),
       ),
