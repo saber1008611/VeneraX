@@ -240,3 +240,35 @@ P0 的目标是“翻页帧里不再解码、不再出现白帧”，不改变�
 4.20.3 变更：`ahb_vulkan_probe.cpp` 增加 pool free 标志；
 `acnet_upscaler.dart` 增加当前页旧请求裁剪和落地跳过；`pubspec.yaml`
 升至 `4.20.3+598`。
+
+## 26. 4.20.4：冷章 IO 观测与下一章头部预取（2026-11-21）
+
+### 26.1 改动
+
+- `lib/network/images.dart` 新增 `ReaderIO` 日志，逐页记录：
+  - `source=disk`：缓存查询、文件读取、总耗时、字节数；
+  - `source=network`：槽位等待、网络取图、写缓存、总耗时、优先级；
+  - `source=disk-invalid`：下载路径遇到不可用缓存时的删除。
+- `lib/pages/reader/images.dart`、`continuous_mode.dart` 增加 `source=decode`
+  与 `source=raw-texture`，把解码/原生纹理准备耗时和网络取图分开。
+- `acnet_upscaler.dart` 增加 `source=acnet-cache`，并在 `Upscaled` 日志中补页码。
+- 连续模式在距章末 8 页时提前加载下一章元数据，并以 `preload` 优先级预取
+  下一章前 3 页（合并双页时连同第二页）；不改变可见页优先级、C2 槽数或 reveal 时序。
+- 版本升至 `4.20.4+599`，正式版不保留隐藏 A/B 开关。
+
+### 26.2 验证与注意
+
+- 目标文件 `dart analyze`：No issues found。
+- `continuous_reader_navigation_test.dart`、`continuous_reader_repivot_test.dart`、
+  `acnet_upscaler_test.dart` 通过；`continuous_reader_rtl_test.dart` 因测试环境缺少
+  `flutter_qjs_plugin.dll` 在初始化阶段失败，不是本次改动引入。
+- arm64 release 构建、覆盖安装成功；设备版本 `4.20.4 / 5990`。
+- 真机确认 `ReaderPrefetch next chapter=11 head pages=[1, 2, 3]`，
+  且随后的 `ReaderIO` 分别出现磁盘命中或网络下载记录。
+- 历史快滑协议（`1500px/260ms`）不再作为冷页结论：实测会越过仍在下载的页，
+  预取开启六轮为 `0.76 / 1.00 / 1.10 / 0.86 / 1.97 / 0.61%`，只能说明
+  预取没有引入渲染回归，不能证明冷页主观可见性改善。
+- 慢速协议（`900px/1100ms/gap350`，每轮 38 次）前 3 轮为
+  `0.35 / 0.46 / 0.35%`；完整六轮与关闭预取的对照仍需补齐。
+- 下一阶段结论应以慢速、页面实际加载完成的阅读行为为准；若慢测仍高于 0.9%，
+  再判断是首次解码、网络还是增强阶段，不能回到增加 C2 槽数或固定延时 reveal。

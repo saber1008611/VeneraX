@@ -605,7 +605,13 @@ Future<ImageProvider?> _precacheImageEntry(
     chapter: entry.chapter,
     preferRaw: _kUseRawPageTextures,
   );
+  final started = DateTime.now();
   await precacheImage(provider, context);
+  Log.info(
+    'ReaderIO',
+    'source=decode chapter=${entry.chapter} page=${entry.page} '
+        'resolveMs=${DateTime.now().difference(started).inMilliseconds}',
+  );
   if (AcnetUpscaler.instance.isEnabled) {
     final path = await resolveReaderRawFile(provider, download: false);
     if (path != null) {

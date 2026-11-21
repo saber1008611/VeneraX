@@ -1580,6 +1580,10 @@ class AcnetUpscaler {
           _done.add(key);
           _bump();
         }
+        Log.info(
+          'ReaderIO',
+          'source=acnet-cache page=$page key=${key.substring(0, 12)}',
+        );
         // Already upscaled in an earlier session: the reader decodes the file
         // itself, decoding it here just to hand it back would be wasted work.
         return null;
@@ -1721,7 +1725,7 @@ class AcnetUpscaler {
       _bump();
       Log.info(
         'AcnetUpscaler',
-        'Upscaled ${result.sourceWidth}x${result.sourceHeight} -> '
+        'Upscaled page=$page ${result.sourceWidth}x${result.sourceHeight} -> '
             '${result.outputWidth}x${result.outputHeight} in '
             '${DateTime.now().difference(started).inMilliseconds} ms '
             '(${pixels.rgba.lengthInBytes ~/ 1024} KB)',

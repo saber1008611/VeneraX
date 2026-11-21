@@ -10,6 +10,17 @@ const Set<PointerDeviceKind> _kTouchLikeDeviceTypes = <PointerDeviceKind>{
 
 const double _kChangeChapterOffset = 160;
 
+/// Start loading the next chapter while this many pages remain.
+///
+/// A slow drag advances roughly two pages per second on the test tablet, so
+/// three pages (the old boundary trigger) left only ~1.5 s for the chapter
+/// request and the first page downloads. Eight pages gives the preload priority
+/// queue enough lead time without fetching a chapter the reader may never reach.
+const int _kNextChapterLeadPages = 8;
+
+/// Pages of the next chapter downloaded ahead of the chapter boundary.
+const int _kNextChapterHeadPages = 3;
+
 /// Draw continuous enhanced pages from ACNet's zero-copy external texture.
 ///
 /// A page is only exposed after native present succeeds for its token, and the
@@ -139,6 +150,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }) async {
     final pageKey = entry.imageKey!;
     if (!_canUseRawPageTexture(provider, pageKey)) return false;
+    final started = DateTime.now();
     try {
       final path = await resolveReaderRawFile(provider, download: download);
       if (!mounted || path == null) return false;
@@ -151,6 +163,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
       ComicImage.rememberPageSize(
         pageKey,
         Size(texture.width.toDouble(), texture.height.toDouble()),
+      );
+      Log.info(
+        'ReaderIO',
+        'source=raw-texture chapter=${entry.chapter} page=${entry.page} '
+            'totalMs=${DateTime.now().difference(started).inMilliseconds} '
+            'download=$download size=${texture.width}x${texture.height}',
       );
       return true;
     } catch (_) {
@@ -224,6 +242,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   final _continuousChapterLoads = <int, Future<void>>{};
   final _continuousChapterErrors = <int, String>{};
   final _continuousCachedImages = <String>{};
+  final _continuousPrefetchedChapterHeads = <int>{};
   late final ContinuousPageTurnCoordinator<_TurnStop> _pageTurnCoordinator;
   int _turnInteractionGeneration = 0;
   int? _boundaryTurnChapter;
@@ -990,10 +1009,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (chapterImages == null) return;
     const edge = 3; // pages from the boundary that trigger a window slide
     // Near the end -> ensure next chapter.
-    if (current.page >= chapterImages.length - edge) {
+    if (current.page >= chapterImages.length - _kNextChapterLeadPages) {
       final next = reader.visibleChapterFrom(current.chapter, 1);
       if (next != null) {
-        _ensureContinuousChapterLoaded(next);
+        unawaited(
+          _ensureContinuousChapterLoaded(next).then((_) {
+            if (mounted) _prefetchContinuousChapterHead(next);
+          }),
+        );
       }
     }
     // Near the start -> ensure previous chapter. At the very top of a chapter
@@ -1013,6 +1036,40 @@ class _ContinuousModeState extends State<_ContinuousMode>
         _ensureContinuousChapterLoaded(prev);
       }
     }
+  }
+
+  /// Downloads the first few pages of [chapter] before the reader reaches it.
+  ///
+  /// The requests stay at [ImageLoadQueue.preload] priority, so a visible page
+  /// always wins a slot. This only fills the disk cache; decoding and texture
+  /// upload still happen in the normal idle-prefetch window once those pages
+  /// are close enough to be built.
+  void _prefetchContinuousChapterHead(int chapter) {
+    final images = _continuousChapterImages[chapter];
+    if (!mounted || images == null || images.isEmpty) return;
+    if (!_continuousPrefetchedChapterHeads.add(chapter)) return;
+    final pages = <int>[];
+    for (final entry in _imageEntries(
+      chapter,
+      images,
+    ).take(_kNextChapterHeadPages)) {
+      _preDownloadImageEntry(entry, context, priority: ImageLoadQueue.preload);
+      pages.add(entry.page);
+      final pairImageKey = entry.pairImageKey;
+      if (pairImageKey != null && entry.pairPage > 0) {
+        _preDownloadImageEntry(
+          _ContinuousReaderEntry.image(
+            chapter: chapter,
+            page: entry.pairPage,
+            imageKey: pairImageKey,
+          ),
+          context,
+          priority: ImageLoadQueue.preload,
+        );
+        pages.add(entry.pairPage);
+      }
+    }
+    Log.info('ReaderPrefetch', 'next chapter=$chapter head pages=$pages');
   }
 
   double? _futurePosition;

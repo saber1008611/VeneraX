@@ -59,6 +59,19 @@ const _imageResponseHeaderTimeout = Duration(seconds: 30);
 /// in a single burst for each image.
 const _imageProgressStep = 64 * 1024;
 
+/// Short, log-safe label for a page request.
+///
+/// Reader IO diagnostics need to tell one page from another without dumping a
+/// signed URL (which may be very long and contain query credentials) into the
+/// log on every load.
+String _readerIOTraceLabel(String imageKey) {
+  const maxLength = 48;
+  final value = imageKey.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return value.length <= maxLength
+      ? value
+      : '...${value.substring(value.length - maxLength)}';
+}
+
 @visibleForTesting
 Future<Response<ResponseBody>> requestImageWithHeaderTimeout(
   AppDio dio,
@@ -196,12 +209,11 @@ abstract class ImageDownloader {
       }
     }
 
-    final normalizedUrl = _normalizeImageUrl((configs['url'] as String?) ?? url);
+    final normalizedUrl = _normalizeImageUrl(
+      (configs['url'] as String?) ?? url,
+    );
     if (loadBytes == null && !_isFetchableImageUrl(normalizedUrl)) {
-      Log.info(
-        "图片",
-        "缩略图地址无法直接请求，已跳过：$normalizedUrl",
-      );
+      Log.info("图片", "缩略图地址无法直接请求，已跳过：$normalizedUrl");
       return;
     }
 
@@ -340,19 +352,36 @@ abstract class ImageDownloader {
     void Function(Duration? retryAfter)? onRateLimited,
     int priority = ImageLoadQueue.page,
   ]) async* {
+    final traceStarted = DateTime.now();
     // Apply AVIF fallback if this URL previously failed to decode.
     imageKey = AvifFallbackRegistry.instance.applyFallback(imageKey);
 
     final cacheKey = imageCacheKey(imageKey, sourceKey, cid, eid);
+    final traceLabel = _readerIOTraceLabel(imageKey);
+    final lookupStarted = DateTime.now();
     final cache = await CacheManager().findCache(cacheKey);
+    final lookupMs = DateTime.now().difference(lookupStarted).inMilliseconds;
 
     if (cache != null) {
+      final readStarted = DateTime.now();
       var data = await cache.readAsBytes();
+      final readMs = DateTime.now().difference(readStarted).inMilliseconds;
       if (forDownload && !isValidDownloadedImage(data)) {
         // A poisoned entry (e.g. a cached HTML error page) would otherwise be
         // served to every download retry. Drop it and fetch from the network.
         await CacheManager().delete(cacheKey);
+        Log.info(
+          'ReaderIO',
+          'source=disk-invalid eid=$eid image=$traceLabel '
+              'lookupMs=$lookupMs readMs=$readMs bytes=${data.length}',
+        );
       } else {
+        Log.info(
+          'ReaderIO',
+          'source=disk eid=$eid image=$traceLabel lookupMs=$lookupMs '
+              'readMs=$readMs totalMs=${DateTime.now().difference(traceStarted).inMilliseconds} '
+              'bytes=${data.length} forDownload=$forDownload',
+        );
         yield ImageDownloadProgress(
           currentBytes: data.length,
           totalBytes: data.length,
@@ -411,10 +440,10 @@ abstract class ImageDownloader {
           Log.info(
             "图片",
             "排队 ${waitedMs}ms 才拿到槽（在途 ${ImageLoadQueue.running}"
-            "（页 ${ImageLoadQueue.runningPage} / 预载 ${ImageLoadQueue.runningPreload}），"
-            "排队 ${ImageLoadQueue.pending}"
-            "（页 ${ImageLoadQueue.pendingPage} / 预载 ${ImageLoadQueue.pendingPreload}））："
-            "$imageKey",
+                "（页 ${ImageLoadQueue.runningPage} / 预载 ${ImageLoadQueue.runningPreload}），"
+                "排队 ${ImageLoadQueue.pending}"
+                "（页 ${ImageLoadQueue.pendingPage} / 预载 ${ImageLoadQueue.pendingPreload}））："
+                "$imageKey",
           );
         }
         configs['headers'] ??= {'user-agent': webUA};
@@ -432,6 +461,7 @@ abstract class ImageDownloader {
 
         // A built-in (Dart) source may hand over the bytes directly, e.g. a page
         // inside a remote archive, whose image key is not a fetchable URL.
+        final fetchStarted = DateTime.now();
         final loadBytes = configs['loadBytes'] as ComicImageBytesLoader?;
         Uint8List bytes;
         if (loadBytes != null) {
@@ -505,9 +535,19 @@ abstract class ImageDownloader {
           data = newData;
         }
 
+        final fetchMs = DateTime.now().difference(fetchStarted).inMilliseconds;
+        final writeStarted = DateTime.now();
         if (!forDownload) {
           await CacheManager().writeCache(cacheKey, data);
         }
+        final writeMs = DateTime.now().difference(writeStarted).inMilliseconds;
+        Log.info(
+          'ReaderIO',
+          'source=network eid=$eid image=$traceLabel waitMs=$slotWaitMs '
+              'fetchMs=$fetchMs writeMs=$writeMs '
+              'totalMs=${DateTime.now().difference(traceStarted).inMilliseconds} '
+              'bytes=${data.length} priority=$priority forDownload=$forDownload',
+        );
         yield ImageDownloadProgress(
           currentBytes: data.length,
           totalBytes: data.length,
@@ -564,7 +604,7 @@ abstract class ImageDownloader {
           Log.info(
             "图片",
             "加载失败，已放弃重试：${(configs['url'] as String?) ?? imageKey}"
-            "（$e）",
+                "（$e）",
           );
           rethrow;
         }
@@ -574,11 +614,11 @@ abstract class ImageDownloader {
           Log.info(
             "图片",
             "一次取图耗时 ${tookMs}ms（排队 ${slotWaitMs}ms + 网络 "
-            "${tookMs - slotWaitMs}ms；在途 ${ImageLoadQueue.running}"
-            "（页 ${ImageLoadQueue.runningPage} / 预载 ${ImageLoadQueue.runningPreload}），"
-            "排队 ${ImageLoadQueue.pending}"
-            "（页 ${ImageLoadQueue.pendingPage} / 预载 ${ImageLoadQueue.pendingPreload}））："
-            "$imageKey",
+                "${tookMs - slotWaitMs}ms；在途 ${ImageLoadQueue.running}"
+                "（页 ${ImageLoadQueue.runningPage} / 预载 ${ImageLoadQueue.runningPreload}），"
+                "排队 ${ImageLoadQueue.pending}"
+                "（页 ${ImageLoadQueue.pendingPage} / 预载 ${ImageLoadQueue.pendingPreload}））："
+                "$imageKey",
           );
         }
         ImageLoadQueue.cancel(slot);
