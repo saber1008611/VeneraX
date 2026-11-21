@@ -50,8 +50,30 @@ class AcnetUpscaler {
   /// Set when the GPU provider failed on this device, so later pages go
   /// straight to the CPU path instead of failing once each.
 
-  static String _keyOf(String diskCacheKey) =>
-      md5.convert(utf8.encode(diskCacheKey)).toString();
+  /// `diskCacheKey -> md5`, memoized.
+  ///
+  /// Every reader rebuild asks [upgradeStampFor] for each built page, and the
+  /// answer is needed inside `_PageUpgradeWatcher.build` — i.e. on the UI
+  /// isolate, several pages per frame. Hashing the key each time ran a
+  /// sandboxed hash implementation per page per frame; the key itself is
+  /// immutable per page, so compute it once. A tiny cache rather than a map
+  /// that grows with the library: pages of the current chapter are all that
+  /// ever repeat here.
+  static final Map<String, String> _keyCache = <String, String>{};
+  static const int _keyCacheLimit = 256;
+
+  /// The md5 key a disk key maps to; exposed so the reader can register a
+  /// page number for the key-only notification paths.
+  String cacheKeyOf(String diskCacheKey) => _keyOf(diskCacheKey);
+
+  static String _keyOf(String diskCacheKey) {
+    final cached = _keyCache[diskCacheKey];
+    if (cached != null) return cached;
+    final key = md5.convert(utf8.encode(diskCacheKey)).toString();
+    if (_keyCache.length >= _keyCacheLimit) _keyCache.clear();
+    _keyCache[diskCacheKey] = key;
+    return key;
+  }
 
   /// State of the page identified by [diskCacheKey] (the reader's disk key).
   AcnetUpscaleState stateOf(String diskCacheKey) {
@@ -532,8 +554,9 @@ class AcnetUpscaler {
     }
     if (_currentTextureKey == key) _currentTextureKey = null;
     if (notify) {
-      upgraded.value = upgraded.value + 1;
-      _bump();
+      // Only the entry holding this key needs to fall back; waking every built
+      // page here was the same full-window rebuild as a landing.
+      _bumpForKey(key);
     }
   }
 
@@ -565,8 +588,7 @@ class AcnetUpscaler {
       // The old page may still be built and pointing at this texture id.
       // Rebuild it now so it falls back to its own image instead of drawing
       // the page that just took the slot.
-      upgraded.value = upgraded.value + 1;
-      _bump();
+      _bumpForKey(previous);
     }
     _slotOwners[slot.index] = key;
     _pageTextures[key] = slot;
@@ -1120,7 +1142,9 @@ class AcnetUpscaler {
     if (!_swapPending || _paused) return;
     _swapPending = false;
     Log.info('Swap', 'swap page=$_currentPage');
-    upgraded.value = upgraded.value + 1;
+    // The page being admitted is the one the reader is looking at; the rest of
+    // the built window has nothing new to show.
+    _bumpLanding(_currentPage);
   }
 
   /// Enhanced pages waiting for their swap into the reader.
@@ -1214,8 +1238,19 @@ class AcnetUpscaler {
           }
         }
         _enhancedPages.add(landing.page);
-        upgraded.value = upgraded.value + 1;
-        _bump();
+        // Only announce the page that actually landed.
+        //
+        // [upgraded] is observed by every built `_PageUpgradeWatcher`, and the
+        // sliver keeps several screens of them alive. Announcing a landing
+        // through the shared notifier rebuilt all of them — and each rebuild
+        // re-resolves this page's disk key and texture slot twice (watcher
+        // stamp + entry body). Measured while reading: `pg` built 4~21 times
+        // per frame on an idle page, 10 ms of `build` on frames where nothing
+        // moved. The watcher listens per page (see [landingTick]), so a
+        // landing on another page is picked up the next time that page
+        // rebuilds for its own reason; the page that landed here is published
+        // through [_bumpLanding].
+        _bumpLanding(landing.page);
         // Give the raster thread the next two frames for the rebuild while
         // the tile loop stays parked.
         await Future<void>.delayed(const Duration(milliseconds: 32));
@@ -1224,6 +1259,39 @@ class AcnetUpscaler {
       if (holding) ncnn?.setUiBusy(_paused);
       _landingDrainScheduled = false;
     }
+  }
+
+  /// Identifies one landing, for the per-page listeners in the reader.
+  ///
+  /// Separate from [upgraded] so a page can rebuild itself without waking
+  /// every other built page.
+  final ValueNotifier<int> landingTick = ValueNotifier<int>(0);
+
+  /// The page number carried by the latest [landingTick] bump.
+  int get landedPage => _landedPage;
+  int _landedPage = 0;
+
+  /// `landingTick` bump for callers that only know the disk key.
+  void _bumpForKey(String key) {
+    _bumpLanding(_texturePages[key] ?? _pageByDiskKey[key] ?? 0);
+  }
+
+  /// Reverse lookup from the md5 cache key to the page number.
+  ///
+  /// Populated where a page's disk key is resolved with its number in hand.
+  /// A miss only means "no page to wake", which costs a later rebuild, never
+  /// correctness.
+  final Map<String, int> _pageByDiskKey = <String, int>{};
+
+  /// Records which page a disk key belongs to, so a key-only status change can
+  /// name the entry it needs to rebuild.
+  void rememberPageForKey(String key, int page) {
+    _pageByDiskKey[key] = page;
+  }
+
+  void _bumpLanding(int page) {
+    _landedPage = page;
+    landingTick.value = landingTick.value + 1;
   }
 
   static bool get _paused => busy || _foregroundPauses > 0;
@@ -1774,8 +1842,7 @@ class AcnetUpscaler {
       // so it can swap without touching the UI isolate's raw-image path.
       if (!_pageTextures.containsKey(key) && !pixels.hasImage) {
         _stamps[key] = (_stamps[key] ?? 0) + 1;
-        upgraded.value = upgraded.value + 1;
-        _bump();
+        _bumpForKey(key);
       }
       for (var i = 0; i < encoded.bands.length; i++) {
         await _writeCache(File('${dir.path}/$key.b$i.jpg'), encoded.bands[i]);

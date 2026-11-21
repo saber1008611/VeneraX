@@ -39,6 +39,24 @@ class _ReaderImagesState extends State<_ReaderImages> {
 
   bool _probingLayout = false;
 
+  /// The reading-mode widget, built once per (mode, comments) identity.
+  ///
+  /// `readerScaffold.update()` is a setState on the scaffold, which rebuilds
+  /// this widget; constructing a fresh `_ContinuousMode` each time handed
+  /// Flutter a new, non-identical child, so the whole page subtree rebuilt
+  /// with it — the same full-window rebuild the scaffold coalescing was
+  /// written to avoid (measured as a 10~21 ms `build` on the opening frames).
+  /// Reusing the instance lets Flutter's `identical(oldWidget, newWidget)`
+  /// short-circuit skip the traversal.
+  Widget? _modeWidget;
+  String? _modeWidgetKey;
+
+  Widget _buildModeWidget(String key, Widget Function() build) {
+    if (_modeWidget != null && _modeWidgetKey == key) return _modeWidget!;
+    _modeWidgetKey = key;
+    return _modeWidget = build();
+  }
+
   Future<void> _prepareImages(List<String> images) async {
     reader.images = images;
     reader._syncLayoutChapter();
@@ -268,15 +286,16 @@ class _ReaderImagesState extends State<_ReaderImages> {
               'showChapterCommentsAtEnd',
             ) ==
             true;
-        return _GalleryMode(
-          key: Key(
-            '${reader.mode.key}_${reader.imagesPerPage}_${showComments}_${showCommentsAtEnd}_${reader.galleryWidePageSplit.name}',
-          ),
+        final key =
+            '${reader.mode.key}_${reader.imagesPerPage}_${showComments}_${showCommentsAtEnd}_${reader.galleryWidePageSplit.name}';
+        return _buildModeWidget(
+          key,
+          () => _GalleryMode(key: Key(key)),
         );
       } else {
-        return _ContinuousMode(
-          key: Key('${reader.mode.key}_${reader.showChapterCommentsAtEnd}'),
-        );
+        final key =
+            '${reader.mode.key}_${reader.showChapterCommentsAtEnd}';
+        return _buildModeWidget(key, () => _ContinuousMode(key: Key(key)));
       }
     }
   }

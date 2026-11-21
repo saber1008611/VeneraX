@@ -235,6 +235,51 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Cache file lookups for the native band path, keyed by the image cache key.
   final _bandedFiles = <String, Future<String?>>{};
 
+  /// The raw layer (and its provider) for an image key, built once.
+  ///
+  /// The raw provider never changes for a page, and the raw widget is meant to
+  /// stay the same element for the page's whole life. Rebuilding it on a
+  /// landing re-ran two provider constructions, a chapter-list lookup and the
+  /// placeholder-ratio search for every page in the window.
+  final _rawLayerCache =
+      <String, ({Widget widget, ReaderImageProvider provider})>{};
+
+  /// Last answer from [AcnetUpscaler.textureFor] for a page, plus the frame
+  /// the real check ran on.
+  ///
+  /// `textureFor` walks the slot-owner maps and can drop a mapping as a side
+  /// effect, so it is not free; a page's slot only changes when something
+  /// bumps `upgraded`. Caching the *positive* answers keeps a rebuild from
+  /// re-running it without risking a stale "still nothing" answer.
+  final _textureCache = <String, PageTextureSlot>{};
+  int _textureCacheFrame = -1;
+
+  /// The scroll view subtree, reused while its inputs are unchanged.
+  Widget? _scrollViewCache;
+  String? _scrollViewKey;
+
+  /// [textureFor] memoized per frame: the same page is asked for its slot by
+  /// the watcher stamp and again while building the layers, and a landing
+  /// rebuild asks for it a third time.
+  PageTextureSlot? _textureSlotForKey(
+    String key,
+    BuildContext context,
+    int page, {
+    int? chapter,
+    required ReaderImageProvider provider,
+  }) {
+    final frame = SchedulerBinding.instance.currentFrameTimeStamp.inMicroseconds;
+    if (frame != _textureCacheFrame) {
+      _textureCacheFrame = frame;
+      _textureCache.clear();
+    }
+    final cached = _textureCache[key];
+    if (cached != null) return cached;
+    final slot = _pageTextureFromKey(key, context, page, chapter: chapter);
+    if (slot != null) _textureCache[key] = slot;
+    return slot;
+  }
+
   // ----- Sliding window of loaded chapters -----
   // Only a handful of chapters are ever held in memory at once. Images,
   // in-flight loads and errors are tracked per chapter.
@@ -698,7 +743,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _scaffoldUpdateTimer?.cancel();
     _scaffoldUpdateTimer = Timer(const Duration(milliseconds: 120), () {
       if (!mounted) return;
-      PerfProbe.sync('scaffold', context.readerScaffold.update);
+      context.readerScaffold.update();
     });
   }
 
@@ -1810,6 +1855,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   Widget _buildImageEntry(_ContinuousReaderEntry entry) {
     if (!AcnetUpscaler.instance.isEnabled) return _buildImageEntryBody(entry);
     return _PageUpgradeWatcher(
+      page: entry.page,
       stampOf: () => _entryUpgradeStamp(entry),
       builder: () => _buildImageEntryBody(entry),
     );
@@ -1835,6 +1881,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
       eid,
     );
     final upscaler = AcnetUpscaler.instance;
+    // Lets a key-only status change (slot recycle, encoded fallback written)
+    // wake exactly the entry that shows this page.
+    upscaler.rememberPageForKey(upscaler.cacheKeyOf(diskKey), entry.page);
     // Rebuild only when this page's enhanced copy (or the texture standing in
     // for it) changes. The scroll state is deliberately *not* part of this
     // value: rebuilding every page when a fling starts and again when it
@@ -2016,30 +2065,46 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // provider, and never replaced when the enhanced copy arrives. This is
       // the mihon-webdav invariant: the visible page view is not re-bound, so
       // there is no frame in which it has no bitmap to paint.
-      final rawProvider = _createImageProviderFromKey(
-        key,
-        context,
-        page,
-        chapter: entry.chapter,
-        preferRaw: true,
+      //
+      // Building that raw subtree is the expensive half of this function: two
+      // providers, a list lookup per chapter, the placeholder-ratio search and
+      // a `RawPageImage`. A rebuild that only happens because the enhanced
+      // copy advanced must not redo it, so it is memoized per entry.
+      // The cache key carries the split setting: changing "split wide pages"
+      // must produce a differently-built raw layer.
+      final rawCacheKey = '$key|${_widePageSplit.name}';
+      if (_rawLayerCache.length > 64) _rawLayerCache.clear();
+      final rawAndProvider = _rawLayerCache.putIfAbsent(
+        rawCacheKey,
+        () {
+          final provider = _createImageProviderFromKey(
+            key,
+            context,
+            page,
+            chapter: entry.chapter,
+            preferRaw: true,
+          );
+          final raw = _canUseRawPageTexture(provider, key)
+              ? RawPageImage(
+                  provider: provider,
+                  pageKey: key,
+                  width: width,
+                  height: height,
+                  fit: BoxFit.contain,
+                  placeholderAspectRatio: _placeholderAspectRatioFor(
+                    entry.chapter,
+                    page,
+                    key,
+                  ),
+                  widePageSplit: _widePageSplit,
+                  onInit: (state) => rawImageStates.add(state),
+                  onDispose: (state) => rawImageStates.remove(state),
+                )
+              : bitmap(preferRaw: true);
+          return (widget: raw, provider: provider);
+        },
       );
-      final Widget raw = _canUseRawPageTexture(rawProvider, key)
-          ? RawPageImage(
-              provider: rawProvider,
-              pageKey: key,
-              width: width,
-              height: height,
-              fit: BoxFit.contain,
-              placeholderAspectRatio: _placeholderAspectRatioFor(
-                entry.chapter,
-                page,
-                key,
-              ),
-              widePageSplit: _widePageSplit,
-              onInit: (state) => rawImageStates.add(state),
-              onDispose: (state) => rawImageStates.remove(state),
-            )
-          : bitmap(preferRaw: true);
+      final Widget raw = rawAndProvider.widget;
       if (!upscaler.isEnabled) return raw;
 
       final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
@@ -2047,14 +2112,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
       if (_kUsePageTextures) {
         // Vertical scrolling only: the texture path needs a bounded width to
         // work out the page height from its aspect ratio.
-        textureSlot = _pageTextureFromKey(
+        textureSlot = _textureSlotForKey(
           key,
           context,
           page,
           chapter: entry.chapter,
+          provider: rawAndProvider.provider,
         );
       }
-      final bands = textureSlot == null ? _enhancedBandsOf(key, page) : null;
+      final bands = textureSlot == null
+          ? _enhancedBandsOf(key, page)
+          : null;
       final _SharpLayerKind? kind = textureSlot != null
           ? _SharpLayerKind.texture
           : bands != null
@@ -2273,6 +2341,27 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   bool get _reverse => reader.mode == ReaderMode.continuousRightToLeft;
 
+  /// How many viewports of children the sliver may build/decode ahead.
+  ///
+  /// The user's preload setting still controls the network window. This cap
+  /// only limits how many pages enter the widget tree at once, which is the
+  /// part that shows up as build/lateUi stalls. A very tall strip page already
+  /// occupies several viewports by itself; pulling four more screens into the
+  /// tree cannot make that page arrive sooner, it only multiplies layout work.
+  double _effectiveBuildScreens(double requested) {
+    if (_isCloudLibraryReader) return math.min(requested, 2.0);
+    final index = _lastResolvedIndex ?? _anchorIndex;
+    if (index < 0 || index >= _entries.length) return requested;
+    final key = _entries[index].imageKey;
+    if (key == null) return requested;
+    final size = ComicImage.knownPageSize(key);
+    if (size == null || size.width <= 0) return requested;
+    final aspect = size.height / size.width;
+    if (aspect >= 3) return math.min(requested, 2.0);
+    if (aspect >= 2) return math.min(requested, 3.0);
+    return requested;
+  }
+
   /// Center-keyed scroll view used by both seamless and single-chapter modes.
   ///
   /// The pivot entry ([_anchorIndex]) carries [_centerKey]. Entries *before*
@@ -2283,7 +2372,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   ///    offset 0) regardless of the variable image heights above it.
   ///  - Prepending an earlier chapter only grows the first sliver away from the
   ///    pivot, so the content the user is looking at stays pinned — no jump.
-  Widget _buildScrollView() {
+  Widget _buildScrollView({Size? viewport}) {
     final before = _anchorIndex; // entries strictly before the pivot
     final afterCount = _entries.length - _anchorIndex; // pivot + following
     // 连续滚动模式的卡顿主因：cacheExtent 决定 SliverList 在视口外提前多远
@@ -2293,18 +2382,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // 并设 2 屏下限，使后续若干长图在进入视口前已解码就绪。continuous 模式
     // enableResize=true 已降采样，单张解码成本可控，放大提前量代价主要是内存，
     // 由 imageCache 的 LRU(按可用RAM 100~500MB)约束。
-    final viewExtent = _axis == Axis.vertical
-        ? reader.size.height
-        : reader.size.width;
+    final axisExtent = viewport == null
+        ? (_axis == Axis.vertical ? reader.size.height : reader.size.width)
+        : (_axis == Axis.vertical ? viewport.height : viewport.width);
     // mihon-webdav's webtoon viewer binds about two screens of extra layout
     // space (its RecyclerView cache holds three holders), but a comic page is
     // often 1.4 screens tall, so two screens barely covers the page about to
     // enter. At a fast drag the next page then starts decoding on the frame it
     // becomes visible. Keep the user's full preload window (default four
     // screens) so the page after next is already decoded before it arrives.
-    final cacheExtent =
-        viewExtent *
-        (_isCloudLibraryReader ? 2 : preCacheCount.clamp(2, 6).toDouble());
+    final requestedScreens = preCacheCount.clamp(2, 6).toDouble();
+    final cacheExtent = axisExtent * _effectiveBuildScreens(requestedScreens);
     // Page background painted once for the viewport instead of once per page:
     // see the note in [_buildImageEntry].
     return ColoredBox(
@@ -2357,7 +2445,26 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   @override
   Widget build(BuildContext context) {
-    Widget widget = _buildScrollView();
+    // Reuse the scroll view across rebuilds.
+    //
+    // `_buildScrollView` returns a `CustomScrollView` that only depends on the
+    // pivot generation, the entry list and the user's window settings. A
+    // rebuild caused by a page landing re-created it with everything else
+    // unchanged, and since the instance differed by identity Flutter walked
+    // the whole sliver, every built row and every `LayoutBuilder` inside them
+    // — the 10~16 ms `build` frames that survive even after the per-entry work
+    // was memoized. Handing back the same instance lets the element short-
+    // circuit the subtree entirely.
+    final media = MediaQuery.sizeOf(context);
+    final viewKey =
+        '${_pivotGeneration}_${_entries.length}_${_anchorIndex}_'
+        '${reader.mode.key}_${media.width}x${media.height}_'
+        '${_effectiveBuildScreens(preCacheCount.clamp(2, 6).toDouble()).toStringAsFixed(2)}';
+    if (_scrollViewCache == null || _scrollViewKey != viewKey) {
+      _scrollViewKey = viewKey;
+      _scrollViewCache = _buildScrollView(viewport: media);
+    }
+    Widget widget = _scrollViewCache!;
 
     widget = Stack(
       children: [
@@ -3595,7 +3702,9 @@ class _PageLayersState extends State<_PageLayers> {
     // wrapping every built (but not enhanced) page in an extra opacity layer.
     // The sliver keeps several screens alive, so this is one less compositing
     // node per page during a scroll.
-    if (sharp == null) return ClipRect(child: widget.base);
+    if (sharp == null) {
+      return ClipRect(child: widget.base);
+    }
     return ClipRect(
       child: Stack(
         alignment: Alignment.topCenter,
@@ -3617,7 +3726,15 @@ class _PageLayersState extends State<_PageLayers> {
 
 /// Rebuilds one page only when that page's enhanced copy changes.
 class _PageUpgradeWatcher extends StatefulWidget {
-  const _PageUpgradeWatcher({required this.stampOf, required this.builder});
+  const _PageUpgradeWatcher({
+    required this.page,
+    required this.stampOf,
+    required this.builder,
+  });
+
+  /// The page number this entry shows, used to tell its own landing apart
+  /// from a landing somewhere else in the window.
+  final int page;
 
   final int Function() stampOf;
 
@@ -3630,11 +3747,13 @@ class _PageUpgradeWatcher extends StatefulWidget {
 class _PageUpgradeWatcherState extends State<_PageUpgradeWatcher> {
   late int _stamp;
 
+  int get _page => widget.page;
+
   @override
   void initState() {
     super.initState();
     _stamp = widget.stampOf();
-    AcnetUpscaler.instance.upgraded.addListener(_onUpgraded);
+    AcnetUpscaler.instance.landingTick.addListener(_onUpgraded);
   }
 
   @override
@@ -3645,17 +3764,23 @@ class _PageUpgradeWatcherState extends State<_PageUpgradeWatcher> {
 
   @override
   void dispose() {
-    AcnetUpscaler.instance.upgraded.removeListener(_onUpgraded);
+    AcnetUpscaler.instance.landingTick.removeListener(_onUpgraded);
     super.dispose();
   }
 
   void _onUpgraded() {
     if (!mounted) return;
+    // A landing for a different page is not this page's business: rebuilding
+    // here would re-resolve a disk key and a texture slot that did not change.
+    // The reader calls [rebuildOnOwnChange] when this page's own state moves.
+    if (AcnetUpscaler.instance.landedPage != _page) return;
     final stamp = widget.stampOf();
     if (stamp == _stamp) return;
     setState(() => _stamp = stamp);
   }
 
   @override
-  Widget build(BuildContext context) => widget.builder();
+  Widget build(BuildContext context) {
+    return widget.builder();
+  }
 }

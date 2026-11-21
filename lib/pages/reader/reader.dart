@@ -44,6 +44,7 @@ import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_warmup.dart';
 import 'package:venera/foundation/reader_texture.dart';
 import 'package:venera/foundation/reader_raw_texture.dart';
+import 'package:venera/foundation/reader_page_preview.dart';
 import 'package:venera/foundation/reader_tap_zones.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
@@ -465,6 +466,7 @@ class _ReaderState extends State<Reader>
     // Page-size memory is per reader session: a reused image key from an old
     // reader must not decide the new reader's grouping before it decodes.
     ComicImage.clear();
+    ReaderPagePreviewCache.instance.clear();
     // 开章后先让 GPU 空一下（见 AcnetUpscaler.holdAfterOpen 的注释）。
     if (AcnetUpscaler.instance.isEnabled) {
       AcnetUpscaler.holdAfterOpen();
@@ -686,6 +688,7 @@ class _ReaderState extends State<Reader>
     });
     PaintingBinding.instance.imageCache.maximumSizeBytes = 100 << 20;
     disposeReaderWindow();
+    ReaderPagePreviewCache.instance.clear();
     super.dispose();
   }
 
