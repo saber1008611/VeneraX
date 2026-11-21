@@ -928,10 +928,20 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotFindToken(JNIEnv*, jcl
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPresent(JNIEnv*, jclass, jint index) {
-    PageSlot* slot = SlotAt(index);
-    if (slot == nullptr || slot->target == nullptr || !slot->has_content) {
+Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPresent(
+        JNIEnv*, jclass, jint index, jlong token) {
+    if (token == 0) {
         return JNI_FALSE;
+    }
+    PageSlot* slot = SlotAt(index);
+    if (slot == nullptr || slot->target == nullptr) {
+        return JNI_FALSE;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_page_mutex);
+        if (!slot->has_content || slot->token != token) {
+            return JNI_FALSE;
+        }
     }
     TextureTarget* target = slot->target;
     if (!eglMakeCurrent(target->display, target->surface, target->surface, target->context)) {
@@ -951,7 +961,16 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPresent(JNIEnv*, jclas
         LOGI("slot %d present import=%.1fms draw=%.1fms", (int)index,
              import_us / 1000.0, draw_us / 1000.0);
     }
-    return drawn ? JNI_TRUE : JNI_FALSE;
+    if (!drawn) {
+        return JNI_FALSE;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_page_mutex);
+        if (!slot->has_content || slot->token != token) {
+            return JNI_FALSE;
+        }
+    }
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1071,7 +1090,8 @@ Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotFindToken(JNIEnv*, jcl
     return -1;
 }
 extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPresent(JNIEnv*, jclass, jint) {
+Java_io_github_kyosee_venera_ReaderTextures_nativePageSlotPresent(
+        JNIEnv*, jclass, jint, jlong) {
     return JNI_FALSE;
 }
 extern "C" JNIEXPORT jintArray JNICALL

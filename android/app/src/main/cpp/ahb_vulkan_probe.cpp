@@ -164,6 +164,10 @@ bool EnsureReady(Writer& writer, BindingKind kind, void* device, void* queue,
     }
     VkDescriptorPoolCreateInfo pool_info = {};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    // Descriptor sets are allocated and freed for every page copy. Without
+    // FREE_DESCRIPTOR_SET_BIT, vkFreeDescriptorSets is a no-op and the 32-set
+    // pool is exhausted after roughly 32 pages, breaking every later present.
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     pool_info.maxSets = 32;
     pool_info.poolSizeCount = pool_size_count;
     pool_info.pPoolSizes = pool_sizes;

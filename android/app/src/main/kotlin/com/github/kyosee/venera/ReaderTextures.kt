@@ -31,7 +31,7 @@ class ReaderTextures(private val registry: TextureRegistry) {
         external fun nativePageSlotFindToken(token: Long): Int
 
         @JvmStatic
-        external fun nativePageSlotPresent(index: Int): Boolean
+        external fun nativePageSlotPresent(index: Int, token: Long): Boolean
 
         @JvmStatic
         external fun nativePageSlotInfo(index: Int): IntArray?
@@ -83,22 +83,31 @@ class ReaderTextures(private val registry: TextureRegistry) {
 
                     "presentPageSlot" -> {
                         val index = call.argument<Int>("index") ?: -1
+                        val token = call.argument<String>("token")?.toLongOrNull()
+                        if (token == null) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
                         // eglSwapBuffers can block for tens of milliseconds when the
                         // producer's buffer queue is full. Running it on the platform
                         // thread delayed input and vsync delivery (measured 41.9 ms).
                         // Serialize presents on a worker and reply from there.
                         presentExecutor.execute {
-                            val ok = presentPageSlot(index)
+                            val ok = presentPageSlot(index, token)
                             mainHandler.post {
-                                if (ok) {
+                                // A delayed reply must never schedule a slot that has
+                                // since been recycled for another page.
+                                val current = ok && nativePageSlotFindToken(token) == index
+                                if (current) {
                                     pageSlots.getOrNull(index)?.producer?.scheduleFrame()
                                 }
                                 // Give the compositor one frame with the freshly
                                 // produced buffer before Dart swaps the page to
                                 // this texture. Reporting immediately made the
-                                // first sampled frame white.
+                                // first sampled frame white. The Dart layer still
+                                // waits for a real raster frame before revealing.
                                 mainHandler.postDelayed(
-                                    { result.success(ok) },
+                                    { result.success(current) },
                                     32L,
                                 )
                             }
@@ -251,9 +260,9 @@ class ReaderTextures(private val registry: TextureRegistry) {
         )
     }
 
-    private fun presentPageSlot(index: Int): Boolean {
+    private fun presentPageSlot(index: Int, token: Long): Boolean {
         if (pageSlots.getOrNull(index) == null) return false
-        return nativePageSlotPresent(index)
+        return nativePageSlotPresent(index, token)
     }
 
     private fun pinTokens(tokens: LongArray) {

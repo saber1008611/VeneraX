@@ -10,15 +10,13 @@ const Set<PointerDeviceKind> _kTouchLikeDeviceTypes = <PointerDeviceKind>{
 
 const double _kChangeChapterOffset = 160;
 
-/// Draw continuous pages from their enhanced bitmap instead of the external
-/// texture layer. The texture path is faster on paper, but mixing it with the
-/// scroll raster makes the page content move unevenly; the bitmap keeps the
-/// same sharp image before and after the scroll settles, so there is no swap.
-// External textures avoid a full-page upload, but the first sample after the
-// 900 ms swap could land on an empty producer buffer and show a white page.
-// The bitmap path waits for onImageReady before revealing, so it is the safe
-// choice until the texture hand-off is proven frame-perfect.
-const bool _kUsePageTextures = false;
+/// Draw continuous enhanced pages from ACNet's zero-copy external texture.
+///
+/// A page is only exposed after native present succeeds for its token, and the
+/// raw layer is only removed after a later frame has actually been rasterized.
+/// Keeping the raw page in the widget tree underneath is still required:
+/// recycled slots and unsupported pages fall back without a blank frame.
+const bool _kUsePageTextures = true;
 
 /// Plain pages use a separate SurfaceProducer pool. This does not re-enable
 /// ACNet's C2 presentation path above; unsupported pages still use ComicImage.
@@ -3339,6 +3337,8 @@ class _PageLayers extends StatefulWidget {
 class _PageLayersState extends State<_PageLayers> {
   bool _baseVisible = true;
   bool _instant = true;
+  int _revealRequest = 0;
+  void Function(List<FrameTiming>)? _revealCallback;
 
   @override
   void initState() {
@@ -3352,6 +3352,7 @@ class _PageLayersState extends State<_PageLayers> {
     if (!widget.hasSharp) {
       // No enhanced copy any more. Snap the raw layer back; fading here would
       // expose an empty layer for 120 ms.
+      _cancelReveal();
       _baseVisible = true;
       _instant = true;
       return;
@@ -3361,13 +3362,30 @@ class _PageLayersState extends State<_PageLayers> {
         oldWidget.sharpKind != widget.sharpKind ||
         oldWidget.sharpIdentity != widget.sharpIdentity;
     if (!changed) return;
+    _cancelReveal();
     _baseVisible = true;
     _instant = true;
     if (widget.initiallyReady) _revealAfterRaster();
   }
 
+  @override
+  void dispose() {
+    _cancelReveal();
+    super.dispose();
+  }
+
+  void _cancelReveal() {
+    _revealRequest++;
+    final callback = _revealCallback;
+    if (callback != null) {
+      SchedulerBinding.instance.removeTimingsCallback(callback);
+      _revealCallback = null;
+    }
+  }
+
   void _reveal() {
     if (!mounted || !widget.hasSharp || !_baseVisible) return;
+    _cancelReveal();
     setState(() {
       _instant = widget.snapWhen?.call() ?? false;
       _baseVisible = false;
@@ -3379,34 +3397,54 @@ class _PageLayersState extends State<_PageLayers> {
     _reveal();
   }
 
-  /// Waits until a frame containing the enhanced layer has been rasterized.
+  /// Waits for a rasterized frame that can actually contain the new layer.
   ///
-  /// A post-frame callback only proves the layer was built; for an external
-  /// texture that is not the same as its first frame having been sampled. The
-  /// frame-timing callback fires after the raster thread finished, which is the
-  /// earliest point at which fading the raw layer cannot expose an empty
-  /// texture. The timer covers platforms that do not report frame timings.
+  /// A post-frame callback only proves the layer was built. For an external
+  /// texture, being built is not enough: the producer may not have a buffer
+  /// until a later compositor frame samples it. The old 80 ms timer could hide
+  /// the raw layer while the texture was still white under load. This now
+  /// waits until the first frame *after* the build frame has finished on the
+  /// raster thread; frame timing is the positive proof, not elapsed time.
   void _revealAfterRaster() {
     if (!mounted || !widget.hasSharp) return;
+    _cancelReveal();
+    final request = _revealRequest;
     final scheduler = SchedulerBinding.instance;
-    var done = false;
-    void finish() {
-      if (done || !mounted) return;
-      done = true;
-      _reveal();
-    }
 
-    void onTimings(List<FrameTiming> timings) {
-      if (timings.isEmpty) return;
-      scheduler.removeTimingsCallback(onTimings);
-      finish();
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || request != _revealRequest || !widget.hasSharp) return;
+      // Ignore timings that were already in flight before this layer's build
+      // frame; only a later vsync proves the new layer reached the raster.
+      final baseline = scheduler.currentFrameTimeStamp.inMicroseconds;
+      var done = false;
 
-    scheduler.addTimingsCallback(onTimings);
-    scheduler.scheduleFrame();
-    Future<void>.delayed(const Duration(milliseconds: 80), () {
-      scheduler.removeTimingsCallback(onTimings);
-      finish();
+      void finish() {
+        if (done) return;
+        done = true;
+        final callback = _revealCallback;
+        if (callback != null) {
+          scheduler.removeTimingsCallback(callback);
+          _revealCallback = null;
+        }
+        if (!mounted || request != _revealRequest || !widget.hasSharp) return;
+        _reveal();
+      }
+
+      void onTimings(List<FrameTiming> timings) {
+        for (final timing in timings) {
+          final start = timing.timestampInMicroseconds(FramePhase.vsyncStart);
+          if (start > baseline) {
+            finish();
+            return;
+          }
+        }
+      }
+
+      _revealCallback = onTimings;
+      scheduler.addTimingsCallback(onTimings);
+      // The texture is now in the layer tree. Force the first frame that
+      // samples it; its timing callback is the reveal gate.
+      scheduler.scheduleFrame();
     });
   }
 

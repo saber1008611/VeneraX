@@ -205,6 +205,24 @@ class AcnetUpscaler {
     if (page == _currentPage) return;
     _currentTextureKey = null;
     _currentPage = page;
+    // A continuous reader can move a dozen pages while C2 is paused. Every one
+    // of those pages may have queued a request, and when inference resumes the
+    // queue would spend seconds sharpening pages the reader has already passed,
+    // streaming 14 MB textures and competing with the compositor. Keep the page
+    // on screen, the one just behind it (small back-scrolls), and everything in
+    // the forward prefetch window; a page that is scrolled back to later is
+    // enqueued again by its builder.
+    final stale = _queue.where((request) => request.page < page - 1).toList();
+    if (stale.isNotEmpty) {
+      _queue.removeWhere((request) => request.page < page - 1);
+      Log.info(
+        'AcnetUpscaler',
+        'dropped ${stale.length} stale page(s) behind page $page',
+      );
+    }
+    if (_landingQueue.isNotEmpty) {
+      _landingQueue.removeWhere((landing) => landing.page < page - 1);
+    }
     // The user is reading this page right now, so it may show the enhanced
     // copy. While the view moves the page only becomes current for an instant,
     // so nothing is admitted until the view settles (see [busy]).
@@ -453,6 +471,11 @@ class AcnetUpscaler {
   final Map<String, int> _tokens = {};
   final Map<String, PageTextureSlot> _pageTextures = {};
 
+  /// Mapped slots whose surface has not been presented yet. They are reserved
+  /// and pinned, but must not be handed to the reader: drawing one before its
+  /// producer has a buffer samples white on the first frame.
+  final Set<String> _presentingTextures = {};
+
   /// Slot index -> page key currently stored in that slot.
   ///
   /// The native pool reuses an old slot for a new page. Without an owner map
@@ -500,6 +523,7 @@ class AcnetUpscaler {
 
   void _dropTextureMapping(String key, {bool notify = false}) {
     final slot = _pageTextures.remove(key);
+    _presentingTextures.remove(key);
     _tokens.remove(key);
     _textureLastSeen.remove(key);
     _texturePages.remove(key);
@@ -534,6 +558,7 @@ class AcnetUpscaler {
     final previous = _slotOwners[slot.index];
     if (previous != null && previous != key) {
       _pageTextures.remove(previous);
+      _presentingTextures.remove(previous);
       _tokens.remove(previous);
       _textureLastSeen.remove(previous);
       if (_currentTextureKey == previous) _currentTextureKey = null;
@@ -553,6 +578,7 @@ class AcnetUpscaler {
   /// has to be drawn the classic way.
   PageTextureSlot? textureFor(String diskCacheKey) {
     final key = _keyOf(diskCacheKey);
+    if (_presentingTextures.contains(key)) return null;
     final slot = _pageTextures[key];
     if (slot == null) return null;
     if (_slotOwners[slot.index] != key) {
@@ -758,10 +784,17 @@ class AcnetUpscaler {
         _dropTextureMapping(key);
         return;
       }
+      _presentingTextures.add(key);
       await _adoptSlot(key, token, slot);
       // Produce the slot's surface here instead of on the landing frame (see
-      // _publishPageTexture).
-      await PageTextureSlots.present(slot.index);
+      // _publishPageTexture). A page is not exposed until this succeeds and
+      // the native slot still belongs to this token.
+      final presented = await PageTextureSlots.present(slot.index, token);
+      if (!presented || _tokens[key] != token) {
+        _dropTextureMapping(key, notify: true);
+        return;
+      }
+      _presentingTextures.remove(key);
       _bump();
     } finally {
       _cacheTexturePending.remove(key);
@@ -788,6 +821,7 @@ class AcnetUpscaler {
     if (slot == null || _tokens[key] != token) {
       return;
     }
+    _presentingTextures.add(key);
     await _adoptSlot(key, token, slot);
     // Draw the page into the slot's surface now, while the model is not about
     // to rebuild the reader. Doing it from the Texture widget's first build
@@ -796,7 +830,12 @@ class AcnetUpscaler {
     // (276 ms of raster across 12 slow frames for four landings). The surface
     // can be produced as soon as the slot exists; the widget then only has to
     // sample it.
-    await PageTextureSlots.present(slot.index);
+    final presented = await PageTextureSlots.present(slot.index, token);
+    if (!presented || _tokens[key] != token) {
+      _dropTextureMapping(key, notify: true);
+      return;
+    }
+    _presentingTextures.remove(key);
     _bump();
   }
 
@@ -1139,11 +1178,23 @@ class AcnetUpscaler {
           holding = true;
         }
         final landing = _landingQueue.removeAt(0);
-        // When the page already has an external texture the reader draws that
-        // instead, and materialising a ui.Image would be a 12~15 MB copy on the
-        // UI isolate for nothing (measured: 13 UI stalls up to 56 ms at the
-        // swap, 5.6% janky for that window).
-        if (!_pageTextures.containsKey(landing.key)) {
+        if (landing.page < _currentPage - 1) {
+          // The reader already moved past this page while its pass was
+          // finishing. Its external texture copy is already in a slot, but
+          // there is no reason to expose it or spend a frame rebuilding an
+          // off-screen entry.
+          continue;
+        }
+        // When the page already has a presented external texture the reader
+        // draws that instead, and materialising a ui.Image would be a 12~15 MB
+        // copy on the UI isolate for nothing (measured: 13 UI stalls up to
+        // 56 ms at the swap, 5.6% janky for that window). A mapped-but-not-
+        // presented slot still needs the bitmap fallback; otherwise the bump
+        // below can expose an empty producer buffer.
+        final textureReady =
+            _pageTextures.containsKey(landing.key) &&
+            !_presentingTextures.contains(landing.key);
+        if (!textureReady) {
           // Build the image before announcing it, so the rebuild that consumes
           // it is a cheap clone instead of a copy.
           //
@@ -1346,7 +1397,8 @@ class AcnetUpscaler {
     // The first reader open is also the first moment both the model and a GPU
     // context exist, so measure the device here. It costs one page of work and
     // only runs until a tier is stored.
-    if (tier == AcnetTier.unknown || _benchmarkVersion != _storedBenchmarkVersion) {
+    if (tier == AcnetTier.unknown ||
+        _benchmarkVersion != _storedBenchmarkVersion) {
       unawaited(_benchmarkWhenQuiet());
     }
   }

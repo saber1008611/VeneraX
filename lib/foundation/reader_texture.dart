@@ -57,7 +57,11 @@ class PageTextureSlots {
   /// upload 14.8MB on the first draw. [width]/[height] of 0 keep the decoded
   /// size.
   static Future<bool> putPixels(
-      int token, String path, int width, int height) async {
+    int token,
+    String path,
+    int width,
+    int height,
+  ) async {
     if (!_created || token == 0) return false;
     try {
       return await _channel.invokeMethod<bool>('putPagePixels', {
@@ -88,7 +92,10 @@ class PageTextureSlots {
       final textureId = (map['textureId'] as num?)?.toInt();
       final width = (map['width'] as num?)?.toInt();
       final height = (map['height'] as num?)?.toInt();
-      if (index == null || textureId == null || width == null || height == null) {
+      if (index == null ||
+          textureId == null ||
+          width == null ||
+          height == null) {
         return null;
       }
       return PageTextureSlot(index, textureId, width, height);
@@ -97,10 +104,12 @@ class PageTextureSlots {
     }
   }
 
-  static Future<bool> present(int index) async {
+  static Future<bool> present(int index, int token) async {
+    if (!_created || token == 0) return false;
     try {
       return await _channel.invokeMethod<bool>('presentPageSlot', {
             'index': index,
+            'token': '$token',
           }) ??
           false;
     } catch (e) {
