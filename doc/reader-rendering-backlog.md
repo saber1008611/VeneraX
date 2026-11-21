@@ -272,3 +272,43 @@ P0 的目标是“翻页帧里不再解码、不再出现白帧”，不改变�
   `0.35 / 0.46 / 0.35%`；完整六轮与关闭预取的对照仍需补齐。
 - 下一阶段结论应以慢速、页面实际加载完成的阅读行为为准；若慢测仍高于 0.9%，
   再判断是首次解码、网络还是增强阶段，不能回到增加 C2 槽数或固定延时 reveal。
+
+## 27. 4.20.7/4.20.8：200px/s 急停与云盘专属构建窗口（2026-11-21）
+
+### 27.1 4.20.7：恢复 200 px/s 急停
+
+- 连续模式重新接入 `_SnapStopScrollPhysics`，弹道速度降到 `200 px/s` 后直接停住。
+- 旧版 500 px/s 急停因尾部明显顿挫被移除；本次阈值更低，只截掉更慢的滑行尾巴。
+- 越过滚动边界时仍交给 Bouncing/Clamping 物理处理，不会冻结回弹。
+
+### 27.2 4.20.8：云盘阅读器减少同时进入的图片
+
+云盘阅读器真机日志（NARUTO 01.zip，`01 : 20/97`，6 次 1200px/800ms 滑动）：
+
+- SurfaceFlinger：`drop=2.61%`、`p99=13.93ms`、`max=48.70ms`。
+- `ReaderFrames` 坏帧以 UI 线程为主：
+  - 常见 `build=9~12ms`；
+  - `raster` 仅 1~7ms；
+  - 批次出现 `lateUi` 与 `uiStalls`，峰值单帧 44ms，`overhead` 最高 36ms；
+  - `perf=` 为空，说明 4.17.1 修掉的 cache DB 同步写不是本次根因。
+- `ReaderIO` 在同一窗口连续准备 `page=21..28` 的 raw texture；网络取图本身
+  只有 16~51ms，磁盘读取 1~4ms，但多页构建/纹理准备汇入 UI isolate。
+- 根因：连续模式默认 4 个视口的 cacheExtent，在云盘较矮的横向页上会一次覆盖
+  6~8 张图；`deferImageLoading: false` 又让这些页立即开始构建和纹理准备。
+
+云盘专属修复（`WebDavLibrarySource.isCloudLibrarySourceKey` 判断）：
+
+- 连续模式 cacheExtent：4 屏 → 2 屏；
+- 静止后的纹理预热前瞻：2 页 → 1 页；
+- 空闲预解码窗口：设备 tier 窗口 → 1 页；
+- 在线阅读器和本地漫画保持原逻辑不变。
+
+### 27.3 验证与未完成
+
+- `dart analyze`：目标文件 No issues found。
+- `continuous_reader_navigation_test.dart`、`continuous_reader_repivot_test.dart`
+  共 12 条通过。
+- arm64 release 构建、覆盖安装成功；设备版本 `4.20.8 / 6030`。
+- 修复后的云盘真机复测尚未完成；需要重新记录 `ReaderFrames`，确认
+  `build/lateUi/uiStalls` 是否下降，以及阅读过程中是否仍出现 6~8 页同时构建。
+- 该修复只降低云盘连续模式的图片进入窗口，不改动 C2、下载并发和原图纹理池。

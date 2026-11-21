@@ -475,6 +475,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
           ) ==
           true;
 
+  /// Cloud library readers build shorter landscape pages, so the default four
+  /// viewport cache extent pulls too many pages into the tree at once and pays
+  /// repeated UI-isolate build stalls. Keep the window smaller for these
+  /// sources without changing online/local behaviour.
+  bool get _isCloudLibraryReader =>
+      WebDavLibrarySource.isCloudLibrarySourceKey(reader.type.sourceKey);
+
   String _chapterTitle(int chapter) {
     return reader.widget.chapters?.titles.elementAtOrNull(chapter - 1) ??
         'Chapter @ep'.tlParams({'ep': chapter});
@@ -717,7 +724,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
       final base =
           _lastResolvedIndex ?? _indexOfEntry(reader.chapter, reader.page);
       if (base < 0) return;
-      final last = math.min(base + 2, _entries.length - 1);
+      final lookAhead = _isCloudLibraryReader ? 1 : 2;
+      final last = math.min(base + lookAhead, _entries.length - 1);
       for (var i = base + 1; i <= last; i++) {
         if (!mounted || _scrollController.position.isScrollingNotifier.value) {
           break;
@@ -1424,7 +1432,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // altogether: every page was then decoded on the frame it scrolled in. One
     // page is the minimum that keeps the next page prepared without competing
     // with a fling.
-    final window = math.max(AcnetUpscaler.instance.idleWindow, 1);
+    final window = _isCloudLibraryReader
+        ? 1
+        : math.max(AcnetUpscaler.instance.idleWindow, 1);
     if (window <= 0) return;
     var decoded = 0;
     for (var i = idx + 1; i < _entries.length && decoded < window; i++) {
@@ -2234,10 +2244,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (isCTRLPressed || _isMouseScrolling || disableScroll) {
       return const NeverScrollableScrollPhysics();
     }
-    // The abrupt 500 px/s stop made every fling end with a visible jerk.
-    return isZoomedIn
-        ? const ClampingScrollPhysics()
-        : const BouncingScrollPhysics();
+    return _SnapStopScrollPhysics(
+      parent: isZoomedIn
+          ? const ClampingScrollPhysics()
+          : const BouncingScrollPhysics(),
+    );
   }
 
   ScrollBehavior get _scrollBehavior => const MaterialScrollBehavior().copyWith(
@@ -2291,7 +2302,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // enter. At a fast drag the next page then starts decoding on the frame it
     // becomes visible. Keep the user's full preload window (default four
     // screens) so the page after next is already decoded before it arrives.
-    final cacheExtent = viewExtent * preCacheCount.clamp(2, 6).toDouble();
+    final cacheExtent =
+        viewExtent *
+        (_isCloudLibraryReader ? 2 : preCacheCount.clamp(2, 6).toDouble());
     // Page background painted once for the viewport instead of once per page:
     // see the note in [_buildImageEntry].
     return ColoredBox(
@@ -3343,6 +3356,76 @@ class _ProgressPainter extends CustomPainter {
 /// no transparent frame and no second independently-sized image appearing
 /// over the first one.
 enum _SharpLayerKind { texture, bands, bitmap }
+
+/// Ends a fling once its velocity has decayed to [_snapStopVelocity].
+///
+/// The useful part of the fling ends well before the long, slow tail. Stopping
+/// at 200 px/s removes that tail without the visible jerk caused by the old
+/// 500 px/s threshold.
+class _SnapStopScrollPhysics extends ScrollPhysics {
+  const _SnapStopScrollPhysics({super.parent});
+
+  static const double _snapStopVelocity = 200;
+
+  @override
+  _SnapStopScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      _SnapStopScrollPhysics(parent: buildParent(ancestor));
+
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) {
+    final simulation = super.createBallisticSimulation(position, velocity);
+    if (simulation == null) return null;
+    return _SnapStopSimulation(
+      simulation,
+      _snapStopVelocity,
+      min: position.minScrollExtent,
+      max: position.maxScrollExtent,
+    );
+  }
+}
+
+class _SnapStopSimulation extends Simulation {
+  _SnapStopSimulation(
+    this.inner,
+    this.stopVelocity, {
+    required this.min,
+    required this.max,
+  });
+
+  final Simulation inner;
+  final double stopVelocity;
+  final double min;
+  final double max;
+
+  bool _stopped = false;
+  double _stopAt = 0;
+
+  bool _shouldStop(double time) {
+    if (_stopped) return true;
+    if (inner.dx(time).abs() > stopVelocity) return false;
+    final value = inner.x(time);
+    // Never freeze an overscroll: the bounce still has to bring it back.
+    if (value < min || value > max) return false;
+    _stopped = true;
+    _stopAt = value;
+    return true;
+  }
+
+  @override
+  double x(double time) => _shouldStop(time) ? _stopAt : inner.x(time);
+
+  @override
+  double dx(double time) => _shouldStop(time) ? 0 : inner.dx(time);
+
+  @override
+  bool isDone(double time) => _shouldStop(time) || inner.isDone(time);
+
+  @override
+  Tolerance get tolerance => inner.tolerance;
+}
 
 /// One page, in the same widget shape for its whole life.
 ///
