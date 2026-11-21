@@ -68,11 +68,7 @@ const syncSkipCategories = <SyncSkipCategory>[
       "readerScreenPicNumberForPortrait",
       "enableTapToTurnPages",
       "reverseTapToTurnPages",
-      "enableCustomTapZones",
-      "tapZoneTop",
-      "tapZoneBottom",
-      "tapZoneLeft",
-      "tapZoneRight",
+      "tapZoneGrid",
       "enablePageAnimation",
       "autoPageTurningInterval",
       "autoPageTurningMode",
@@ -365,10 +361,9 @@ class SyncSkipSelection {
 
   SyncSkipSelection withoutOtherFields() {
     final other = otherFields.toSet();
-    return SyncSkipSelection._(
-      {..._categoryIds},
-      _fields.where((f) => !other.contains(f)).toSet(),
-    );
+    return SyncSkipSelection._({
+      ..._categoryIds,
+    }, _fields.where((f) => !other.contains(f)).toSet());
   }
 
   String serialize() => [

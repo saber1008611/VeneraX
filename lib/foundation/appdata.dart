@@ -6,6 +6,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/image_translation/llm_translator.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/reader_tap_zones.dart';
 import 'package:venera/foundation/source_platform.dart';
 import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/init.dart';
@@ -34,7 +35,10 @@ class Appdata with Init, ChangeNotifier {
       // the load path resets a corrupt file — silently wiping every setting
       // (WebDAV credentials, dataVersion, ...) on the next launch.
       if (App.isBackgroundTask) {
-        writeStringAtomicSync(FilePath.join(App.dataPath, 'appdata.json'), data);
+        writeStringAtomicSync(
+          FilePath.join(App.dataPath, 'appdata.json'),
+          data,
+        );
       } else {
         futures.add(
           writeStringAtomic(FilePath.join(App.dataPath, 'appdata.json'), data),
@@ -52,10 +56,16 @@ class Appdata with Init, ChangeNotifier {
       }
       var data4sync = jsonEncode(json4sync);
       if (App.isBackgroundTask) {
-        writeStringAtomicSync(FilePath.join(App.dataPath, 'syncdata.json'), data4sync);
+        writeStringAtomicSync(
+          FilePath.join(App.dataPath, 'syncdata.json'),
+          data4sync,
+        );
       } else {
         futures.add(
-          writeStringAtomic(FilePath.join(App.dataPath, 'syncdata.json'), data4sync),
+          writeStringAtomic(
+            FilePath.join(App.dataPath, 'syncdata.json'),
+            data4sync,
+          ),
         );
         await Future.wait(futures);
       }
@@ -301,7 +311,8 @@ class Appdata with Init, ChangeNotifier {
   Future<void> writeImplicitData() async {
     if (App.isBackgroundTask) {
       writeStringAtomicSync(
-        FilePath.join(App.dataPath, 'implicitData.json'), jsonEncode(implicitData),
+        FilePath.join(App.dataPath, 'implicitData.json'),
+        jsonEncode(implicitData),
       );
       return;
     }
@@ -457,13 +468,10 @@ class Settings with ChangeNotifier {
     'readerScreenPicNumberForPortrait': 1, // 1 - 5
     'enableTapToTurnPages': true,
     'reverseTapToTurnPages': false,
-    // 自定义翻页区域（覆盖默认的按模式翻页）。开启后由 tapZone* 决定四条边缘
-    // 区域点击的动作：'prev' 上一页 / 'next' 下一页 / 'none' 不翻页(打开工具栏)。
-    'enableCustomTapZones': false,
-    'tapZoneTop': 'prev',
-    'tapZoneBottom': 'next',
-    'tapZoneLeft': 'none',
-    'tapZoneRight': 'none',
+    // 点击翻页的唯一区域配置：3x3 行优先动作列表。'prev' 上一页 /
+    // 'next' 下一页 / 'none' 打开或关闭工具栏。中间格默认 'none' 正是
+    // 原来点屏幕中间弹出上下工具栏的行为。
+    'tapZoneGrid': List<String>.of(defaultReaderTapZoneGrid),
     'enablePageAnimation': true,
     // Android only (#194). Off swaps the page transition to the plain fade so
     // the page stops tracking the system back gesture, matching devices whose
@@ -617,12 +625,12 @@ class Settings with ChangeNotifier {
     // Native tiled surfaces bypass Flutter's image pipeline: Flutter has to
     // upload the whole page bitmap on its first paint, and that upload is the
     // one cost scheduling cannot hide.
-      // Memory guard for a super-resolved page: balanced/sharp.
-      'readerAcnetQuality': 'sharp',
-      // Banded rendering splits a page into 256 px strips so only the visible
-      // ones are decoded. Kept behind a switch while it is measured against the
-      // plain whole-page path.
-      'readerAcnetBands': false,
+    // Memory guard for a super-resolved page: balanced/sharp.
+    'readerAcnetQuality': 'sharp',
+    // Banded rendering splits a page into 256 px strips so only the visible
+    // ones are decoded. Kept behind a switch while it is measured against the
+    // plain whole-page path.
+    'readerAcnetBands': false,
     // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
     // flashing only helps an e-ink panel, so it must not follow sync to a phone.
     'einkFullRefresh': false,
@@ -764,7 +772,9 @@ class Settings with ChangeNotifier {
       _data['comicSpecificSettings']['$comicId@$sourceKey']?[key] != null;
 
   void resetComicReaderSetting(String comicId, String sourceKey, String key) {
-    (_data['comicSpecificSettings']['$comicId@$sourceKey'] as Map?)?.remove(key);
+    (_data['comicSpecificSettings']['$comicId@$sourceKey'] as Map?)?.remove(
+      key,
+    );
     notifyListeners();
   }
 

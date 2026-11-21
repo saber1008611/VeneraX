@@ -207,6 +207,222 @@ class _PageTurnModeSettingState extends State<_PageTurnModeSetting> {
   }
 }
 
+class _TapZoneGridSetting extends StatefulWidget {
+  const _TapZoneGridSetting({
+    required this.onChanged,
+    this.comicId,
+    this.comicSource,
+    this.useDeviceSettings = false,
+  });
+
+  final VoidCallback onChanged;
+  final String? comicId;
+  final String? comicSource;
+  final bool useDeviceSettings;
+
+  @override
+  State<_TapZoneGridSetting> createState() => _TapZoneGridSettingState();
+}
+
+class _TapZoneGridSettingState extends State<_TapZoneGridSetting> {
+  dynamic _read(String key) {
+    if (widget.comicId != null) {
+      return appdata.settings.getReaderSetting(
+        widget.comicId!,
+        widget.comicSource!,
+        key,
+      );
+    } else if (widget.useDeviceSettings) {
+      return appdata.settings.getDeviceReaderSetting(key);
+    } else {
+      return appdata.settings[key];
+    }
+  }
+
+  void _write(String key, dynamic value) {
+    if (widget.comicId != null) {
+      appdata.settings.setReaderSetting(
+        widget.comicId!,
+        widget.comicSource!,
+        key,
+        value,
+      );
+    } else if (widget.useDeviceSettings) {
+      appdata.settings.setDeviceReaderSetting(key, value);
+    } else {
+      appdata.settings[key] = value;
+    }
+  }
+
+  List<String> get _grid => resolveReaderTapZoneGrid(_read('tapZoneGrid'));
+
+  Future<void> _edit() async {
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (context) => _TapZoneGridDialog(initial: _grid),
+    );
+    if (result == null || !mounted) return;
+    _write('tapZoneGrid', result);
+    setState(() {});
+    await appdata.saveData();
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      title: _SettingLabel(
+        title: 'Tap zone grid'.tl,
+        keys: const ['tapZoneGrid'],
+        comicId: widget.comicId,
+        sourceKey: widget.comicSource,
+        useDeviceSettings: widget.useDeviceSettings,
+        onReset: () {
+          if (mounted) setState(() {});
+          widget.onChanged();
+        },
+      ),
+      subtitle: Text('Set the action for each of the nine screen areas'.tl),
+      trailing: const Icon(Icons.grid_view_rounded),
+      onTap: _edit,
+    );
+  }
+}
+
+class _TapZoneGridDialog extends StatefulWidget {
+  const _TapZoneGridDialog({required this.initial});
+
+  final List<String> initial;
+
+  @override
+  State<_TapZoneGridDialog> createState() => _TapZoneGridDialogState();
+}
+
+class _TapZoneGridDialogState extends State<_TapZoneGridDialog> {
+  late final List<String> _grid = [...widget.initial];
+
+  void _cycle(int index) {
+    final current = readerTapZoneActions.indexOf(_grid[index]);
+    final next = current < 0 ? 0 : (current + 1) % readerTapZoneActions.length;
+    setState(() => _grid[index] = readerTapZoneActions[next]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ContentDialog(
+      title: 'Tap zone grid'.tl,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Tap an area to cycle through page turns, chapter jumps and no '
+                    'action. The default center opens or closes the toolbar.'
+                .tl,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: context.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 320,
+            child: GridView.builder(
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+              ),
+              itemCount: readerTapZoneCount,
+              itemBuilder: (context, index) => _TapZoneCell(
+                index: index,
+                action: _grid[index],
+                onTap: () => _cycle(index),
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(onPressed: context.pop, child: Text('Cancel'.tl)),
+        FilledButton(
+          onPressed: () => context.pop(_grid),
+          child: Text('Save'.tl),
+        ),
+      ],
+    );
+  }
+}
+
+class _TapZoneCell extends StatelessWidget {
+  const _TapZoneCell({
+    required this.index,
+    required this.action,
+    required this.onTap,
+  });
+
+  final int index;
+  final String action;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final visual = switch (action) {
+      readerTapZonePrevious => (
+        icon: Icons.chevron_left,
+        label: 'Previous page'.tl,
+        background: context.colorScheme.secondaryContainer,
+      ),
+      readerTapZoneNext => (
+        icon: Icons.chevron_right,
+        label: 'Next page'.tl,
+        background: context.colorScheme.primaryContainer,
+      ),
+      readerTapZonePreviousChapter => (
+        icon: Icons.skip_previous,
+        label: 'Previous chapter'.tl,
+        background: context.colorScheme.tertiaryContainer,
+      ),
+      readerTapZoneNextChapter => (
+        icon: Icons.skip_next,
+        label: 'Next chapter'.tl,
+        background: context.colorScheme.tertiaryContainer,
+      ),
+      _ => (
+        icon: Icons.block,
+        label: 'No action'.tl,
+        background: context.colorScheme.surfaceContainerHighest,
+      ),
+    };
+
+    return Material(
+      key: ValueKey('tap-zone-cell-$index'),
+      color: visual.background,
+      borderRadius: BorderRadius.circular(8),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(visual.icon, size: 28),
+              const SizedBox(height: 4),
+              Text(
+                visual.label,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class SelectSetting extends StatelessWidget {
   const SelectSetting({
     super.key,
@@ -723,8 +939,9 @@ class _SliderSettingState extends State<_SliderSetting> {
                   appdata.settings[widget.settingsIndex] = stored;
                   // Remember that the user chose this value: defaults that
                   // differ per platform (cards per row) must not overwrite it.
-                  final touched =
-                      List<String>.from(appdata.settings['touchedSettings'] ?? []);
+                  final touched = List<String>.from(
+                    appdata.settings['touchedSettings'] ?? [],
+                  );
                   if (!touched.contains(widget.settingsIndex)) {
                     touched.add(widget.settingsIndex);
                     appdata.settings['touchedSettings'] = touched;

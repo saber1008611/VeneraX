@@ -40,11 +40,7 @@ class _SettingsSearchEntry {
     'Paged comic reading mode' => 'Adaptive reading mode',
     'Night mode color' || 'Night mode intensity' => 'Night mode',
     'Long press zoom position' => 'Long press to zoom',
-    'Custom tap-to-turn zones' => 'Page turn mode',
-    'Top edge tap' ||
-    'Bottom edge tap' ||
-    'Left edge tap' ||
-    'Right edge tap' => 'Page turn mode',
+    'Tap zone grid' => 'Page turn mode',
     'Show Comments at Chapter End' => 'Show Chapter Comments',
     'Sharpen strength' ||
     'Clarity' ||
@@ -104,11 +100,7 @@ class _SettingsSearchEntry {
         'Long press to zoom',
         'Long press zoom position',
         'Turn page by volume keys',
-        'Custom tap-to-turn zones',
-        'Top edge tap',
-        'Bottom edge tap',
-        'Left edge tap',
-        'Right edge tap',
+        'Tap zone grid',
       ].contains(title)) {
         return 'Gesture settings';
       }
@@ -374,11 +366,11 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   _SettingsSearchEntry("Double tap to zoom", 1, keywords: ["gesture", "zoom"]),
   _SettingsSearchEntry("Long press to zoom", 1, keywords: ["gesture", "zoom"]),
   _SettingsSearchEntry("Long press zoom position", 1, keywords: ["zoom"]),
-  _SettingsSearchEntry('Custom tap-to-turn zones', 1, keywords: ['gesture']),
-  _SettingsSearchEntry('Top edge tap', 1, keywords: ['gesture']),
-  _SettingsSearchEntry('Bottom edge tap', 1, keywords: ['gesture']),
-  _SettingsSearchEntry('Left edge tap', 1, keywords: ['gesture']),
-  _SettingsSearchEntry('Right edge tap', 1, keywords: ['gesture']),
+  _SettingsSearchEntry(
+    'Tap zone grid',
+    1,
+    keywords: ['gesture', 'grid', 'custom', 'tap zones'],
+  ),
   _SettingsSearchEntry(
     "Turn page by volume keys",
     1,

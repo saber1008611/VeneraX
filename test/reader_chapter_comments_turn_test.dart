@@ -118,7 +118,6 @@ void main() {
       'autoRemoveFromReadLater': false,
       'enablePageAnimation': false,
       'enableTapToTurnPages': tapToTurn,
-      'enableCustomTapZones': false,
       'reverseTapToTurnPages': false,
       'enableDoubleTapToZoom': false,
       'quickCollectImage': 'No',
@@ -247,7 +246,9 @@ void main() {
   }
 
   dynamic scaffoldOf(WidgetTester tester) => tester.state(
-    find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ReaderScaffold'),
+    find.byWidgetPredicate(
+      (w) => w.runtimeType.toString() == '_ReaderScaffold',
+    ),
   );
 
   Future<void> openToolbar(WidgetTester tester) async {
@@ -305,8 +306,8 @@ void main() {
     expect(editable.widget.focusNode.hasFocus, isFalse);
     expect(reader.isOnChapterCommentsPage, isTrue);
 
-    // Comment text on the left turns back to the last image.
-    await tester.tap(commentText);
+    // A page tap on the left turns back to the last image.
+    await tester.tapAt(leftBlank);
     await tester.pumpAndSettle();
     expect((reader.chapter, reader.page), (1, _pages));
 
@@ -356,11 +357,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 400));
     expect((reader.chapter, reader.page), (1, _pages));
-    final last = tester.getTopLeft(find.byWidgetPredicate(
-      (w) =>
-          w is ComicImage &&
-          (w.image as ReaderImageProvider).imageKey == _imageKey('ep1', _pages),
-    ));
+    final last = tester.getTopLeft(
+      find.byWidgetPredicate(
+        (w) =>
+            w is ComicImage &&
+            (w.image as ReaderImageProvider).imageKey ==
+                _imageKey('ep1', _pages),
+      ),
+    );
     expect(last.dx, moreOrLessEquals(0));
 
     await showComments();
@@ -372,10 +376,26 @@ void main() {
     await close(tester);
   }
 
+  Future<void> checkGalleryTapAdvancesChapterAtEnd(WidgetTester tester) async {
+    final reader = await open(tester, 'galleryLeftToRight', comments: false);
+    for (var i = 1; i < _pages; i++) {
+      await tester.tapAt(rightBlank);
+      await tester.pumpAndSettle();
+    }
+    expect((reader.chapter, reader.page), (1, _pages));
+
+    await tester.tapAt(rightBlank);
+    await tester.pumpAndSettle();
+    expect((reader.chapter, reader.page), (2, 1));
+    expect(tester.takeException(), isNull);
+    await close(tester);
+  }
+
   // One test body: history writes don't settle across separate tests here.
   testWidgets('chapter comments page turns and taps', (tester) async {
     await checkTurnBackOntoComments(tester);
     await checkGalleryCommentsTaps(tester);
+    await checkGalleryTapAdvancesChapterAtEnd(tester);
     await checkContinuousCommentsTaps(tester);
   });
 }

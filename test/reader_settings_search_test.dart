@@ -160,7 +160,7 @@ void main() {
       await open(tester);
       await search(tester, 'Gesture settings');
       expect(
-        find.byKey(const ValueKey('settings-result-Top edge tap')),
+        find.byKey(const ValueKey('settings-result-Tap zone grid')),
         findsOneWidget,
       );
       await search(tester, 'AI Translation');

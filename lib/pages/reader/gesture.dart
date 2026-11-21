@@ -19,8 +19,6 @@ class _ReaderGestureDetectorState
 
   static const _kDoubleTapMaxDistanceSquared = 20.0 * 20.0;
 
-  static const _kTapToTurnPagePercent = 0.3;
-
   /// 手指移动超过此距离(平方, 逻辑像素)即判定为拖动, 而非点按/长按。
   /// 这样滑动收藏等手势无需等长按计时器 250ms 就能触发, 快速滑动也能识别 (#96)。
   static const _kDragStartThresholdSquared = 20.0 * 20.0;
@@ -295,100 +293,57 @@ class _ReaderGestureDetectorState
     )) {
       return false;
     }
-    bool isLeft = false, isRight = false, isTop = false, isBottom = false;
     final width = context.width;
     final height = context.height;
-    final x = location.dx;
-    final y = location.dy;
-    if (x < width * _kTapToTurnPagePercent) {
-      isLeft = true;
-    } else if (x > width * (1 - _kTapToTurnPagePercent)) {
-      isRight = true;
-    }
-    if (y < height * _kTapToTurnPagePercent) {
-      isTop = true;
-    } else if (y > height * (1 - _kTapToTurnPagePercent)) {
-      isBottom = true;
-    }
     bool backward() => reader.toPrevPage();
-    bool forward() =>
-        reader.toNextPage() ||
-        (onComments && !reader.isLastChapterOfGroup && reader.toNextChapter());
-    var prev = backward;
-    var next = forward;
-    final customZones = appdata.settings.getReaderSetting(
-      reader.cid,
-      reader.type.sourceKey,
-      'enableCustomTapZones',
-    );
-    if (customZones == true) {
-      // 自定义翻页区域：由用户为四条边缘各自指定动作。角落同属两条边时
-      // 上下优先于左右；若命中边动作为 'none' 则回退到相邻边的非 none 动作。
-      String action = 'none';
-      String? zone(String key) => appdata.settings.getReaderSetting(
-        reader.cid,
-        reader.type.sourceKey,
-        key,
-      );
-      for (final a in <String?>[
-        if (isTop) zone('tapZoneTop'),
-        if (isBottom) zone('tapZoneBottom'),
-        if (isLeft) zone('tapZoneLeft'),
-        if (isRight) zone('tapZoneRight'),
-      ]) {
-        if (a != null && a != 'none') {
-          action = a;
-          break;
-        }
+    bool forward() {
+      if (reader.toNextPage()) return true;
+      if ((reader.mode.isGallery || onComments) &&
+          !reader.isLastChapterOfGroup) {
+        return reader.toNextChapter();
       }
-      if (action == 'prev') {
-        prev();
-        return true;
-      } else if (action == 'next') {
-        next();
-        return true;
-      }
-      // 'none' 或点在中心区域：落到打开/关闭工具栏
       return false;
     }
+
+    final grid = resolveReaderTapZoneGrid(
+      appdata.settings.getReaderSetting(
+        reader.cid,
+        reader.type.sourceKey,
+        'tapZoneGrid',
+      ),
+    );
+    var action = grid[readerTapZoneIndexAt(location, Size(width, height))];
     if (appdata.settings.getReaderSetting(
       reader.cid,
       reader.type.sourceKey,
       'reverseTapToTurnPages',
     )) {
-      prev = forward;
-      next = backward;
+      action = switch (action) {
+        readerTapZonePrevious => readerTapZoneNext,
+        readerTapZoneNext => readerTapZonePrevious,
+        readerTapZonePreviousChapter => readerTapZoneNextChapter,
+        readerTapZoneNextChapter => readerTapZonePreviousChapter,
+        _ => action,
+      };
     }
-    switch (reader.mode) {
-      case ReaderMode.galleryLeftToRight:
-      case ReaderMode.continuousLeftToRight:
-        if (isLeft) {
-          prev();
-        } else if (isRight) {
-          next();
-        } else {
-          return false;
-        }
-      case ReaderMode.galleryRightToLeft:
-      case ReaderMode.continuousRightToLeft:
-        if (isLeft) {
-          next();
-        } else if (isRight) {
-          prev();
-        } else {
-          return false;
-        }
-      case ReaderMode.galleryTopToBottom:
-      case ReaderMode.continuousTopToBottom:
-        if (isTop) {
-          prev();
-        } else if (isBottom) {
-          next();
-        } else {
-          return false;
-        }
+    if (action == readerTapZonePreviousChapter) {
+      reader.toPrevChapter();
+      return true;
     }
-    return true;
+    if (action == readerTapZoneNextChapter) {
+      reader.toNextChapter();
+      return true;
+    }
+    if (action == readerTapZonePrevious) {
+      backward();
+      return true;
+    }
+    if (action == readerTapZoneNext) {
+      forward();
+      return true;
+    }
+    // 'none' opens or closes the toolbar.
+    return false;
   }
 
   /// Chapter comments whose page taps go to [onChapterCommentsTap]: their
