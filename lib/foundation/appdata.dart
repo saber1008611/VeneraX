@@ -584,6 +584,11 @@ class Settings with ChangeNotifier {
     'readerScrollSpeed': 1.0, // 0.5 - 3.0
     // 连续模式翻页后让目标页垂直居中（默认贴顶）。仅上下连续滑动生效。
     'readerCenterPageOnTurn': false,
+    // 长条漫原图（高宽比 >= 4，仅 Android 上下连续）用整张图解码，而不是按
+    // 768px 条带在原生端按区域解码。整张图是一次解码 + 一次纹理上传，条带是
+    // 视口附近的多次区域解码；滑动时前者只有一帧付解码代价，后者每进入一条
+    // 都要解一次。默认用整张图。
+    'readerTallRawPageSingle': true,
     // 连续模式相邻图片之间的间隙（逻辑像素，0 = 紧贴）。
     'readerPageSpacing': 0.0, // 0 - 50
     // 连续模式下「合并双页」那一条的大小（百分比，100 = 占满栏宽）。

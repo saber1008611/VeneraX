@@ -46,6 +46,7 @@ import 'package:venera/foundation/reader_texture.dart';
 import 'package:venera/foundation/reader_raw_texture.dart';
 import 'package:venera/foundation/reader_page_preview.dart';
 import 'package:venera/foundation/reader_tap_zones.dart';
+import 'package:venera/foundation/image_provider/base_image_provider.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';

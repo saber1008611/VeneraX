@@ -2050,6 +2050,21 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final size = ComicImage.knownPageSize(key);
     if (size == null || size.width <= 0) return null;
     if (size.height / size.width < 4) return null;
+    // Whole-page decode is the default: one decode and one texture upload when
+    // the page enters, instead of a native region decode per 768 px strip while
+    // it scrolls past. Bands remain for the pages where one texture is simply
+    // too big: the decoder caps a resized page at [BaseImageProvider.
+    // maxDecodePixels], so past that point a single image is both a ~48 MB
+    // texture and a page drawn softer than its own pixels.
+    //
+    // Reference: mihon-webdav measured SubsamplingScaleImageView holding one
+    // ~26 MB w*h*4 buffer per *bound* page and OOM'd a 512 MB heap at 13 bound
+    // pages; that is the same per-page cost this threshold is bounding.
+    final pixels = size.width * size.height;
+    if (appdata.settings['readerTallRawPageSingle'] != false &&
+        pixels <= BaseImageProvider.maxDecodePixels) {
+      return null;
+    }
     final eid =
         reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
     final diskKey = ImageDownloader.imageCacheKey(

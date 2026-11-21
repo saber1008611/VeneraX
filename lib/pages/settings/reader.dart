@@ -779,6 +779,23 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                       : null,
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
+              if ((_effectiveSetting('readerMode') as String?) ==
+                  'continuousTopToBottom')
+                _SwitchSetting(
+                  title: "Decode tall pages as one image".tl,
+                  subtitle:
+                      "Off splits a very tall page into strips decoded as they scroll. Pages past the decode limit always use strips"
+                          .tl,
+                  settingKey: "readerTallRawPageSingle",
+                  onChanged: () {
+                    widget.onChanged?.call("readerTallRawPageSingle");
+                  },
+                  comicId: isEnabledSpecificSettings ? widget.comicId : null,
+                  comicSource: isEnabledSpecificSettings
+                      ? widget.comicSource
+                      : null,
+                  useDeviceSettings: useDeviceSpecificSettings,
+                ),
               if (_showsPageSpacing)
                 _SliderSetting(
                   title: "Spacing between pages".tl,

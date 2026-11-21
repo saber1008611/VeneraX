@@ -87,6 +87,7 @@ const syncSkipCategories = <SyncSkipCategory>[
       "readerKeepScreenOn",
       "readerScrollSpeed",
       "readerCenterPageOnTurn",
+      "readerTallRawPageSingle",
       "readerPageSpacing",
       "splitWidePages",
       "comicListDisplayMode",
