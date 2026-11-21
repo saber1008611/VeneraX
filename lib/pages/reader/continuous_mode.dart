@@ -20,6 +20,10 @@ const double _kChangeChapterOffset = 160;
 // choice until the texture hand-off is proven frame-perfect.
 const bool _kUsePageTextures = false;
 
+/// Plain pages use a separate SurfaceProducer pool. This does not re-enable
+/// ACNet's C2 presentation path above; unsupported pages still use ComicImage.
+const bool _kUseRawPageTextures = true;
+
 class _ContinuousMode extends StatefulWidget {
   const _ContinuousMode({super.key});
 
@@ -113,6 +117,83 @@ class _ContinuousModeState extends State<_ContinuousMode>
         )
       : WidePageSplit.off;
 
+  bool _canUseRawPageTexture(ReaderImageProvider provider, String pageKey) {
+    if (!_kUseRawPageTextures ||
+        !ReaderRawTexturePool.instance.isSupported ||
+        provider.translationKey != null ||
+        appdata.settings['enableCustomImageProcessing'] == true ||
+        ImageEnhanceShader.instance.isEnabled) {
+      return false;
+    }
+    final inverted =
+        MediaQuery.maybeInvertColorsOf(context) ??
+        SemanticsBinding.instance.accessibilityFeatures.invertColors;
+    if (inverted) return false;
+    final known = ComicImage.knownPageSize(pageKey);
+    if (known != null && known.height >= known.width * 4) return false;
+    return true;
+  }
+
+  Future<bool> _prepareRawPageTexture(
+    _ContinuousReaderEntry entry,
+    ReaderImageProvider provider, {
+    bool download = true,
+  }) async {
+    final pageKey = entry.imageKey!;
+    if (!_canUseRawPageTexture(provider, pageKey)) return false;
+    try {
+      final path = await resolveReaderRawFile(provider, download: download);
+      if (!mounted || path == null) return false;
+      unawaited(enqueueReaderRawEnhancement(provider, path));
+      final texture = await ReaderRawTexturePool.instance.prepare(
+        provider: provider,
+        path: path,
+      );
+      if (texture == null) return false;
+      ComicImage.rememberPageSize(
+        pageKey,
+        Size(texture.width.toDouble(), texture.height.toDouble()),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  int _lastRawProtectChapter = -1;
+  int _lastRawProtectPage = -1;
+
+  void _protectRawTexturesAround(_ContinuousReaderEntry entry) {
+    if (!_kUseRawPageTextures || !App.isAndroid) return;
+    if (_lastRawProtectChapter == entry.chapter &&
+        _lastRawProtectPage == entry.page) {
+      return;
+    }
+    _lastRawProtectChapter = entry.chapter;
+    _lastRawProtectPage = entry.page;
+    final base = _indexOfEntry(entry.chapter, entry.page);
+    if (base < 0) return;
+    final keys = <String>{};
+    for (
+      var i = math.max(0, base - 1);
+      i <= math.min(base + 1, _entries.length - 1);
+      i++
+    ) {
+      final candidate = _entries[i];
+      if (!candidate.isImage || candidate.imageKey == null) continue;
+      final provider = _createImageProviderFromKey(
+        candidate.imageKey!,
+        context,
+        candidate.page,
+        chapter: candidate.chapter,
+        preferRaw: true,
+      );
+      final pageKey = candidate.imageKey!;
+      if (_canUseRawPageTexture(provider, pageKey)) keys.add(provider.key);
+    }
+    ReaderRawTexturePool.instance.setProtectedKeys(keys);
+  }
+
   /// Reader-wide "图片缩放" factor from the slider of the same key (a
   /// percentage): 1 fills the column, below 1 leaves a margin, above 1 zooms in
   /// past the column and is clipped at its edges. Applies to merged spreads and
@@ -133,6 +214,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   bool delayedIsScrolling = false;
 
   var imageStates = <State<ComicImage>>{};
+  var rawImageStates = <State<RawPageImage>>{};
 
   /// Cache file lookups for the native band path, keyed by the image cache key.
   final _bandedFiles = <String, Future<String?>>{};
@@ -306,7 +388,24 @@ class _ContinuousModeState extends State<_ContinuousMode>
         return;
       }
       try {
-        precacheImage(_createImageProvider(reader.page, context), context);
+        final index = _indexOfEntry(reader.chapter, reader.page);
+        final entry = index >= 0 && index < _entries.length
+            ? _entries[index]
+            : null;
+        if (entry != null && entry.isImage && entry.imageKey != null) {
+          final provider = _createImageProviderFromKey(
+            entry.imageKey!,
+            context,
+            entry.page,
+            chapter: entry.chapter,
+            preferRaw: true,
+          );
+          if (_canUseRawPageTexture(provider, entry.imageKey!)) {
+            unawaited(_prepareRawPageTexture(entry, provider));
+          } else {
+            precacheImage(provider, context);
+          }
+        }
       } catch (_) {
         // Best-effort warm-up; never let it break reader startup.
       }
@@ -330,6 +429,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _scrollController.removeListener(onScroll);
     _scrollController.dispose();
     photoViewController.dispose();
+    unawaited(
+      Future<void>.delayed(Duration.zero, ReaderRawTexturePool.instance.clear),
+    );
     super.dispose();
   }
 
@@ -538,6 +640,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // had already reached. Keep the cheap bookkeeping in step with the scroll
     // position; the toolbar rebuild stays coalesced.
     AcnetUpscaler.instance.setCurrentPage(entry.page);
+    _protectRawTexturesAround(entry);
     // Only rebuild the scaffold when the logical location actually changes.
     // The scroll listener fires at sub-frame frequency; calling
     // readerScaffold.update() (a full setState on the toolbar/battery/clock/
@@ -611,6 +714,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
           chapter: entry.chapter,
           preferRaw: true,
         );
+        if (_canUseRawPageTexture(provider, entry.imageKey!)) {
+          final prepared = await _prepareRawPageTexture(
+            entry,
+            provider,
+            download: false,
+          );
+          if (prepared) {
+            await Future<void>.delayed(const Duration(milliseconds: 80));
+            continue;
+          }
+        }
         if (!PaintingBinding.instance.imageCache.containsKey(provider)) {
           continue;
         }
@@ -850,6 +964,16 @@ class _ContinuousModeState extends State<_ContinuousMode>
           state._imageInfo != null) {
         continue;
       }
+      final box = state.context.findRenderObject();
+      if (box is RenderBox &&
+          box.attached &&
+          box.hasSize &&
+          visible.overlaps(box.localToGlobal(Offset.zero) & box.size)) {
+        return true;
+      }
+    }
+    for (final state in rawImageStates.whereType<_RawPageImageState>()) {
+      if (!state.mounted || !state._isPending) continue;
       final box = state.context.findRenderObject();
       if (box is RenderBox &&
           box.attached &&
@@ -1157,6 +1281,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
         return true;
       }
     }
+    for (final state in rawImageStates.whereType<_RawPageImageState>()) {
+      if (!state.mounted || !state._isPending) continue;
+      final box = state.context.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final rect = MatrixUtils.transformRect(
+        box.getTransformTo(null),
+        Offset.zero & box.size,
+      );
+      if (rect.isFinite && !rect.isEmpty && rect.overlaps(viewport)) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -1240,6 +1376,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
       final entry = _entries[i];
       if (!entry.isImage) continue;
       if (!mounted || AcnetUpscaler.activelyScrolling) return;
+      final rawProvider = _createImageProviderFromKey(
+        entry.imageKey!,
+        context,
+        entry.page,
+        chapter: entry.chapter,
+        preferRaw: true,
+      );
+      if (await _prepareRawPageTexture(entry, rawProvider)) {
+        decoded++;
+        continue;
+      }
       final provider = await _precacheImageEntry(entry, context);
       decoded++;
       // Decoding is only half of what a cold page costs: the texture upload
@@ -1804,7 +1951,30 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // provider, and never replaced when the enhanced copy arrives. This is
       // the mihon-webdav invariant: the visible page view is not re-bound, so
       // there is no frame in which it has no bitmap to paint.
-      final raw = bitmap(preferRaw: true);
+      final rawProvider = _createImageProviderFromKey(
+        key,
+        context,
+        page,
+        chapter: entry.chapter,
+        preferRaw: true,
+      );
+      final Widget raw = _canUseRawPageTexture(rawProvider, key)
+          ? RawPageImage(
+              provider: rawProvider,
+              pageKey: key,
+              width: width,
+              height: height,
+              fit: BoxFit.contain,
+              placeholderAspectRatio: _placeholderAspectRatioFor(
+                entry.chapter,
+                page,
+                key,
+              ),
+              widePageSplit: _widePageSplit,
+              onInit: (state) => rawImageStates.add(state),
+              onDispose: (state) => rawImageStates.remove(state),
+            )
+          : bitmap(preferRaw: true);
       if (!upscaler.isEnabled) return raw;
 
       final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
@@ -2959,6 +3129,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
   @override
   String? getImageKeyByOffset(Offset offset) {
     String? imageKey;
+    for (final state in rawImageStates.whereType<_RawPageImageState>()) {
+      if (state.containsPoint(offset)) {
+        imageKey = state.widget.provider.imageKey;
+      }
+    }
     for (var imageState in imageStates) {
       if ((imageState as _ComicImageState).containsPoint(offset)) {
         imageKey = (imageState.widget.image as ReaderImageProvider).imageKey;

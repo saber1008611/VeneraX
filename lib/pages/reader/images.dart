@@ -603,7 +603,14 @@ Future<ImageProvider?> _precacheImageEntry(
     context,
     entry.page,
     chapter: entry.chapter,
+    preferRaw: _kUseRawPageTextures,
   );
   await precacheImage(provider, context);
+  if (AcnetUpscaler.instance.isEnabled) {
+    final path = await resolveReaderRawFile(provider, download: false);
+    if (path != null) {
+      unawaited(enqueueReaderRawEnhancement(provider, path));
+    }
+  }
   return provider;
 }

@@ -59,6 +59,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var notificationRouteHandler: ((String) -> Unit)? = null
 
     private var readerTextures: ReaderTextures? = null
+    private var readerRawTextures: ReaderRawTextures? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,6 +89,8 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onDestroy() {
         readerTextures?.releaseAll()
         readerTextures = null
+        readerRawTextures?.releaseAll()
+        readerRawTextures = null
         super.onDestroy()
     }
 
@@ -153,6 +156,11 @@ class MainActivity : FlutterFragmentActivity() {
         readerTextures = ReaderTextures(flutterEngine.renderer)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/reader_texture")
             .also { readerTextures?.attach(it) }
+        readerRawTextures = ReaderRawTextures(flutterEngine.renderer)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "venera/reader_raw_texture",
+        ).also { readerRawTextures?.attach(it) }
         // Raw long-strip pages: decode only the visible band, not the whole scan.
         ReaderBandDecoder.attach(
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/reader_bands")

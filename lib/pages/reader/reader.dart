@@ -43,6 +43,7 @@ import 'package:venera/pages/reader/banded_raw_image.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_warmup.dart';
 import 'package:venera/foundation/reader_texture.dart';
+import 'package:venera/foundation/reader_raw_texture.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
@@ -90,6 +91,8 @@ part 'continuous_mode.dart';
 part 'gesture.dart';
 
 part 'comic_image.dart';
+
+part 'raw_page_image.dart';
 
 part 'loading.dart';
 
@@ -371,8 +374,10 @@ class _ReaderState extends State<Reader>
       final prev = i == 0 ? _lastFrameTiming : _frameTimings[i - 1];
       final ms = t.totalSpan.inMicroseconds / 1000;
       int at(FramePhase p) => t.timestampInMicroseconds(p);
-      final overheadMs = (at(FramePhase.buildStart) - at(FramePhase.vsyncStart)) / 1000;
-      final idleMs = (at(FramePhase.rasterStart) - at(FramePhase.buildFinish)) / 1000;
+      final overheadMs =
+          (at(FramePhase.buildStart) - at(FramePhase.vsyncStart)) / 1000;
+      final idleMs =
+          (at(FramePhase.rasterStart) - at(FramePhase.buildFinish)) / 1000;
       // Positive when the *previous* frame was still being rasterized at the
       // moment this frame's vsync arrived. If that lines up with the overhead,
       // the engine deferred our frame because the raster/present side was
@@ -385,7 +390,8 @@ class _ReaderState extends State<Reader>
                 1000;
       final vsyncGapMs = prev == null
           ? 0.0
-          : (at(FramePhase.vsyncStart) - prev.timestampInMicroseconds(FramePhase.vsyncStart)) /
+          : (at(FramePhase.vsyncStart) -
+                    prev.timestampInMicroseconds(FramePhase.vsyncStart)) /
                 1000;
       if (ms > 12) {
         // Split the frame into the four spans that add up to totalSpan, so a
@@ -401,10 +407,10 @@ class _ReaderState extends State<Reader>
         Log.info(
           'ReaderFrames',
           'slow ${ms.round()}ms build=${(t.buildDuration.inMicroseconds / 1000).round()} '
-          'raster=${(t.rasterDuration.inMicroseconds / 1000).round()} '
-          'overhead=${overheadMs.round()} idle=${idleMs.round()} page=$page '
-          'prevRaster=${prevRasterMs.round()} vsyncGap=${vsyncGapMs.round()} '
-          '${PerfProbe.takeHits()}',
+              'raster=${(t.rasterDuration.inMicroseconds / 1000).round()} '
+              'overhead=${overheadMs.round()} idle=${idleMs.round()} page=$page '
+              'prevRaster=${prevRasterMs.round()} vsyncGap=${vsyncGapMs.round()} '
+              '${PerfProbe.takeHits()}',
         );
       }
       total.add(ms.round());
@@ -429,15 +435,15 @@ class _ReaderState extends State<Reader>
     Log.info(
       'ReaderFrames',
       'frames=${total.length} janky=$janky missed=$missed '
-      'totalJanky=$_loggedJanky '
-      'p50=${p(total, 0.5)} p90=${p(total, 0.9)} p99=${p(total, 0.99)} '
-      'build90=${p(build, 0.9)} raster90=${p(raster, 0.9)} '
-      'overhead90=${p(overhead, 0.9)} idle90=${p(idle, 0.9)} '
-      'lateRaster=$lateRaster lateUi=$lateUi '
-      'uiStalls=${_uiStalls.length} '
-      'uiStallMs=[${_uiStalls.take(12).join(",")}] '
-      'perf=${PerfProbe.take()} '
-      'paused=${AcnetUpscaler.busy}',
+          'totalJanky=$_loggedJanky '
+          'p50=${p(total, 0.5)} p90=${p(total, 0.9)} p99=${p(total, 0.99)} '
+          'build90=${p(build, 0.9)} raster90=${p(raster, 0.9)} '
+          'overhead90=${p(overhead, 0.9)} idle90=${p(idle, 0.9)} '
+          'lateRaster=$lateRaster lateUi=$lateUi '
+          'uiStalls=${_uiStalls.length} '
+          'uiStallMs=[${_uiStalls.take(12).join(",")}] '
+          'perf=${PerfProbe.take()} '
+          'paused=${AcnetUpscaler.busy}',
     );
     _uiStalls.clear();
     _lastFrameTiming = _frameTimings.last;
@@ -473,8 +479,12 @@ class _ReaderState extends State<Reader>
       final view = WidgetsBinding.instance.platformDispatcher.views.first;
       final pageWidth = view.physicalSize.width.round();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(AcnetUpscaler.instance
-            .preparePageTextures(pageWidth, (pageWidth * 1.58).round()));
+        unawaited(
+          AcnetUpscaler.instance.preparePageTextures(
+            pageWidth,
+            (pageWidth * 1.58).round(),
+          ),
+        );
       });
     }
     SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);

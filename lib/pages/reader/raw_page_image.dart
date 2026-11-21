@@ -1,0 +1,328 @@
+part of 'reader.dart';
+
+/// A drop-in plain page backed by Android's external-texture pool.
+///
+/// While the encoded page is being downloaded or decoded natively this keeps
+/// the same dimensions and loading UI as ComicImage. Any unsupported or failed
+/// page permanently falls back to the real ComicImage for that widget life.
+class RawPageImage extends StatefulWidget {
+  const RawPageImage({
+    required this.provider,
+    required this.pageKey,
+    super.key,
+    this.width,
+    this.height,
+    this.fit,
+    this.alignment = Alignment.topCenter,
+    this.semanticLabel,
+    this.excludeFromSemantics = false,
+    this.placeholderAspectRatio = ComicImage.unknownPageAspectRatio,
+    this.loadingPlaceholder,
+    this.widePageSplit = WidePageSplit.off,
+    this.onInit,
+    this.onDispose,
+    this.onImageReady,
+  });
+
+  final ReaderImageProvider provider;
+  final String pageKey;
+  final double? width;
+  final double? height;
+  final BoxFit? fit;
+  final AlignmentGeometry alignment;
+  final String? semanticLabel;
+  final bool excludeFromSemantics;
+  final double placeholderAspectRatio;
+  final Widget? loadingPlaceholder;
+  final WidePageSplit widePageSplit;
+  final ValueChanged<State<RawPageImage>>? onInit;
+  final ValueChanged<State<RawPageImage>>? onDispose;
+  final VoidCallback? onImageReady;
+
+  @override
+  State<RawPageImage> createState() => _RawPageImageState();
+}
+
+class _RawPageImageState extends State<RawPageImage> {
+  final _pool = ReaderRawTexturePool.instance;
+  ReaderRawTexture? _texture;
+  _ComicImageState? _fallbackState;
+  bool _fallback = false;
+  bool _preparing = false;
+  bool _readyNotified = false;
+  int _request = 0;
+
+  bool get _isPending {
+    if (_texture != null) return false;
+    if (!_fallback) return true;
+    final fallback = _fallbackState;
+    if (fallback == null) return true;
+    return fallback._imageInfo == null && fallback._lastException == null;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _pool.addListener(_onPoolChanged);
+    widget.onInit?.call(this);
+    _texture = _pool.textureFor(widget.provider.key);
+    if (_texture != null) {
+      _recordSize(_texture!);
+    } else {
+      _prepare();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant RawPageImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.provider.key == widget.provider.key &&
+        oldWidget.pageKey == widget.pageKey) {
+      return;
+    }
+    _request++;
+    _preparing = false;
+    _fallback = false;
+    _readyNotified = false;
+    _texture = _pool.textureFor(widget.provider.key);
+    if (_texture != null) {
+      _recordSize(_texture!);
+    } else {
+      _prepare();
+    }
+  }
+
+  Future<void> _prepare() async {
+    if (_preparing ||
+        _fallback ||
+        _texture != null ||
+        !_pool.isProtected(widget.provider.key)) {
+      return;
+    }
+    _preparing = true;
+    final token = ++_request;
+    var retry = false;
+    try {
+      final path = await resolveReaderRawFile(widget.provider, download: true);
+      if (!mounted || token != _request) return;
+      if (!_pool.isProtected(widget.provider.key)) return;
+      if (path == null) {
+        setState(() => _fallback = true);
+        return;
+      }
+      unawaited(enqueueReaderRawEnhancement(widget.provider, path));
+      final texture = await _pool.prepare(
+        provider: widget.provider,
+        path: path,
+      );
+      if (!mounted || token != _request) return;
+      if (texture == null) {
+        if (_pool.hasTransientFailure(widget.provider.key)) {
+          retry = true;
+        } else {
+          setState(() => _fallback = true);
+        }
+      } else {
+        _adopt(texture);
+      }
+    } catch (_) {
+      if (mounted && token == _request) {
+        setState(() => _fallback = true);
+      }
+    } finally {
+      if (token == _request) _preparing = false;
+    }
+    if (retry) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (mounted && token == _request) _prepare();
+    }
+  }
+
+  void _onPoolChanged() {
+    if (!mounted) return;
+    final texture = _pool.textureFor(widget.provider.key);
+    if (texture != null) {
+      _adopt(texture);
+      return;
+    }
+    if (_texture != null) {
+      // A visible page must remain readable after its slot is recycled. A
+      // distant page simply waits for its next neighbourhood window instead
+      // of starting a second bitmap decode outside the texture pool.
+      setState(() {
+        _texture = null;
+        _fallback = _pool.isProtected(widget.provider.key);
+      });
+    }
+    if (_texture == null &&
+        !_fallback &&
+        !_preparing &&
+        _pool.isProtected(widget.provider.key)) {
+      _prepare();
+    }
+  }
+
+  void _adopt(ReaderRawTexture texture) {
+    if (!mounted) return;
+    _recordSize(texture);
+    if (_texture?.textureId == texture.textureId && !_fallback) return;
+    setState(() {
+      _fallback = false;
+      _texture = texture;
+    });
+    _notifyReady();
+  }
+
+  void _recordSize(ReaderRawTexture texture) {
+    ComicImage.rememberPageSize(
+      widget.pageKey,
+      Size(texture.width.toDouble(), texture.height.toDouble()),
+    );
+  }
+
+  void _notifyReady() {
+    if (_readyNotified) return;
+    _readyNotified = true;
+    widget.onImageReady?.call();
+  }
+
+  bool containsPoint(Offset point) {
+    if (!mounted) return false;
+    final renderBox = context.findRenderObject();
+    if (renderBox is! RenderBox) return false;
+    final localPoint = renderBox.globalToLocal(point);
+    return renderBox.paintBounds.contains(localPoint);
+  }
+
+  @override
+  void dispose() {
+    _request++;
+    _pool.removeListener(_onPoolChanged);
+    widget.onDispose?.call(this);
+    super.dispose();
+  }
+
+  Widget _fallbackImage() => ComicImage(
+    image: widget.provider,
+    width: widget.width,
+    height: widget.height,
+    fit: widget.fit,
+    alignment: widget.alignment,
+    filterQuality: FilterQuality.low,
+    gaplessPlayback: true,
+    semanticLabel: widget.semanticLabel,
+    excludeFromSemantics: widget.excludeFromSemantics,
+    placeholderAspectRatio: widget.placeholderAspectRatio,
+    deferImageLoading: false,
+    widePageSplit: widget.widePageSplit,
+    pageKey: widget.pageKey,
+    loadingPlaceholder: widget.loadingPlaceholder,
+    onInit: (state) => _fallbackState = state as _ComicImageState,
+    onDispose: (_) => _fallbackState = null,
+    onImageReady: widget.onImageReady,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    if (_fallback) return _fallbackImage();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final texture = _texture;
+        final cacheSize = texture != null
+            ? Size(texture.width.toDouble(), texture.height.toDouble())
+            : ComicImage.knownPageSize(widget.pageKey);
+        final split =
+            cacheSize != null && widget.widePageSplit.appliesTo(cacheSize);
+        var width = widget.width;
+        var height = widget.height;
+        if (cacheSize != null) {
+          if (width == double.infinity) {
+            final layoutSize = widget.widePageSplit.layoutSize(cacheSize);
+            width = constraints.maxWidth;
+            height = width * layoutSize.height / layoutSize.width;
+          } else if (height == double.infinity) {
+            height = constraints.maxHeight;
+            width = height * cacheSize.width / cacheSize.height;
+          }
+        } else {
+          if (width == double.infinity) {
+            width = constraints.maxWidth;
+            height = width * widget.placeholderAspectRatio;
+          } else if (height == double.infinity) {
+            height = constraints.maxHeight;
+            width = height / widget.placeholderAspectRatio;
+          }
+        }
+
+        Widget result;
+        if (texture == null) {
+          result = Center(
+            child:
+                widget.loadingPlaceholder ??
+                const SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(strokeWidth: 3),
+                ),
+          );
+        } else if (split) {
+          result = _buildSplitTexture(texture, width!, height!);
+        } else {
+          result = Texture(
+            textureId: texture.textureId,
+            filterQuality: FilterQuality.low,
+          );
+        }
+        if (!widget.excludeFromSemantics) {
+          result = Semantics(
+            container: widget.semanticLabel != null,
+            image: true,
+            label: widget.semanticLabel ?? '',
+            child: result,
+          );
+        }
+        return SizedBox(
+          width: width,
+          height: height,
+          child: Center(child: result),
+        );
+      },
+    );
+  }
+
+  Widget _buildSplitTexture(
+    ReaderRawTexture texture,
+    double width,
+    double totalHeight,
+  ) {
+    final fullWidth = width * 2;
+    final fullHeight = fullWidth * texture.height / texture.width;
+    final rightFirst = widget.widePageSplit == WidePageSplit.rightFirst;
+
+    Widget half(Alignment side) => SizedBox(
+      width: width,
+      height: fullHeight,
+      child: ClipRect(
+        child: OverflowBox(
+          minWidth: fullWidth,
+          maxWidth: fullWidth,
+          minHeight: fullHeight,
+          maxHeight: fullHeight,
+          alignment: side,
+          child: Texture(
+            textureId: texture.textureId,
+            filterQuality: FilterQuality.low,
+          ),
+        ),
+      ),
+    );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        half(rightFirst ? Alignment.centerRight : Alignment.centerLeft),
+        half(rightFirst ? Alignment.centerLeft : Alignment.centerRight),
+      ],
+    );
+  }
+}
