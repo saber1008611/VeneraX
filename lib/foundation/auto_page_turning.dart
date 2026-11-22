@@ -45,16 +45,25 @@ double autoScrollWidthsPerSecond(int level) {
   return slowest * math.pow(fastest / slowest, t);
 }
 
-/// Moves [distance] logical pixels plus the [carry] left from earlier frames,
-/// in whole device pixels. Returns the logical step to apply now and the new
-/// carry. A slow scroll otherwise lands on a new sub-pixel offset every frame
-/// and resamples the page each time, which makes fine linework shimmer.
+/// Moves [distance] logical pixels plus the [carry] left from earlier frames.
+///
+/// The step is returned unrounded. It used to be floored to whole device
+/// pixels to stop a slow scroll from resampling the page onto a new sub-pixel
+/// offset every frame. That traded a real defect for a worse one: below one
+/// device pixel per frame the floor produces a step of exactly zero, so the
+/// picture stays frozen for several frames and then jumps a whole pixel. On a
+/// slow auto-scroll that is visible as the content moving in steps, on both a
+/// 144 Hz tablet and a 120 Hz phone.
+///
+/// The sub-pixel offset is exactly what the compositor is for: Flutter hands
+/// the layer a fractional translation and the GPU samples at that offset, so
+/// the page slides continuously instead of snapping. `carry` is kept in the
+/// signature because callers still thread it through, but it is no longer
+/// consumed.
 (double step, double carry) autoScrollStep(
   double distance,
   double carry,
   double devicePixelRatio,
 ) {
-  final total = carry + distance;
-  final step = (total * devicePixelRatio).floorToDouble() / devicePixelRatio;
-  return (step, total - step);
+  return (distance, 0.0);
 }

@@ -10,6 +10,14 @@ const Set<PointerDeviceKind> _kTouchLikeDeviceTypes = <PointerDeviceKind>{
 
 const double _kChangeChapterOffset = 160;
 
+/// How far around the last resolved entry [_onScrollPositionSettled] looks
+/// before falling back to a full walk of the entry list.
+///
+/// A page turn moves the anchor by one entry and a fast fling by a handful;
+/// six covers both while keeping the per-frame cost independent of chapter
+/// length.
+const int _kResolveWindow = 6;
+
 /// Start loading the next chapter while this many pages remain.
 ///
 /// A slow drag advances roughly two pages per second on the test tablet, so
@@ -906,7 +914,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _positionResolveScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _positionResolveScheduled = false;
-      // TEMPORARY probe: this runs on the UI isolate right after a frame, so a
+        // TEMPORARY probe: this runs on the UI isolate right after a frame, so a
       // long one delays the *next* frame's build without showing up in that
       // frame's build span.
       if (mounted) PerfProbe.sync('posSettle', _onScrollPositionSettled);
@@ -1017,6 +1025,37 @@ class _ContinuousModeState extends State<_ContinuousMode>
         resolvedEntry = _entryWithCommentsFallback(cachedIndex);
         resolvedComments = _entries[cachedIndex].isSeparator;
         resolvedIndex = cachedIndex;
+      }
+    }
+
+    // Fast path 2: look a few entries either side of the last resolved one
+    // before walking the whole list.
+    //
+    // The full walk below costs a findRenderObject + localToGlobal for every
+    // entry in the chapter. In a 204-page chapter that measured 114~151 ms per
+    // settle — twenty frames of UI time — and it ran whenever the cached index
+    // fell out of view, which is roughly once per turned page. The frame it
+    // overran is the one that then lands a vsync late and makes the picture
+    // look like it was pulled back and snapped forward.
+    //
+    // Scrolling is continuous, so the entry straddling the probe is nearly
+    // always within a few entries of the last one. Only a confirmed straddle
+    // is accepted here; every other case falls through to the original walk,
+    // so the resolved page cannot differ from what the full scan would give.
+    if (resolvedEntry == null && cachedIndex != null) {
+      final from = (cachedIndex - _kResolveWindow).clamp(0, _entries.length);
+      final to =
+          (cachedIndex + _kResolveWindow + 1).clamp(0, _entries.length);
+      for (var i = from; i < to; i++) {
+        if (!resolvable(i)) continue;
+        final geo = extentOf(i);
+        if (geo == null) continue;
+        if (geo.$1 <= probe && geo.$1 + geo.$2 > probe) {
+          resolvedEntry = _entryWithCommentsFallback(i);
+          resolvedComments = _entries[i].isSeparator;
+          resolvedIndex = i;
+          break;
+        }
       }
     }
 
@@ -2784,6 +2823,24 @@ class _ContinuousModeState extends State<_ContinuousMode>
           strictScale: true,
           controller: photoViewController,
           onScaleUpdate: onScaleUpdate,
+          // Swallow PhotoView's own end-of-gesture inertia.
+          //
+          // At the default scale the scroll view is what moves, and it has
+          // already applied the finger travel. PhotoView's `onScaleEnd` then
+          // adds its image-viewer inertia — `position + direction * 200` played
+          // as a 0.4 fling whenever the release speed is over 400 px/s, which
+          // any ordinary drag is. The result is a whole-screen shift on release
+          // that the scroll view then has to catch up with: the picture is
+          // pulled one way and snaps back, several times a page, in every
+          // scroll direction and in both the vertical and horizontal readers.
+          // Returning true means "handled", which is PhotoView's documented
+          // way to skip that block.
+          onScaleEnd: (context, details, value) {
+            // Only suppress it while the reader is not zoomed: once the user
+            // has zoomed in, the pan inertia is the useful behaviour.
+            final scale = value.scale ?? 1.0;
+            return (scale - 1.0).abs() < 0.01;
+          },
           child: SizedBox(width: width, height: height, child: widget),
         ),
       ),
