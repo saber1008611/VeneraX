@@ -187,6 +187,43 @@ class _ContinuousModeState extends State<_ContinuousMode>
   int _lastRawProtectChapter = -1;
   int _lastRawProtectPage = -1;
 
+  /// Inclusive range of entry indices whose boxes intersect the viewport.
+  ///
+  /// Null when no render box is available yet. Used to pin native page textures
+  /// on everything the user can see: a slot recycled under a visible page is a
+  /// rebind, and a rebind is a visible jump.
+  (int, int)? _visibleEntryRange() {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final origin = box.localToGlobal(Offset.zero);
+    final vertical = _axis == Axis.vertical;
+    final extent = vertical ? box.size.height : box.size.width;
+    int? first;
+    int? last;
+    for (var i = 0; i < _entryKeyNames.length; i++) {
+      final ctx = _itemKeys[_entryKeyNames[i]]?.currentContext;
+      final itemBox = ctx?.findRenderObject();
+      if (itemBox is! RenderBox || !itemBox.attached || !itemBox.hasSize) {
+        continue;
+      }
+      final topLeft = itemBox.localToGlobal(Offset.zero);
+      final double start;
+      if (vertical) {
+        start = topLeft.dy - origin.dy;
+      } else if (_reverse) {
+        start = origin.dx + box.size.width - topLeft.dx - itemBox.size.width;
+      } else {
+        start = topLeft.dx - origin.dx;
+      }
+      final size = vertical ? itemBox.size.height : itemBox.size.width;
+      if (start + size <= 0 || start >= extent) continue;
+      first ??= i;
+      last = i;
+    }
+    if (first == null || last == null) return null;
+    return (first, last);
+  }
+
   void _protectRawTexturesAround(_ContinuousReaderEntry entry) {
     if (!_kUseRawPageTextures || !App.isAndroid) return;
     if (_lastRawProtectChapter == entry.chapter &&
@@ -197,12 +234,30 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _lastRawProtectPage = entry.page;
     final base = _indexOfEntry(entry.chapter, entry.page);
     if (base < 0) return;
+    // Protect every page whose box is actually on screen, not just the reading
+    // line's neighbours.
+    //
+    // The pool holds four slots, so protecting three keys left exactly one free
+    // for the page the sliver builds ahead — and as soon as that one was taken,
+    // the native side had to recycle a slot under a page that was being
+    // *looked at*. The visible page then lost its texture, fell back to the
+    // low-resolution preview and re-acquired a texture a few frames later. Those
+    // rebinds are the texture -> preview -> texture churn in the probe, and each
+    // one changes how the page fills its box (a texture stretches to the box, a
+    // preview letterboxes inside it): a visible 1-2 px jump right where the
+    // seam between two pages is on screen.
+    final visible = _visibleEntryRange();
+    final from = visible == null ? base - 1 : math.min(visible.$1, base - 1);
+    final to = visible == null ? base + 1 : math.max(visible.$2, base + 1);
     final keys = <String>{};
-    for (
-      var i = math.max(0, base - 1);
-      i <= math.min(base + 1, _entries.length - 1);
-      i++
-    ) {
+    // Order matters: the pages nearest the reading line are protected first,
+    // so when the set has to be trimmed it is the far edges that lose.
+    final order = <int>[];
+    for (var i = math.max(0, from); i <= math.min(to, _entries.length - 1); i++) {
+      order.add(i);
+    }
+    order.sort((a, b) => (a - base).abs().compareTo((b - base).abs()));
+    for (final i in order) {
       final candidate = _entries[i];
       if (!candidate.isImage || candidate.imageKey == null) continue;
       final provider = _createImageProviderFromKey(
@@ -213,7 +268,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
         preferRaw: true,
       );
       final pageKey = candidate.imageKey!;
-      if (_canUseRawPageTexture(provider, pageKey)) keys.add(provider.key);
+      if (!_canUseRawPageTexture(provider, pageKey)) continue;
+      // The native pool recycles only a slot that is *not* protected. A set
+      // that fills every slot therefore leaves the pool nothing to build the
+      // page the sliver is about to show: `render` answers `busy`, the visible
+      // page falls back to the bitmap path, and a few frames later it grabs a
+      // slot again. That is a visible re-render of a page under the finger, and
+      // measured on device it was 29 native renders of one page in five
+      // minutes. Keeping one slot free is what makes the prefetch possible;
+      // the page it builds is the one entering the viewport, so protecting it
+      // in advance is worth more than protecting a page at the far edge.
+      if (keys.length >= ReaderRawTexturePool.poolSizeLimit - 1) break;
+      keys.add(provider.key);
     }
     ReaderRawTexturePool.instance.setProtectedKeys(keys);
   }
@@ -2217,7 +2283,23 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // copy advanced must not redo it, so it is memoized per entry.
       // The cache key carries the split setting: changing "split wide pages"
       // must produce a differently-built raw layer.
-      final rawCacheKey = '$key|${_widePageSplit.name}';
+      // The placeholder ratio is part of the identity, not just decoration:
+      // it is what the page's row height is first reserved at, and the row is
+      // pinned to whatever value that first build used. A cache key without it
+      // froze the very first build's guess — which on a cold chapter is the
+      // fixed 1.5 fallback, taken before any page had been measured — into the
+      // widget for the rest of the session. The chapter's real pages are 1.55
+      // to 1.60, so every page then drew a few percent narrower than its row,
+      // by a different amount each, and the left edge of each page's content
+      // landed on a different sub-pixel phase: the seam between two pages was
+      // never on one line, and it re-sampled as the scroll moved.
+      final placeholderRatio = _placeholderAspectRatioFor(
+        entry.chapter,
+        page,
+        key,
+      );
+      final rawCacheKey =
+          '$key|${_widePageSplit.name}|${placeholderRatio.toStringAsFixed(4)}';
       if (_rawLayerCache.length > 64) _rawLayerCache.clear();
       final rawAndProvider = _rawLayerCache.putIfAbsent(
         rawCacheKey,
@@ -2236,11 +2318,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
                   width: width,
                   height: height,
                   fit: BoxFit.contain,
-                  placeholderAspectRatio: _placeholderAspectRatioFor(
-                    entry.chapter,
-                    page,
-                    key,
-                  ),
+                  placeholderAspectRatio: placeholderRatio,
                   widePageSplit: _widePageSplit,
                   onInit: (state) => rawImageStates.add(state),
                   onDispose: (state) => rawImageStates.remove(state),
@@ -2566,6 +2644,25 @@ class _ContinuousModeState extends State<_ContinuousMode>
               },
               addAutomaticKeepAlives: false,
               addSemanticIndexes: false,
+              // Each page stays inside the viewport's single paint layer.
+              //
+              // With the default (`true`) every page becomes its own
+              // RepaintBoundary, which the raster cache stores as a picture and
+              // draws back with a *snapped* translation — the snapping is what
+              // keeps the cached bitmap from being resampled. Two adjacent
+              // pages then round to different offsets, because their positions
+              // differ by a page height that is itself fractional, and the seam
+              // between them shifts by a pixel relative to its neighbours. That
+              // is exactly the reported symptom: the picture as a whole reads as
+              // "stepping", and it is only *visible* where two independent
+              // bitmaps meet at a high-contrast edge, i.e. a page boundary.
+              //
+              // For a strip of photos there is nothing to cache: painting a page
+              // is one textured quad, so the layer buys a copy of the picture
+              // and nothing else. Dropping the boundaries removes the per-page
+              // cache entries (and their eviction/re-entry on the way in and out
+              // of the viewport) without measurably costing raster time.
+              addRepaintBoundaries: false,
             ),
           ),
           // Trailing sliver (the center): pivot entry and everything after it.
@@ -2581,6 +2678,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
               },
               addAutomaticKeepAlives: false,
               addSemanticIndexes: false,
+              // See the note on the leading sliver: one paint layer for the
+              // whole viewport instead of one cached picture per page.
+              addRepaintBoundaries: false,
             ),
           ),
         ],

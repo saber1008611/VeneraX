@@ -88,6 +88,15 @@ class ReaderRawTexturePool extends ChangeNotifier {
   /// around 3–4 MP on the 1840 px tablet.
   static const int pixelLimit = 6000000;
 
+  /// Mirrors `POOL_SIZE` in [ReaderRawTextures.kt].
+  ///
+  /// The native pool recycles only a slot that is *not* protected, so a
+  /// protected set that fills every slot leaves it nothing to build the next
+  /// page in: `render` answers `busy`, the visible page drops to the bitmap
+  /// path, and a few frames later it takes a slot again. The reader therefore
+  /// keeps at least one slot unprotected.
+  static const int poolSizeLimit = 4;
+
   final _textures = <String, ReaderRawTexture>{};
   final _pending = <String, Future<ReaderRawTexture?>>{};
   final _failures = <String>{};

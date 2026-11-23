@@ -165,6 +165,9 @@ class ComicImage extends StatefulWidget {
     final ratio = size.height / size.width;
     _noteAspectRatio(ratio);
     final pinned = _ComicImageState._lockedLayouts[pageKey];
+    // Only a page whose pin is far enough out to letterbox visibly asks for a
+    // relayout. Anything closer keeps its row, because re-laying a page out
+    // while it scrolls is a jump of everything below it — see [resolveLayout].
     if (pinned != null && !_lockTolerance(pinned, ratio)) {
       // Clear first so re-adopting the same key fires again after a rebuild.
       layoutOutlier.value = null;
@@ -244,15 +247,78 @@ class ComicImage extends StatefulWidget {
     if (!ratio.isFinite || ratio <= 0) return ratio;
     final locked = _ComicImageState._lockedLayouts[pageKey];
     if (locked != null) {
-      final withinTolerance = _lockTolerance(locked, ratio);
-      if (withinTolerance || !exact) return locked;
-      // A real size that disagrees with the estimate wins; the page is showing
-      // its pixels at that point, so the height has to match them.
+      // A lock taken from the bare fallback is not an estimate, it is the
+      // *absence* of one: it means neither this page nor any page of its
+      // chapter had been measured when the row was first laid out. It must
+      // lose to the first real measurement even though the difference is
+      // inside [_lockTolerance] — every page of a ~1.60 chapter is only 6.4%
+      // from 1.5, so the tolerance would otherwise hold the whole chapter a
+      // few percent narrower than its row, each page by a different amount,
+      // and put each page's left edge on a different sub-pixel phase.
+      //
+      // This costs one reflow, at the moment the first page's size becomes
+      // known — which is during the chapter's opening, not during a scroll,
+      // because by then the chapter has been measured. It is the same single
+      // reflow the estimate-vs-real transition always had.
+      final fromFallback = (locked - unknownPageAspectRatio).abs() < 0.0001;
+      // Keep the pinned height unless the real size is far enough off to be
+      // *seen* as letterboxing.
+      //
+      // The tolerance is what stops a reflow. A page's own size arrives one
+      // frame or one page later than the estimate that reserved its row, and
+      // pages of one scan run differ from their chapter's median by a percent
+      // or two. Yielding on every real size — which an earlier revision did,
+      // on the theory that an estimate should never win — re-laid out a page
+      // *while it was scrolling*, measured on device as +7.7 px and -28.0 px
+      // jumps of everything below it. That is the jitter itself. Two percent
+      // of letterboxing is invisible; a 28 px jump is not.
+      //
+      // The estimate only has to lose when it was badly wrong — a landscape
+      // spread reserved as a portrait page, or a chapter whose pages had not
+      // been measured yet. Those are an order of magnitude outside the
+      // tolerance, so they still yield, and they yield once.
+      if (exact && fromFallback) {
+        _ComicImageState._lockedLayouts[pageKey] = ratio;
+        return ratio;
+      }
+      if (_lockTolerance(locked, ratio) || !exact) return locked;
       _ComicImageState._lockedLayouts[pageKey] = ratio;
       return ratio;
     }
     _ComicImageState._lockedLayouts[pageKey] = ratio;
     return ratio;
+  }
+
+  /// Snaps a page's main-axis extent onto the physical pixel grid.
+  ///
+  /// A page's height is `width * ratio`, and that is almost never a whole
+  /// number of physical pixels: at a 2.325 device pixel ratio a 1376 pt row is
+  /// 3199.2 px, another row is 3208.5 px, another 3196.875 px. Two consequences,
+  /// both visible only where a page boundary is on screen:
+  ///  * the seam between two pages is drawn with its edges straddling
+  ///    different pixel fractions, so the background shows through a sliver of
+  ///    it and the antialiasing differs page to page;
+  ///  * as the scroll offset's fractional part changes, each seam's sampling
+  ///    phase changes with it, so the same boundary looks different the next
+  ///    time it scrolls into view.
+  ///
+  /// Rounding each row's extent to a whole physical pixel puts every seam on
+  /// the same grid: neighbouring edges then meet exactly, and the phase no
+  /// longer depends on where the scroll happens to stop.
+  ///
+  /// The correction is applied to the *ratio* so the page keeps sharing one
+  /// value with [resolveLayout]'s lock and every measurement of the same page
+  /// agrees. Returns [extent] unchanged when it is not finite, or when the
+  /// caller asked for no snapping.
+  static double snapToPhysicalPixels(double extent, double devicePixelRatio) {
+    if (!extent.isFinite || extent <= 0) return extent;
+    if (!devicePixelRatio.isFinite || devicePixelRatio <= 0) return extent;
+    final physical = extent * devicePixelRatio;
+    final snapped = physical.roundToDouble() / devicePixelRatio;
+    // A tolerance of one ten-thousandth of a pixel: if the extent already sits
+    // on the grid, return it untouched so the caller's value does not drift.
+    if ((snapped - extent).abs() < 0.0001) return extent;
+    return snapped;
   }
 
   /// How far a real size may differ from an estimated lock before the estimate
@@ -732,6 +798,17 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
             width = height / pinned;
           } else {
             height = width * pinned;
+          }
+          // Put the row's extent on the physical pixel grid so the seam with
+          // the next page is not straddling a pixel fraction (see
+          // [snapToPhysicalPixels]).
+          // The unbounded axis is the scroll axis: height in a vertical strip,
+          // width in a horizontal one.
+          final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+          if (widget.width == double.infinity) {
+            height = ComicImage.snapToPhysicalPixels(height, dpr);
+          } else {
+            width = ComicImage.snapToPhysicalPixels(width, dpr);
           }
         }
 

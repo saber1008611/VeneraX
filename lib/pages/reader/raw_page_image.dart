@@ -332,6 +332,17 @@ class _RawPageImageState extends State<RawPageImage> {
           } else {
             height = width * pinned;
           }
+          // Same physical-pixel snap as ComicImage: the raw layer decides the
+          // row's height, so without this the texture path would put the seam
+          // back off the grid (see [ComicImage.snapToPhysicalPixels]).
+          // The unbounded axis is the scroll axis: height in a vertical strip,
+          // width in a horizontal one.
+          final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+          if (widget.width == double.infinity) {
+            height = ComicImage.snapToPhysicalPixels(height, dpr);
+          } else {
+            width = ComicImage.snapToPhysicalPixels(width, dpr);
+          }
         }
 
         Widget result;
@@ -351,9 +362,25 @@ class _RawPageImageState extends State<RawPageImage> {
         } else if (split) {
           result = _buildSplitTexture(texture, width!, height!);
         } else {
-          result = Texture(
-            textureId: texture.textureId,
-            filterQuality: FilterQuality.low,
+          // Fit the texture inside the row box instead of stretching it to
+          // fill. A bare `Texture` is sized by its parent, so it was stretched
+          // to `width x pinnedHeight` — up to a few percent of distortion —
+          // while the preview that shows when the texture is momentarily absent
+          // (`_PagePreviewCanvas`) letterboxes with `BoxFit.contain`. Swapping
+          // between the two therefore moved the page's content inside its box,
+          // which reads as a jump wherever a page boundary is on screen. Both
+          // paths now letterbox the same way, so a rebind is invisible.
+          final aspect = texture.height == 0
+              ? 0.75
+              : texture.width / texture.height;
+          result = Center(
+            child: AspectRatio(
+              aspectRatio: aspect,
+              child: Texture(
+                textureId: texture.textureId,
+                filterQuality: FilterQuality.low,
+              ),
+            ),
           );
         }
         if (!widget.excludeFromSemantics) {
