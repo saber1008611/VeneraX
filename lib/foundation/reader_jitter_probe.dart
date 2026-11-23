@@ -1,0 +1,948 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart'
+    show BuildContext, GlobalKey, SingleChildRenderObjectWidget;
+import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/log.dart';
+
+/// TEMPORARY probe: turns "the picture jitters" into numbers.
+///
+/// Two independent measurements:
+///
+///  1. **Per-frame geometry** (`sample`). For each page whose box is inside the
+///     viewport it records the page's *row* rect, the rect of the thing painted
+///     inside it (a `Texture`, a decoded bitmap or the low-res preview) and
+///     which of those it is, then compares against the previous frame. A healthy
+///     scroll produces no events at all.
+///  2. **Content-kind transitions** (`noteKind`). Every page widget reports what
+///     it is about to paint, on every build. A change (`prev->tex`, `load->tex`)
+///     is logged together with whether that page was visible at the time —
+///     which is the only thing that can make a page appear to "change" while
+///     nothing moves.
+///
+/// The second one exists because the first one is blind to the exact moment the
+/// user describes: a page that scrolls into the viewport has no previous-frame
+/// sample, so `prev == null` and its first frame is skipped.
+///
+/// Delete this file together with its call sites once the cause is fixed.
+class ReaderJitterProbe {
+  ReaderJitterProbe._();
+
+  static final ReaderJitterProbe instance = ReaderJitterProbe._();
+
+  /// Flip to false to keep the call sites but stop the work.
+  static const bool enabled = true;
+
+  /// A/B switches read from `App.dataPath/jitter_flags.txt` on first use, one
+  /// `name=on|off` per line. Reading a file means one APK can be measured in
+  /// several configurations, so the two runs differ only in the flag rather
+  /// than in a rebuild.
+  static final Set<String> _flags = _loadFlags();
+
+  static bool flag(String name, {bool fallback = true}) {
+    final value = _flags.firstWhere(
+      (line) => line.startsWith('$name='),
+      orElse: () => '',
+    );
+    if (value.isEmpty) return fallback;
+    return value.endsWith('=on');
+  }
+
+  static Set<String> _loadFlags() {
+    // Look in every directory the app can reach. On Android `App.dataPath` is
+    // the *internal* application-support directory, which `adb` cannot write to
+    // without root, so the external files directory is checked first — that is
+    // the one a `adb shell echo > ...` actually lands in.
+    final candidates = <String>[
+      if (App.externalStoragePath != null) App.externalStoragePath!,
+      App.dataPath,
+      App.cachePath,
+    ];
+    for (final dir in candidates) {
+      try {
+        final file = File('$dir/jitter_flags.txt');
+        if (!file.existsSync()) continue;
+        final lines = file
+            .readAsLinesSync()
+            .map((line) => line.trim())
+            .where((line) => line.isNotEmpty && !line.startsWith('#'))
+            .toSet();
+        Log.info('ReaderJitter', 'flags=$dir => ${lines.join(",")}');
+        return lines;
+      } catch (_) {
+        continue;
+      }
+    }
+    Log.info('ReaderJitter', 'flags=none searched=${candidates.join(",")}');
+    return <String>{};
+  }
+
+  /// Below this the difference is sampling noise, not something an eye reads as
+  /// a jump.
+  static const double _threshold = 0.25;
+
+  /// Where the reader parks the boundary the pixel probe rasterises.
+  static final GlobalKey boundaryKey = GlobalKey();
+
+  // ----- Pixel-level measurement -----
+  //
+  // Everything above reads Dart-side geometry, and on this bug every one of
+  // those numbers stayed at zero while the user still saw the picture jump.
+  // That leaves exactly one place the jump can live: the pixels the raster
+  // thread produces. This half of the probe rasterises the reader's own layer
+  // each frame and cross-correlates a band against the previous frame, so the
+  // movement is measured in physical pixels instead of inferred.
+
+  /// Height of the sampled strip, in logical pixels.
+  ///
+  /// Full width (so a page seam — which spans the whole strip — is inside the
+  /// sample) but only a few hundred rows tall, because rasterising the whole
+  /// viewport at the device pixel ratio is ~21 MB per frame.
+  static const double _stripHeight = 420;
+
+  /// Height of the small window used when only the content check is on.
+  static const double _contentWindowHeight = 220;
+
+  /// Rows of the band used for the correlation.
+  static const int _bandHeight = 240;
+
+  /// How far the band may move between two frames to still be recognised as
+  /// the same content. A fast drag is ~30 logical px/frame, ~70 physical.
+  static const int _maxPixelShift = 140;
+
+  Uint8List? _prevBand;
+  int _pixelFrames = 0;
+  int _pixelSkips = 0;
+  int _pixelMismatch = 0;
+  double _pixelWorst = 0;
+  int _localEvents = 0;
+  double _localWorst = 0;
+  final List<int> _pixelDeltas = <int>[];
+
+  /// Fractional-part statistics of the scroll offset in physical pixels.
+  int _fracFrames = 0;
+  int _fracNonZero = 0;
+  double _fracWorst = 0;
+  double _fracSum = 0;
+
+  /// How many frames had |error| = 0,1,2,...,9+ physical pixels.
+  final Map<int, int> _pixelHist = <int, int>{};
+
+  /// Rasterises the reader boundary and measures how far the pixels moved.
+  ///
+  /// [scrollDelta] is the logical scroll movement of the same frame, so the
+  /// comparison is "what the pixels did" against "what the scroll said".
+  void samplePixels({
+    required double scrollDelta,
+    required double devicePixelRatio,
+    required bool vertical,
+  }) {
+    if (!enabled) return;
+    // Cheap half: is the picture being drawn on a fractional physical pixel?
+    //
+    // This matters because every geometry check above measures *positions*,
+    // and a fractional offset keeps positions exactly right while making the
+    // raster resample the content at a different phase every frame. At a page
+    // seam — a hard high-contrast edge between two images — a phase change is
+    // visible as the edge shimmering, and it is invisible to any probe that
+    // compares rects.
+    if (devicePixelRatio > 0) {
+      final physical = _pixels * devicePixelRatio;
+      final frac = physical - physical.roundToDouble();
+      _fracFrames++;
+      if (frac.abs() > 0.02) {
+        _fracNonZero++;
+        _fracWorst = math.max(_fracWorst, frac.abs());
+        _fracSum += frac.abs();
+      }
+    }
+    // Second half: did the picture *change* where it did not move?
+    //
+    // Every other measurement here is about position. This one asks whether the
+    // pixels themselves differ once the scroll is compensated for, which is what
+    // a seam looks like when two pages are drawn into the same output row at
+    // slightly different offsets, or when one page's raster is a frame stale.
+    // Without this, a "content changed in place" jitter is indistinguishable
+    // from no jitter at all.
+    if (!flag('pixel', fallback: false) && !flag('content', fallback: false)) {
+      return;
+    }
+    final ctx = boundaryKey.currentContext;
+    final boundary = ctx?.findRenderObject();
+    if (boundary is! _ProbeRepaintBoundary || boundary.debugNeedsPaint) {
+      _pixelSkips++;
+      return;
+    }
+    // Rasterise at the device pixel ratio, so the strip contains the physical
+    // pixels the screen actually receives. Measuring at 1.0 would hide the
+    // physical-pixel snapping that is one of the suspects.
+    final ratio = devicePixelRatio <= 0 ? 1.0 : devicePixelRatio;
+    // Content-only mode samples a much smaller window.
+    //
+    // Reading a full-width strip back costs ~7 MB per capture, which is slow
+    // enough that consecutive captures are many frames apart — and then the
+    // alignment search has to cover hundreds of pixels, which it cannot. A
+    // small window is cheap enough to sample nearly every frame, and the
+    // content check only needs enough rows to recognise a translation.
+    final contentOnly =
+        !flag('pixel', fallback: false) && flag('content', fallback: false);
+    final bounds = contentOnly
+        ? Rect.fromLTWH(
+            boundary.size.width * 0.25,
+            (boundary.size.height - _contentWindowHeight) / 2,
+            boundary.size.width * 0.5,
+            _contentWindowHeight,
+          )
+        : Rect.fromLTWH(
+            0,
+            (boundary.size.height - _stripHeight) / 2,
+            boundary.size.width,
+            _stripHeight,
+          );
+    final ui.Image image;
+    try {
+      image = boundary.rasterize(bounds, ratio);
+    } catch (_) {
+      _pixelSkips++;
+      return;
+    }
+    final bytes = image
+        .toByteData(format: ui.ImageByteFormat.rawRgba)
+        .then((data) => data?.buffer.asUint8List());
+    final width = image.width;
+    final height = image.height;
+    unawaited(
+      bytes.then((data) {
+        image.dispose();
+        if (data == null) return;
+        if (flag('pixel', fallback: false)) {
+          _measureBand(data, width, height, scrollDelta, devicePixelRatio);
+        }
+        if (flag('content', fallback: false)) {
+          _measureContent(data, width, height, scrollDelta, devicePixelRatio);
+        }
+      }),
+    );
+  }
+
+  // ----- Content-in-place measurement -----
+
+  Uint8List? _prevContent;
+  int _contentWidth = 0;
+  int _contentHeight = 0;
+  int _contentFrames = 0;
+  int _contentChanged = 0;
+  int _contentGaps = 0;
+  double _contentWorst = 0;
+
+  /// Scroll offset of the capture [_prevContent] came from.
+  ///
+  /// Compensating with a per-frame delta is wrong here: reading a 7 MB strip
+  /// back takes longer than a 144 Hz frame, so consecutive *captures* are often
+  /// two or three frames apart. Comparing those with one frame's movement
+  /// produces a large residual on every frame, which looks exactly like a real
+  /// finding and is not one. Compensating with the difference between the two
+  /// captures' own scroll positions is exact however many frames were skipped.
+  double? _prevContentPixels;
+  final List<double> _contentScores = <double>[];
+
+  /// Compares this frame's strip against the previous one *after* shifting it by
+  /// the scroll's own movement.
+  ///
+  /// If the picture only moved, the residual is zero. Any residual means the
+  /// pixels themselves differ at the same content position — a stale page, a
+  /// re-bound layer, a seam drawn at a different sub-pixel offset. That is the
+  /// one failure mode none of the position probes can see.
+  void _measureContent(
+    Uint8List rgba,
+    int width,
+    int height,
+    double scrollDelta,
+    double dpr,
+  ) {
+    if (width != _contentWidth || height != _contentHeight) {
+      _prevContent = null;
+      _contentWidth = width;
+      _contentHeight = height;
+    }
+    final gray = Uint8List(width * height);
+    for (var y = 0; y < height; y++) {
+      final row = y * width;
+      final src = row * 4;
+      for (var x = 0; x < width; x++) {
+        final i = src + x * 4;
+        gray[row + x] =
+            ((rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8) & 0xff;
+      }
+    }
+    final prev = _prevContent;
+    final prevPixels = _prevContentPixels;
+    _prevContent = gray;
+    _prevContentPixels = _pixels;
+    if (prev == null || prev.length != gray.length || prevPixels == null) {
+      return;
+    }
+    _contentFrames++;
+
+    // Find where this frame's content actually came from in the previous one.
+    //
+    // Rounding the scroll difference to an integer and comparing directly is
+    // hopeless here: the scroll moves by a fractional number of physical pixels
+    // every frame, and one pixel of misalignment on dense manga line work is a
+    // residual of ~30 levels. Measuring the alignment by correlation instead
+    // removes that artefact entirely — the residual then only contains what the
+    // pixels genuinely did that a translation cannot explain.
+    final measured = _bestShift(gray, prev, width, height, 0, height);
+    if (measured == null) {
+      _contentGaps++;
+      return;
+    }
+    final expected = (_pixels - prevPixels) * dpr;
+    // The alignment the picture actually took, minus the one the scroll asked
+    // for. Sub-pixel, because both sides are continuous.
+    final error = measured - expected;
+    _contentScores.add(error.abs());
+    if (_contentScores.length > 32) _contentScores.removeAt(0);
+    _contentWorst = math.max(_contentWorst, error.abs());
+    if (error.abs() > 0.75) {
+      _contentChanged++;
+      _event(
+        'CONTENT',
+        'measured=${measured.toStringAsFixed(2)} '
+        'expected=${expected.toStringAsFixed(2)} '
+        'err=${error.toStringAsFixed(2)} '
+        'scroll=${_pixels.toStringAsFixed(1)}',
+      );
+    }
+  }
+
+  void _flushContent(String reason) {
+    if (_contentFrames == 0) return;
+    Log.info(
+      'ReaderContent',
+      'reason=$reason frames=$_contentFrames changed=$_contentChanged '
+          'gaps=$_contentGaps worst=${_contentWorst.toStringAsFixed(2)} '
+          'mean=${_p(_contentScores, 0.5)} '
+          'p90=${_p(_contentScores, 0.9)}',
+    );
+    _contentFrames = 0;
+    _contentChanged = 0;
+    _contentGaps = 0;
+    _contentWorst = 0;
+    _contentScores.clear();
+    _prevContent = null;
+    _prevContentPixels = null;
+  }
+
+  void _measureBand(
+    Uint8List rgba,
+    int width,
+    int height,
+    double scrollDelta,
+    double dpr,
+  ) {
+    if (height <= _bandHeight * 2 || width <= 8) return;
+    final band = Uint8List(width * height);
+    for (var y = 0; y < height; y++) {
+      final row = y * width;
+      final src = row * 4;
+      for (var x = 0; x < width; x++) {
+        final i = src + x * 4;
+        // Luma is enough for alignment and immune to a colour-only change.
+        band[row + x] =
+            ((rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8) & 0xff;
+      }
+    }
+    final prev = _prevBand;
+    _prevBand = band;
+    if (prev == null || prev.length != band.length) return;
+    _pixelFrames++;
+
+    // `bestShift` is how far the *previous* frame has to move down to line up
+    // with this one: content scrolling up (positive scroll delta) gives a
+    // positive shift. A correct frame has it equal to the scroll's own movement,
+    // and their difference is what the picture did that the scroll offset did
+    // not ask for.
+    final expected = scrollDelta * dpr;
+    final global = _bestShift(band, prev, width, height, 0, height);
+    if (global == null) {
+      _pixelMismatch++;
+      return;
+    }
+    final globalErr = global - expected;
+    final bucket = globalErr.abs().round().clamp(0, 9);
+    _pixelHist[bucket] = (_pixelHist[bucket] ?? 0) + 1;
+    _pixelWorst = math.max(_pixelWorst, globalErr.abs());
+    if (globalErr.abs() >= 2) {
+      _event(
+        'PIXEL',
+        'moved=${global.toStringAsFixed(2)} '
+        'expected=${expected.toStringAsFixed(2)} '
+        'err=${globalErr.toStringAsFixed(2)}',
+      );
+    }
+
+    // Per-band check: split the strip into horizontal bands and measure each
+    // one independently. This is the only way to see the user's "a section of
+    // the picture jitters": a local band whose movement disagrees with the
+    // whole is a seam, a partially-repainted row, or a page that is drawn at a
+    // different offset from its neighbours.
+    const bands = 8;
+    final bandRows = height ~/ bands;
+    if (bandRows >= _bandHeight ~/ 3) {
+      for (var i = 0; i < bands; i++) {
+        final top = i * bandRows;
+        final local = _bestShift(band, prev, width, height, top, top + bandRows);
+        if (local == null) continue;
+        // A local band should move exactly as far as the whole picture did.
+        final localErr = local - global;
+        if (localErr.abs() >= 2) {
+          _localEvents++;
+          _localWorst = math.max(_localWorst, localErr.abs());
+          _event(
+            'LOCAL',
+            'band=$i/$bands local=${local.toStringAsFixed(2)} '
+            'global=${global.toStringAsFixed(2)} '
+            'd=${localErr.toStringAsFixed(2)}',
+          );
+        }
+      }
+    }
+    _pixelDeltas.add(global.round());
+    if (_pixelDeltas.length > 8) _pixelDeltas.removeAt(0);
+  }
+
+  /// Best vertical alignment of `prev[from..to)` against `band`, or null when
+  /// the band changed content instead of moving.
+  ///
+  /// Sub-pixel: the integer minimum is refined by fitting a parabola through it
+  /// and its two neighbours. Without that, every result is quantised to a whole
+  /// physical pixel, which is larger than the effect being looked for.
+  double? _bestShift(
+    Uint8List band,
+    Uint8List prev,
+    int width,
+    int height,
+    int from,
+    int to,
+  ) {
+    final rows = to - from;
+    var bestShift = 0;
+    var bestScore = double.infinity;
+    final scores = <int, double>{};
+    for (var s = -_maxPixelShift; s <= _maxPixelShift; s++) {
+      final aStart = math.max(from, from - s);
+      final aEnd = math.min(to, to - s);
+      if (aEnd - aStart < rows ~/ 2) continue;
+      var total = 0;
+      var count = 0;
+      for (var y = aStart; y < aEnd; y += 2) {
+        final a = y * width;
+        final b = (y + s) * width;
+        for (var x = 0; x < width; x += 8) {
+          final d = band[a + x] - prev[b + x];
+          total += d * d;
+          count++;
+        }
+      }
+      if (count == 0) continue;
+      final score = total / count;
+      scores[s] = score;
+      if (score < bestScore) {
+        bestScore = score;
+        bestShift = s;
+      }
+    }
+    // A band that changed content (a seam crossed it, a page rebound) does not
+    // produce a low-error alignment; those samples say nothing about movement.
+    if (bestScore > 900) return null;
+    final left = scores[bestShift - 1];
+    final right = scores[bestShift + 1];
+    if (left == null || right == null) return bestShift.toDouble();
+    final denom = left - 2 * bestScore + right;
+    if (denom.abs() < 1e-9) return bestShift.toDouble();
+    final offset = 0.5 * (left - right) / denom;
+    return bestShift + offset.clamp(-0.5, 0.5);
+  }
+
+  void _flushPixels(String reason) {
+    if (_pixelFrames == 0 && _pixelSkips == 0 && _fracFrames == 0) return;
+    final hist = <int>[
+      for (var i = 0; i <= 9; i++) _pixelHist[i] ?? 0,
+    ];
+    Log.info(
+      'ReaderPixel',
+      'reason=$reason frames=$_pixelFrames skips=$_pixelSkips '
+          'mismatch=$_pixelMismatch worstErr=${_pixelWorst.toStringAsFixed(2)} '
+          'local=$_localEvents(${_localWorst.toStringAsFixed(2)}) hist=${hist.join(",")} '
+          'frac=$_fracNonZero/$_fracFrames '
+          'fracWorst=${_fracWorst.toStringAsFixed(3)} '
+          'fracMean=${(_fracFrames == 0 ? 0 : _fracSum / _fracFrames).toStringAsFixed(3)}',
+    );
+    _fracFrames = 0;
+    _fracNonZero = 0;
+    _fracWorst = 0;
+    _fracSum = 0;
+    _pixelFrames = 0;
+    _pixelSkips = 0;
+    _pixelMismatch = 0;
+    _pixelWorst = 0;
+    _localEvents = 0;
+    _localWorst = 0;
+    _pixelDeltas.clear();
+    _pixelHist.clear();
+    _prevBand = null;
+  }
+
+  /// Cap on per-event lines per scroll session; the summary always prints.
+  static const int _maxEvents = 120;
+
+  /// What each page last reported it was painting, written by the page widgets.
+  final Map<String, String> _kinds = <String, String>{};
+
+  /// Page names whose row currently intersects the viewport.
+  final Set<String> _visible = <String>{};
+
+  final Map<String, _Row> _prev = <String, _Row>{};
+
+  double? _prevPixels;
+  double _pixels = 0;
+
+  /// Distance from the viewport's leading edge to the closest page boundary on
+  /// the last sampled frame, and how many frames had a seam within 2 px of it.
+  double _nearestSeam = double.infinity;
+  int _seamAtEdge = 0;
+
+  /// Per-frame scroll deltas, so the *offset itself* can be judged.
+  ///
+  /// This exists because the geometry check below is blind to it: it compares
+  /// each row's movement against the scroll delta, so an offset that jumps
+  /// backwards for one frame moves every row with it and the difference stays
+  /// zero. If the picture jitters while every rect agrees with the offset, the
+  /// offset is what jitters.
+  final List<double> _deltas = <double>[];
+  int _reversals = 0;
+  int _outliers = 0;
+  double _worstDelta = 0;
+  int _signedDeviations = 0;
+  double _worstSigned = 0;
+  final List<double> _runDeltas = <double>[];
+
+  int _frames = 0;
+  int _events = 0;
+  int _geom = 0;
+  int _inRow = 0;
+  int _size = 0;
+  int _enter = 0;
+  int _kindVisible = 0;
+  int _kindHidden = 0;
+  double _worstGeom = 0;
+  double _worstInRow = 0;
+  double _worstSize = 0;
+  final Map<String, int> _perPage = <String, int>{};
+
+  /// Page keys whose content changed since the last frame, with what changed.
+  final Map<String, String> _pending = <String, String>{};
+
+  /// Called from the page widgets' `build`. Cheap: one map lookup.
+  ///
+  /// Visibility is *not* decided here: a widget builds one frame before it is
+  /// on screen, and a page in the cache extent builds long before that. The
+  /// transition is parked in [_pending] and classified by the next [sample],
+  /// which is the first moment the render boxes are real.
+  void noteKind(String pageKey, String kind) {
+    if (!enabled) return;
+    final previous = _kinds[pageKey];
+    if (previous == kind) return;
+    _kinds[pageKey] = kind;
+    if (previous == null) return;
+    _pending[pageKey] = '$previous->$kind';
+    _event(
+      'KIND',
+      '${_short(pageKey)} $previous->$kind '
+      'scroll=${_pixels.toStringAsFixed(1)}',
+    );
+  }
+
+  /// One frame's sample.
+  ///
+  /// [rows] yields `(name, imageKey, box)` for every laid-out entry; only those
+  /// whose box intersects [viewport] are compared, so the numbers stay about
+  /// what the user can actually see.
+  void sample({
+    required double pixels,
+    required bool vertical,
+    required bool reverse,
+    required Rect viewport,
+    required Iterable<(String, String?, RenderBox)> rows,
+    double? viewScale,
+    Offset? viewOffset,
+  }) {
+    if (!enabled) return;
+    _frames++;
+    _noteView(viewScale, viewOffset);
+    final prevPixels = _prevPixels;
+    _prevPixels = pixels;
+    _pixels = pixels;
+    final scrollDelta = prevPixels == null ? 0.0 : pixels - prevPixels;
+    _noteDelta(scrollDelta);
+    // A reversed horizontal strip counts its offset from the right edge, so the
+    // same physical movement has the opposite sign there.
+    final expected = vertical
+        ? -scrollDelta
+        : (reverse ? scrollDelta : -scrollDelta);
+
+    final nowVisible = <String>{};
+    _nearestSeam = double.infinity;
+    for (final (name, imageKey, row) in rows) {
+      if (!row.attached || !row.hasSize) continue;
+      final Rect rowRect;
+      try {
+        rowRect = MatrixUtils.transformRect(
+          row.getTransformTo(null),
+          Offset.zero & row.size,
+        );
+      } catch (_) {
+        continue;
+      }
+      final isVisible = rowRect.overlaps(viewport);
+      if (!isVisible) continue;
+      nowVisible.add(name);
+
+      final kind = (imageKey == null ? null : _kinds[imageKey]) ?? '-';
+      if (!_visible.contains(name)) {
+        // First frame this page is inside the viewport: the moment the user
+        // describes. Report what it enters with.
+        _enter++;
+        _event(
+          'ENTER',
+          '$name kind=$kind scroll=${pixels.toStringAsFixed(1)} '
+          'row=${_fmt(rowRect)}',
+        );
+      }
+
+      Rect? contentRect;
+      final content = _findContent(row);
+      if (content != null && content.hasSize) {
+        try {
+          contentRect = MatrixUtils.transformRect(
+            content.getTransformTo(null),
+            Offset.zero & content.size,
+          );
+        } catch (_) {
+          contentRect = null;
+        }
+      }
+      // How far the *nearest page seam* is from the viewport edge.
+      //
+      // This is the variable the user actually described: the picture only
+      // reads as jittering while a boundary between two pages is inside the
+      // viewport. Recording the distance turns "it happens when the seam enters"
+      // into a number that can be correlated with every other metric.
+      final seamDistance = vertical
+          ? math.min(
+              (rowRect.top - viewport.top).abs(),
+              (rowRect.bottom - viewport.top).abs(),
+            )
+          : math.min(
+              (rowRect.left - viewport.left).abs(),
+              (rowRect.right - viewport.left).abs(),
+            );
+      if (seamDistance < _nearestSeam) _nearestSeam = seamDistance;
+      if (seamDistance < 2) _seamAtEdge++;
+
+      final prev = _prev[name];
+      _prev[name] = _Row(rowRect, contentRect, kind);
+      if (prev == null) continue;
+
+      final scrollAxisMove = vertical
+          ? rowRect.top - prev.row.top
+          : rowRect.left - prev.row.left;
+      final geom = scrollAxisMove - expected;
+      if (geom.abs() > _threshold) {
+        _geom++;
+        _worstGeom = math.max(_worstGeom, geom.abs());
+        _event(
+          'GEOM',
+          '$name key=${_short(imageKey)} d=${geom.toStringAsFixed(2)} '
+          'row=${_fmt(rowRect)} scroll=${pixels.toStringAsFixed(1)} '
+          'ds=${scrollDelta.toStringAsFixed(1)}',
+        );
+      }
+
+      if (contentRect != null && prev.content != null) {
+        final inRowDx = (contentRect.left - rowRect.left) -
+            (prev.content!.left - prev.row.left);
+        final inRowDy = (contentRect.top - rowRect.top) -
+            (prev.content!.top - prev.row.top);
+        final inRow = vertical ? inRowDy : inRowDx;
+        if (inRow.abs() > _threshold) {
+          _inRow++;
+          _worstInRow = math.max(_worstInRow, inRow.abs());
+          _event(
+            'INROW',
+            '$name key=${_short(imageKey)} kind=$kind '
+            'd=${inRow.toStringAsFixed(2)} '
+            'inRow=${(contentRect.top - rowRect.top).toStringAsFixed(2)} '
+            'row=${_fmt(rowRect)} content=${_fmt(contentRect)}',
+          );
+        }
+        final sizeDelta = vertical
+            ? (contentRect.height - prev.content!.height)
+            : (contentRect.width - prev.content!.width);
+        if (sizeDelta.abs() > _threshold) {
+          _size++;
+          _worstSize = math.max(_worstSize, sizeDelta.abs());
+          _event(
+            'SIZE',
+            '$name key=${_short(imageKey)} kind=$kind '
+            'd=${sizeDelta.toStringAsFixed(2)} '
+            'size=${contentRect.width.toStringAsFixed(1)}x'
+                '${contentRect.height.toStringAsFixed(1)}',
+          );
+        }
+      }
+    }
+
+    // Classify the content transitions that happened since the last frame.
+    // A change to a page that is on screen this frame is the visible rebind;
+    // everything else is the pool recycling pages the user cannot see.
+    if (_pending.isNotEmpty) {
+      for (final entry in _pending.entries) {
+        final onScreen = nowVisible.contains(entry.key);
+        if (onScreen) {
+          _kindVisible++;
+          _event(
+            'REBIND',
+            '${_short(entry.key)} ${entry.value} VISIBLE '
+            'scroll=${pixels.toStringAsFixed(1)}',
+          );
+        } else {
+          _kindHidden++;
+        }
+      }
+      _pending.clear();
+    }
+
+    _visible
+      ..clear()
+      ..addAll(nowVisible);
+    // A page that left the viewport must not be compared against its stale
+    // sample when it comes back.
+    _prev.removeWhere((name, _) => !nowVisible.contains(name));
+  }
+
+  double? _viewScale;
+  Offset? _viewOffset;
+  int _viewMoves = 0;
+  double _worstViewMove = 0;
+
+  /// Watches PhotoView's own transform.
+  ///
+  /// At 100% zoom this should be exactly `scale = 1` and `position = 0` for the
+  /// whole session. Any frame where either differs is the whole picture being
+  /// moved by something other than the scroll view — which is precisely the
+  /// jitter a per-page geometry check cannot see.
+  void _noteView(double? scale, Offset? offset) {
+    if (scale == null || offset == null) return;
+    final prevScale = _viewScale;
+    final prevOffset = _viewOffset;
+    _viewScale = scale;
+    _viewOffset = offset;
+    if (prevScale == null || prevOffset == null) return;
+    final dScale = (scale - prevScale).abs();
+    final dOffset = (offset - prevOffset).distance;
+    final move = math.max(dScale * 1000, dOffset);
+    if (move <= 0.05) return;
+    _viewMoves++;
+    _worstViewMove = math.max(_worstViewMove, move);
+    _event(
+      'VIEW',
+      'dScale=${dScale.toStringAsFixed(5)} '
+      'dOffset=${dOffset.toStringAsFixed(3)} '
+      'scale=${scale.toStringAsFixed(4)} '
+      'pos=${offset.dx.toStringAsFixed(2)},${offset.dy.toStringAsFixed(2)} '
+      'scroll=${_pixels.toStringAsFixed(1)}',
+    );
+  }
+
+  /// Records one frame's scroll delta and flags the two shapes that read as a
+  /// jitter to the eye even when every rect agrees with the offset.
+  ///
+  ///  * a **reversal** — the content moved backwards for a frame during a
+  ///    forward drag. This is the classic "pulled back and snapped forward".
+  ///  * an **outlier** — a frame that moved far more or far less than its
+  ///    neighbours. A slow drag of a few px per frame followed by a 60 px jump
+  ///    is a visible lurch.
+  ///
+  /// Both are reported with the raw numbers so the magnitude is known, not
+  /// guessed.
+  void _noteDelta(double delta) {
+    if (delta == 0 && _frames <= 2) return;
+    final direction = delta.sign;
+    // Only judge frames while the strip is actually moving. A finger lift and
+    // the start of a fling both produce a legitimately large change of speed.
+    if (_deltas.length >= 3 && direction != 0) {
+      final recent = _deltas.sublist(_deltas.length - 3);
+      final base = recent.reduce((a, b) => a + b) / recent.length;
+      // Backwards against a clearly forward (or backward) run.
+      if (base.abs() > 0.5 && direction != base.sign && delta.abs() > 1.0) {
+        _reversals++;
+        _event(
+          'REVERSE',
+          'delta=${delta.toStringAsFixed(2)} '
+          'recent=${recent.map((d) => d.toStringAsFixed(1)).join("/")} '
+          'scroll=${_pixels.toStringAsFixed(1)}',
+        );
+      }
+      // Absolute deviation, not a ratio.
+      //
+      // The ratio test above (2.5x) is nearly useless for this bug: a slow drag
+      // moves ~5 logical px per frame, so a 3 px lurch inside it is only 0.6x
+      // and passes. What the eye registers is a frame that moves a *visibly
+      // different distance* from its neighbours, and 2 logical px (~4.6 physical
+      // at dpr 2.325) is already a clear step. Compare against the deviation in
+      // absolute terms and also track how uneven the whole run is, because a
+      // steady 5,5,5,8,5 is exactly the reported "it steps" and a steady
+      // 5,5,5,5,5 is not.
+      final deviation = (delta.abs() - base.abs()).abs();
+      if (base.abs() > 0.5 && deviation >= 2.0) {
+        _outliers++;
+        _worstDelta = math.max(_worstDelta, deviation);
+        _event(
+          'DELTA',
+          'd=${delta.toStringAsFixed(2)} base=${base.toStringAsFixed(2)} '
+          'dev=${deviation.toStringAsFixed(2)} '
+          'scroll=${_pixels.toStringAsFixed(1)}',
+        );
+      }
+      // Signed deviation: the frame moved in the right direction but too far or
+      // not far enough. This is the shape that reads as a hitch.
+      final signed = delta - base;
+      if (base.abs() > 0.5 && signed.abs() >= 2.0) {
+        _signedDeviations++;
+        _worstSigned = math.max(_worstSigned, signed.abs());
+      }
+      _runDeltas.add(delta.abs());
+    }
+    _deltas.add(delta);
+    if (_deltas.length > 8) _deltas.removeAt(0);
+  }
+
+  static String _p(List<double> values, double fraction) {
+    if (values.isEmpty) return '0.0';
+    final sorted = List<double>.of(values)..sort();
+    final i = (sorted.length * fraction).clamp(0, sorted.length - 1).toInt();
+    return sorted[i].toStringAsFixed(1);
+  }
+
+  /// Logs and clears the session totals. Called when the scroll comes to rest.
+  void flush(String reason) {
+    if (!enabled) return;
+    if (_frames == 0 && _events == 0) return;
+    Log.info(
+      'ReaderJitter',
+      'reason=$reason frames=$_frames events=$_events '
+          'enter=$_enter geom=$_geom(${_worstGeom.toStringAsFixed(2)}) '
+          'inRow=$_inRow(${_worstInRow.toStringAsFixed(2)}) '
+          'size=$_size(${_worstSize.toStringAsFixed(2)}) '
+          'kindVisible=$_kindVisible kindHidden=$_kindHidden '
+          'reverse=$_reversals deltaOutliers=$_outliers'
+          '(${_worstDelta.toStringAsFixed(1)}) '
+          'signed=$_signedDeviations(${_worstSigned.toStringAsFixed(1)}) '
+          'runP50=${_p(_runDeltas, 0.5)} runP90=${_p(_runDeltas, 0.9)} '
+          'runMax=${_p(_runDeltas, 1.0)} seamEdge=$_seamAtEdge '
+          'viewMoves=$_viewMoves(${_worstViewMove.toStringAsFixed(2)}) '
+          'pages=${_perPage.entries.map((e) => '${e.key}:${e.value}').join(',')}',
+    );
+    _deltas.clear();
+    _reversals = 0;
+    _outliers = 0;
+    _worstDelta = 0;
+    _signedDeviations = 0;
+    _worstSigned = 0;
+    _runDeltas.clear();
+    _nearestSeam = double.infinity;
+    _seamAtEdge = 0;
+    _flushContent(reason);
+    _viewMoves = 0;
+    _worstViewMove = 0;
+    _flushPixels(reason);
+    _frames = 0;
+    _events = 0;
+    _geom = 0;
+    _inRow = 0;
+    _size = 0;
+    _enter = 0;
+    _kindVisible = 0;
+    _kindHidden = 0;
+    _worstGeom = 0;
+    _worstInRow = 0;
+    _worstSize = 0;
+    _perPage.clear();
+  }
+
+  void _event(String type, String detail) {
+    _events++;
+    final name = detail.split(' ').first;
+    _perPage[name] = (_perPage[name] ?? 0) + 1;
+    if (_events > _maxEvents) return;
+    Log.info('ReaderJitter', '$type $detail');
+  }
+
+  static RenderBox? _findContent(RenderObject node) {
+    if (node is TextureBox) return node;
+    if (node is RenderImage) return node;
+    RenderBox? found;
+    node.visitChildren((child) {
+      if (found != null) return;
+      found = _findContent(child);
+    });
+    return found;
+  }
+
+  static String _fmt(Rect r) =>
+      '${r.left.toStringAsFixed(1)},${r.top.toStringAsFixed(1)} '
+      '${r.width.toStringAsFixed(1)}x${r.height.toStringAsFixed(1)}';
+
+  static String _short(String? key) {
+    if (key == null) return '-';
+    if (key.length <= 28) return key;
+    return '...${key.substring(key.length - 24)}';
+  }
+}
+
+class _Row {
+  const _Row(this.row, this.content, this.kind);
+
+  final Rect row;
+  final Rect? content;
+  final String kind;
+}
+
+/// A repaint boundary that can rasterise an arbitrary sub-rect of itself.
+///
+/// [RenderRepaintBoundary.toImageSync] only ever captures the whole box, and at
+/// the device pixel ratio a full viewport is ~21 MB per frame. [layer] is
+/// `@protected`, so the only way to reach [OffsetLayer.toImageSync] with custom
+/// bounds is from inside a subclass — which is all this is.
+class _ProbeRepaintBoundary extends RenderRepaintBoundary {
+  ui.Image rasterize(Rect bounds, double pixelRatio) {
+    final offsetLayer = layer! as OffsetLayer;
+    return offsetLayer.toImageSync(bounds, pixelRatio: pixelRatio);
+  }
+}
+
+/// The widget half of [_ProbeRepaintBoundary].
+class ProbeRepaintBoundary extends SingleChildRenderObjectWidget {
+  const ProbeRepaintBoundary({super.key, super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _ProbeRepaintBoundary();
+}

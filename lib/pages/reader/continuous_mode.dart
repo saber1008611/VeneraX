@@ -109,7 +109,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// The reader's scroll controller. Owned directly now that the list is a
   /// plain [CustomScrollView] (the previous [ScrollablePositionedList] supplied
   /// one through a callback).
-  final ScrollController _scrollController = ScrollController();
+  late final _PixelSnappedScrollController _scrollController =
+      _PixelSnappedScrollController(this);
 
   ScrollController get scrollController => _scrollController;
 
@@ -136,6 +137,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   bool _canUseRawPageTexture(ReaderImageProvider provider, String pageKey) {
     if (!_kUseRawPageTextures ||
+        // A/B switch (see [ReaderJitterProbe.flag]): `texture=off` forces every
+        // plain page down the `ComicImage` bitmap path. If the jitter survives
+        // that, it is not the external-texture compositing path.
+        !ReaderJitterProbe.flag('texture') ||
         !ReaderRawTexturePool.instance.isSupported ||
         provider.translationKey != null ||
         appdata.settings['enableCustomImageProcessing'] == true ||
@@ -983,9 +988,80 @@ class _ContinuousModeState extends State<_ContinuousMode>
         // TEMPORARY probe: this runs on the UI isolate right after a frame, so a
       // long one delays the *next* frame's build without showing up in that
       // frame's build span.
-      if (mounted) PerfProbe.sync('posSettle', _onScrollPositionSettled);
+      if (mounted) {
+        PerfProbe.sync('posSettle', _onScrollPositionSettled);
+        _sampleJitter();
+      }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// TEMPORARY probe: one post-frame sample per frame while the strip moves.
+  ///
+  /// See [ReaderJitterProbe]: it compares each visible page's row and the thing
+  /// painted inside it against the previous frame, so a jump that the scroll
+  /// offset does not explain shows up as a number instead of a description.
+  void _sampleJitter() {
+    if (!ReaderJitterProbe.enabled) return;
+    if (!_scrollController.hasClients) return;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
+    final Rect viewport;
+    try {
+      viewport = MatrixUtils.transformRect(
+        box.getTransformTo(null),
+        Offset.zero & box.size,
+      );
+    } catch (_) {
+      return;
+    }
+    final rows = <(String, String?, RenderBox)>[];
+    for (final entry in _entries) {
+      if (!entry.isImage) continue;
+      final ctx = _itemKeys['${entry.chapter}:${entry.page}']?.currentContext;
+      final itemBox = ctx?.findRenderObject();
+      if (itemBox is! RenderBox) continue;
+      rows.add((
+        '${entry.chapter}:${entry.page}',
+        entry.imageKey,
+        itemBox,
+      ));
+    }
+    _trackJitterScrollDelta();
+    ReaderJitterProbe.instance.sample(
+      pixels: _scrollController.position.pixels,
+      vertical: _axis == Axis.vertical,
+      reverse: _reverse,
+      viewport: viewport,
+      rows: rows,
+      // PhotoView wraps the whole strip. If its own transform moves, every page
+      // moves with it and the per-row check above sees nothing, because the
+      // rows move *together* and their movement is measured against the scroll
+      // offset, not against the screen.
+      viewScale: photoViewController.scale,
+      viewOffset: photoViewController.position,
+    );
+    // Pixel half: rasterise the reader's own layer and cross-correlate a band
+    // against the previous frame, so the movement is measured in physical
+    // pixels rather than inferred from geometry. The scroll delta has to come
+    // from the position itself, before the sample above advances it.
+    ReaderJitterProbe.instance.samplePixels(
+      scrollDelta: _jitterScrollDelta,
+      devicePixelRatio: _devicePixelRatio,
+      vertical: _axis == Axis.vertical,
+    );
+  }
+
+  /// Scroll movement since the previous jitter sample, in logical pixels.
+  double _jitterScrollDelta = 0;
+  double? _jitterLastPixels;
+
+  void _trackJitterScrollDelta() {
+    if (!_scrollController.hasClients) return;
+    final pixels = _scrollController.position.pixels;
+    final last = _jitterLastPixels;
+    _jitterLastPixels = pixels;
+    _jitterScrollDelta = last == null ? 0 : pixels - last;
   }
 
   /// Distance from the viewport's leading edge to the line the current page is
@@ -1380,6 +1456,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
   double _crossExtent = 0;
 
   double _devicePixelRatio = 1;
+
+  /// Whether the scroll offset is kept on the physical pixel grid.
+  ///
+  /// Off while zoomed in: the picture is being panned inside a scaled
+  /// transform, so the offset is no longer the thing that decides the sampling
+  /// phase, and snapping it would make the pan feel notched.
+  bool get _snapScrollToPixel =>
+      !isImageZoomed && ReaderJitterProbe.flag('snap');
 
   @override
   void syncAutoScroll() {
@@ -2847,6 +2931,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           _lastScrollAtUs = null;
           delayedSetIsScrolling(false);
           _scheduleTextureWarmup();
+          ReaderJitterProbe.instance.flush('scroll-end');
           if (reader.autoScrollRunning) _scheduleAutoScrollResume();
         }
 
@@ -2904,7 +2989,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _crossExtent = _axis == Axis.vertical ? width : height;
     _devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
 
-    return buildPointerLayer(
+    Widget painted = buildPointerLayer(
       // Tell photo_view that the scrollable inside it owns one-finger drags.
       // Without this scope its ScaleGestureRecognizer competes with the
       // scroll view's drag recognizer for every pan; at scale 1 it can delay or
@@ -2913,37 +2998,70 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // needs it (zoom or a zoomed-in pan at the edge).
       PhotoViewGestureDetectorScope(
         axis: _axis,
-        child: PhotoView.customChild(
-          backgroundDecoration: BoxDecoration(
-            color: reader.readerBackgroundColor,
-          ),
-          childSize: Size(width, height),
-          minScale: 1.0,
-          maxScale: 2.5,
-          strictScale: true,
-          controller: photoViewController,
-          onScaleUpdate: onScaleUpdate,
-          // Swallow PhotoView's own end-of-gesture inertia.
-          //
-          // At the default scale the scroll view is what moves, and it has
-          // already applied the finger travel. PhotoView's `onScaleEnd` then
-          // adds its image-viewer inertia — `position + direction * 200` played
-          // as a 0.4 fling whenever the release speed is over 400 px/s, which
-          // any ordinary drag is. The result is a whole-screen shift on release
-          // that the scroll view then has to catch up with: the picture is
-          // pulled one way and snaps back, several times a page, in every
-          // scroll direction and in both the vertical and horizontal readers.
-          // Returning true means "handled", which is PhotoView's documented
-          // way to skip that block.
-          onScaleEnd: (context, details, value) {
-            // Only suppress it while the reader is not zoomed: once the user
-            // has zoomed in, the pan inertia is the useful behaviour.
-            final scale = value.scale ?? 1.0;
-            return (scale - 1.0).abs() < 0.01;
-          },
-          child: SizedBox(width: width, height: height, child: widget),
-        ),
+        child: _photoViewHost(widget, width, height),
       ),
+    );
+    // TEMPORARY probe host: the pixel probe needs a repaint boundary whose
+    // layer it can rasterise every frame (see [ReaderJitterProbe.samplePixels]).
+    // It sits above the scroll view but below the pointer layer's own logic, so
+    // adding it changes nothing about what is painted.
+    if (ReaderJitterProbe.enabled &&
+        (ReaderJitterProbe.flag('pixel', fallback: false) ||
+            ReaderJitterProbe.flag('content', fallback: false))) {
+      painted = ProbeRepaintBoundary(
+        key: ReaderJitterProbe.boundaryKey,
+        child: painted,
+      );
+    }
+    return painted;
+  }
+
+  /// Wraps the strip in PhotoView, or not.
+  ///
+  /// PhotoView draws its child through a `Transform` anchored at
+  /// `Alignment.center`. Its `basePosition` is `Alignment.center`, and the
+  /// delegate turns that into `halfWidth` / `halfHeight` offsets — which are
+  /// fractional whenever the viewport is an odd number of logical pixels. A
+  /// `Transform` whose translation is not on a whole physical pixel resamples
+  /// everything below it, and that resampling happens *after* the pixel snapping
+  /// in [_PixelSnappedScrollPosition], so it can put the fractional phase back.
+  ///
+  /// At 100% zoom PhotoView has nothing to do — the scroll view owns the
+  /// movement and its own inertia is already suppressed — so `zoom=off` drops
+  /// it entirely and the strip is painted straight. That is the A/B for whether
+  /// this layer is involved.
+  Widget _photoViewHost(Widget child, double width, double height) {
+    final host = SizedBox(width: width, height: height, child: child);
+    if (!ReaderJitterProbe.flag('zoom', fallback: true)) {
+      return ColoredBox(color: reader.readerBackgroundColor, child: host);
+    }
+    return PhotoView.customChild(
+      backgroundDecoration: BoxDecoration(color: reader.readerBackgroundColor),
+      childSize: Size(width, height),
+      minScale: 1.0,
+      maxScale: 2.5,
+      strictScale: true,
+      controller: photoViewController,
+      onScaleUpdate: onScaleUpdate,
+      // Swallow PhotoView's own end-of-gesture inertia.
+      //
+      // At the default scale the scroll view is what moves, and it has
+      // already applied the finger travel. PhotoView's `onScaleEnd` then
+      // adds its image-viewer inertia — `position + direction * 200` played
+      // as a 0.4 fling whenever the release speed is over 400 px/s, which
+      // any ordinary drag is. The result is a whole-screen shift on release
+      // that the scroll view then has to catch up with: the picture is
+      // pulled one way and snaps back, several times a page, in every
+      // scroll direction and in both the vertical and horizontal readers.
+      // Returning true means "handled", which is PhotoView's documented
+      // way to skip that block.
+      onScaleEnd: (context, details, value) {
+        // Only suppress it while the reader is not zoomed: once the user
+        // has zoomed in, the pan inertia is the useful behaviour.
+        final scale = value.scale ?? 1.0;
+        return (scale - 1.0).abs() < 0.01;
+      },
+      child: host,
     );
   }
 
@@ -3726,6 +3844,84 @@ class _ProgressPainter extends CustomPainter {
 /// no transparent frame and no second independently-sized image appearing
 /// over the first one.
 enum _SharpLayerKind { texture, bands, bitmap }
+
+/// Keeps the scroll offset on the physical pixel grid.
+///
+/// This is the other half of [ComicImage.snapToPhysicalPixels]. That one puts
+/// each page's *height* on the grid, so the seams between pages meet exactly.
+/// It does not stop the whole strip from being drawn at a fractional physical
+/// offset: the scroll position moves by finger deltas and fling velocities that
+/// have nothing to do with the device's pixel grid, so `pixels * dpr` lands on
+/// an arbitrary fraction — measured on the tablet, **84% of frames**, mean
+/// offset 0.225 px, worst 0.43 px.
+///
+/// A fractional offset does not move anything: every rect stays exactly where
+/// it should be, which is why every geometry probe reported zero while the
+/// picture still shimmered. What it does is change the *sampling phase* — the
+/// raster resamples the whole strip at a different sub-pixel phase every frame.
+/// On soft gradients that is invisible. On a page boundary, which is a hard
+/// high-contrast edge between two independent images, it reads as the edge
+/// flickering: exactly the reported "the seam jitters when it enters the
+/// viewport", in both scroll axes, on every render path (the phase is applied
+/// after whatever drew the page), and at any display scale.
+///
+/// Snapping at rest only would leave the phase changing throughout the drag, so
+/// the correction is applied on every position update. It costs at most half a
+/// physical pixel (0.2 logical px on this device) — far below anything visible
+/// as movement, and the point is that it is constant instead of varying.
+class _PixelSnappedScrollController extends ScrollController {
+  _PixelSnappedScrollController(this._owner);
+
+  final _ContinuousModeState _owner;
+
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) {
+    return _PixelSnappedScrollPosition(
+      physics: physics,
+      context: context,
+      initialPixels: initialScrollOffset,
+      keepScrollOffset: keepScrollOffset,
+      oldPosition: oldPosition,
+      debugLabel: debugLabel,
+      devicePixelRatio: () => _owner._devicePixelRatio,
+      enabled: () => _owner._snapScrollToPixel,
+    );
+  }
+}
+
+class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
+  _PixelSnappedScrollPosition({
+    required super.physics,
+    required super.context,
+    super.initialPixels,
+    super.keepScrollOffset,
+    super.oldPosition,
+    super.debugLabel,
+    required this._devicePixelRatio,
+    required this._enabled,
+  });
+
+  final double Function() _devicePixelRatio;
+  final bool Function() _enabled;
+
+  @override
+  double setPixels(double newPixels) {
+    if (!_enabled()) return super.setPixels(newPixels);
+    final dpr = _devicePixelRatio();
+    if (!dpr.isFinite || dpr <= 0) return super.setPixels(newPixels);
+    final physical = newPixels * dpr;
+    final snapped = physical.roundToDouble();
+    // Already on the grid, or the move is too small to be worth touching (a
+    // sub-pixel fling tail would otherwise be frozen entirely).
+    if ((physical - snapped).abs() < 1e-6) return super.setPixels(newPixels);
+    if ((snapped - physical).abs() < 0.05) return super.setPixels(newPixels);
+    return super.setPixels(snapped / dpr);
+  }
+}
 
 /// Ends a fling once its velocity has decayed to [snapStopVelocity].
 ///

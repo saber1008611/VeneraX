@@ -685,6 +685,13 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     PerfProbe.hit('comic');
+    final pageKey = widget.pageKey;
+    if (pageKey != null) {
+      ReaderJitterProbe.instance.noteKind(
+        pageKey,
+        _imageInfo != null ? 'bmp' : (_loadingProgress != null ? 'net' : 'load'),
+      );
+    }
     return PerfProbe.sync('comicBuild', () => _build(context));
   }
 

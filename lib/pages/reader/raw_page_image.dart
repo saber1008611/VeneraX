@@ -81,6 +81,10 @@ class _RawPageImageState extends State<RawPageImage> {
     super.didChangeDependencies();
     if (_previewStarted) return;
     _previewStarted = true;
+    // A/B switch (see [ReaderJitterProbe.flag]): with `preview=off` a page that
+    // has no texture yet shows the loading state instead of a downscaled
+    // preview, so the only visible transition left is "nothing -> texture".
+    if (!ReaderJitterProbe.flag('preview')) return;
     unawaited(_loadPreview());
   }
 
@@ -88,6 +92,13 @@ class _RawPageImageState extends State<RawPageImage> {
     final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
     final width = MediaQuery.maybeSizeOf(context)?.width ?? 0;
     final physicalWidth = width * dpr;
+    // A/B switch: `previewFull=on` decodes the preview at the real physical
+    // width instead of a little over half. If the jitter is the *sharpness*
+    // step from a 900 px preview to a 1840 px texture, this is the cheapest
+    // way to see it change without touching the texture path at all.
+    if (ReaderJitterProbe.flag('previewFull', fallback: false)) {
+      return physicalWidth.round().clamp(320, 2400);
+    }
     // The preview only covers the first paint. A little more than half the
     // physical width is enough to avoid a visible colour block without paying
     // for a full-size decode that would compete with the real page.
@@ -286,6 +297,10 @@ class _RawPageImageState extends State<RawPageImage> {
   @override
   Widget build(BuildContext context) {
     if (_fallback) return _fallbackImage();
+    ReaderJitterProbe.instance.noteKind(
+      widget.pageKey,
+      _texture != null ? 'tex' : (_preview != null ? 'prev' : 'load'),
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
         final texture = _texture;
