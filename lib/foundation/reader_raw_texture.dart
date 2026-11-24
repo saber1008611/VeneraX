@@ -95,7 +95,18 @@ class ReaderRawTexturePool extends ChangeNotifier {
   /// page in: `render` answers `busy`, the visible page drops to the bitmap
   /// path, and a few frames later it takes a slot again. The reader therefore
   /// keeps at least one slot unprotected.
-  static const int poolSizeLimit = 4;
+  ///
+  /// Six, because three on-screen pages plus the neighbour the reading line is
+  /// heading towards already need four, and the sliver builds up to
+  /// `preCacheCount` screens ahead — every one of those asks for a texture. At
+  /// five slots the reader had exactly one slot left over for that build-ahead
+  /// while a visible page held the others, so a visible render could still find
+  /// the only free slot busy and drop to the 900 px preview: on device that was
+  /// 23 texture→preview rebinds of on-screen pages inside one drag, and 10 of
+  /// 67 page entries arriving blurry or blank before snapping sharp. Six slots
+  /// leave two free for the build-ahead. Costs about one page of texture memory
+  /// (~14 MB at 1500x2400).
+  static const int poolSizeLimit = 6;
 
   final _textures = <String, ReaderRawTexture>{};
   final _pending = <String, Future<ReaderRawTexture?>>{};
@@ -224,6 +235,34 @@ class ReaderRawTexturePool extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Keys the reader wants *ready* although they are not on screen yet.
+  ///
+  /// Wanting a page and protecting it are different questions, and the pool
+  /// has room for both answers. A protected slot may never be recycled: that
+  /// is what keeps the pages under the finger from ever falling back to a
+  /// preview. A wanted key may be recycled at any time — it only means "start
+  /// uploading this page now, so it is already sharp when it scrolls in".
+  ///
+  /// This distinction was missing, and it cost the two slots the pool keeps
+  /// free. `RawPageImage` only started a texture for a *protected* page, so
+  /// four of six slots were ever used and the two left for build-ahead did
+  /// nothing. Measured on device (2026-11-24, one drag): every single
+  /// `preview -> texture` swap happened while the page was already on screen —
+  /// 15 times in one session, and again 6 times in a fresh chapter. That swap
+  /// is a visible change of the picture with the page box not moving by a
+  /// pixel, which is exactly what the geometry probes cannot see.
+  var _wantedKeys = <String>{};
+
+  bool isWanted(String key) =>
+      _protectedKeys.contains(key) || _wantedKeys.contains(key);
+
+  /// Local only: the native side is never told about wanted keys, it only
+  /// needs the protected set to know what it may not recycle.
+  void setWantedKeys(Set<String> keys) {
+    if (setEquals(_wantedKeys, keys)) return;
+    _wantedKeys = Set<String>.of(keys);
+  }
+
   Future<void> clear() async {
     _generation++;
     _textures.clear();
@@ -233,6 +272,7 @@ class ReaderRawTexturePool extends ChangeNotifier {
     _lastTouch.clear();
     _rawEnhancementSubmissions.clear();
     _protectedKeys = <String>{};
+    _wantedKeys = <String>{};
     notifyListeners();
     try {
       await _channel.invokeMethod<void>('clear');

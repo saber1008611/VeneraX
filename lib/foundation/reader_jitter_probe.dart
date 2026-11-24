@@ -35,8 +35,17 @@ class ReaderJitterProbe {
 
   static final ReaderJitterProbe instance = ReaderJitterProbe._();
 
-  /// Flip to false to keep the call sites but stop the work.
-  static const bool enabled = true;
+  /// **Off unless `probe=on` is in `jitter_flags.txt`.**
+  ///
+  /// This probe walks every mounted page's render boxes and calls
+  /// `getTransformTo` on each, once per frame. That is not free: the run the
+  /// previous round asked the user to judge reported `uiStalls=[16,11,34,10,
+  /// 10,13] ms` on a build where this was unconditional. A build whose stutter
+  /// is partly produced by its own instrumentation cannot be used to decide
+  /// whether the stutter is fixed, so measurement is now opt-in and the default
+  /// build carries only the (branch-taken, skipped) call sites.
+  static bool get enabled => _enabledFlag;
+  static final bool _enabledFlag = flag('probe', fallback: false);
 
   /// A/B switches read from `App.dataPath/jitter_flags.txt` on first use, one
   /// `name=on|off` per line. Reading a file means one APK can be measured in
@@ -598,6 +607,12 @@ class ReaderJitterProbe {
         : (reverse ? scrollDelta : -scrollDelta);
 
     final nowVisible = <String>{};
+    // Image keys, not page names: `noteKind` records transitions by image key,
+    // so classifying them against page names (`227:96`) never matched and every
+    // rebind was counted as "hidden" — which is how a round of measurement
+    // concluded the visible content kind never changed while the log was full
+    // of `tex->prev` on pages that were on screen.
+    final nowVisibleKeys = <String>{};
     _nearestSeam = double.infinity;
     for (final (name, imageKey, row) in rows) {
       if (!row.attached || !row.hasSize) continue;
@@ -613,6 +628,7 @@ class ReaderJitterProbe {
       final isVisible = rowRect.overlaps(viewport);
       if (!isVisible) continue;
       nowVisible.add(name);
+      if (imageKey != null) nowVisibleKeys.add(imageKey);
 
       final kind = (imageKey == null ? null : _kinds[imageKey]) ?? '-';
       if (!_visible.contains(name)) {
@@ -714,7 +730,7 @@ class ReaderJitterProbe {
     // everything else is the pool recycling pages the user cannot see.
     if (_pending.isNotEmpty) {
       for (final entry in _pending.entries) {
-        final onScreen = nowVisible.contains(entry.key);
+        final onScreen = nowVisibleKeys.contains(entry.key);
         if (onScreen) {
           _kindVisible++;
           _event(
@@ -782,6 +798,123 @@ class ReaderJitterProbe {
   ///
   /// Both are reported with the raw numbers so the magnitude is known, not
   /// guessed.
+  // ----- Per-frame timing -----
+
+  /// Frame interval and scroll delta of each sampled frame.
+  ///
+  /// Screen recording cannot answer the question this bug asks: `screenrecord`
+  /// emits frames at whatever interval it manages (measured on this tablet:
+  /// 9.2–17.1 ms), so a perfectly even scroll still shows a wildly uneven
+  /// *pixel displacement per recorded frame*. The only clean measurement is
+  /// the one taken inside the app, where both the frame timestamp and the
+  /// scroll offset are known exactly.
+  final List<double> _frameDt = <double>[];
+  final List<double> _frameDelta = <double>[];
+  int _frameTraceLines = 0;
+
+  void noteFrame(double dtMs, double delta, double pixels) {
+    if (!enabled) return;
+    _frameDt.add(dtMs);
+    _frameDelta.add(delta.abs());
+    // Raw trace, capped: a 4-second drag is ~600 frames, and every log line
+    // costs a synchronous write.
+    if (flag('frames', fallback: false) && _frameTraceLines < 400) {
+      _frameTraceLines++;
+      Log.info(
+        'ReaderFrame',
+        'dt=${dtMs.toStringAsFixed(2)} '
+            'd=${delta.toStringAsFixed(2)} '
+            'p=${pixels.toStringAsFixed(2)}',
+      );
+    }
+  }
+
+  void _flushFrames(String reason) {
+    if (_frameDt.isEmpty) return;
+    final dt = List<double>.of(_frameDt)..sort();
+    final de = List<double>.of(_frameDelta)..sort();
+    double p(List<double> v, double f) =>
+        v[((v.length - 1) * f).round().clamp(0, v.length - 1)];
+    var moving = 0;
+    var zeroWhileMoving = 0;
+    for (var i = 0; i < _frameDelta.length; i++) {
+      if (_frameDelta[i] > 0.01) moving++;
+      if (_frameDelta[i] < 0.01 && _frameDt[i] < 30) zeroWhileMoving++;
+    }
+    // Coefficient of variation of the per-frame *speed*. A scroll that is
+    // uniform in time has a small one even when the frame rate wobbles; a
+    // scroll that advances in steps has a large one.
+    final speeds = <double>[];
+    for (var i = 0; i < _frameDelta.length; i++) {
+      if (_frameDt[i] > 0.5 && _frameDelta[i] > 0.05) {
+        speeds.add(_frameDelta[i] / _frameDt[i] * 1000);
+      }
+    }
+    var speedCv = 0.0;
+    if (speeds.isNotEmpty) {
+      final mean = speeds.reduce((a, b) => a + b) / speeds.length;
+      if (mean > 0) {
+        var v = 0.0;
+        for (final s in speeds) {
+          v += (s - mean) * (s - mean);
+        }
+        speedCv = math.sqrt(v / speeds.length) / mean;
+      }
+    }
+    Log.info(
+      'ReaderFrame',
+      'reason=$reason frames=${_frameDt.length} moving=$moving '
+          'zeroStay=$zeroWhileMoving '
+          'dtP50=${p(dt, 0.5).toStringAsFixed(2)} '
+          'dtP90=${p(dt, 0.9).toStringAsFixed(2)} '
+          'dtMax=${p(dt, 1).toStringAsFixed(2)} '
+          'dP50=${p(de, 0.5).toStringAsFixed(2)} '
+          'dP90=${p(de, 0.9).toStringAsFixed(2)} '
+          'dMax=${p(de, 1).toStringAsFixed(2)} '
+          'speedCV=${speedCv.toStringAsFixed(3)}',
+    );
+    _frameDt.clear();
+    _frameDelta.clear();
+  }
+
+  // ----- Content-dimension changes -----
+
+  /// How often the scrollable's own content size changed, and by how much.
+  ///
+  /// The symptom is tied to a page entering or leaving the viewport — and that
+  /// is exactly when a sliver's scroll extent can change: a child is built with
+  /// an estimated height, then re-laid out at its real one, and every page
+  /// below it moves. `ScrollPosition.applyContentDimensions` is where that
+  /// becomes a pixel correction, so it is where the jump has to be counted. A
+  /// non-zero delta here during a scroll *is* the reflow, whichever widget
+  /// caused it.
+  int _extentChanges = 0;
+  double _worstExtentChange = 0;
+  int _extentTraceLines = 0;
+
+  void noteExtent({
+    required double dMin,
+    required double dMax,
+    required double pixelsBefore,
+    required double pixelsAfter,
+    required String tag,
+  }) {
+    if (!enabled) return;
+    _extentChanges++;
+    final worst = math.max(dMin.abs(), dMax.abs());
+    if (worst > _worstExtentChange) _worstExtentChange = worst;
+    if (_extentTraceLines < 300) {
+      _extentTraceLines++;
+      Log.info(
+        'ReaderExtent',
+        'tag=$tag dMin=${dMin.toStringAsFixed(2)} '
+            'dMax=${dMax.toStringAsFixed(2)} '
+            'pix ${pixelsBefore.toStringAsFixed(1)}'
+            '->${pixelsAfter.toStringAsFixed(1)}',
+      );
+    }
+  }
+
   void _noteDelta(double delta) {
     if (delta == 0 && _frames <= 2) return;
     final direction = delta.sign;
@@ -855,6 +988,8 @@ class ReaderJitterProbe {
           'reverse=$_reversals deltaOutliers=$_outliers'
           '(${_worstDelta.toStringAsFixed(1)}) '
           'signed=$_signedDeviations(${_worstSigned.toStringAsFixed(1)}) '
+          'extentChanges=$_extentChanges'
+          '(${_worstExtentChange.toStringAsFixed(1)}) '
           'runP50=${_p(_runDeltas, 0.5)} runP90=${_p(_runDeltas, 0.9)} '
           'runMax=${_p(_runDeltas, 1.0)} seamEdge=$_seamAtEdge '
           'viewMoves=$_viewMoves(${_worstViewMove.toStringAsFixed(2)}) '
@@ -873,8 +1008,11 @@ class ReaderJitterProbe {
     _viewMoves = 0;
     _worstViewMove = 0;
     _flushPixels(reason);
+    _flushFrames(reason);
     _frames = 0;
     _events = 0;
+    _extentChanges = 0;
+    _worstExtentChange = 0;
     _geom = 0;
     _inRow = 0;
     _size = 0;
@@ -945,4 +1083,165 @@ class ProbeRepaintBoundary extends SingleChildRenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) =>
       _ProbeRepaintBoundary();
+}
+
+/// Per-frame motion trace: the scroll offset itself, one sample per frame.
+///
+/// The probe above answers "is the picture in the right place". It cannot
+/// answer "did it get there smoothly", because it samples *results*: a picture
+/// that is always correctly placed but arrives as 0 / 3x / 0 / 3x throws no
+/// geometry event at all, and that is exactly what a burst of batched pointer
+/// samples looks like. So this trace samples the other sequence — the one the
+/// eye integrates.
+///
+/// Cheap enough to leave on in a release build: one subtraction and two array
+/// writes per frame, plus a handful of log lines when a drag ends. It walks no
+/// render objects, so unlike [ReaderJitterProbe] it does not perturb the frames
+/// it measures. `motion=off` in `jitter_flags.txt` disables it.
+class ReaderMotionTrace {
+  ReaderMotionTrace._();
+
+  static final ReaderMotionTrace instance = ReaderMotionTrace._();
+
+  static const int _capacity = 4000;
+
+  final Float64List _dt = Float64List(_capacity);
+  final Float64List _d = Float64List(_capacity);
+
+  /// Wall-clock time of each sample, so a frame reported here can be lined up
+  /// with the `ReaderKind` lines a page writes when its texture lands. That
+  /// comparison is the whole point of this trace: a burst that coincides with
+  /// a page swapping preview for texture is a *content* jump, one that does
+  /// not is a *timing* jump, and the fix is completely different.
+  final Float64List _t = Float64List(_capacity);
+  int _n = 0;
+  Duration? _stamp;
+  double? _pixels;
+
+  /// Consecutive frames with no movement, used to decide a burst is over.
+  int _still = 0;
+
+  bool get _enabled => ReaderJitterProbe.flag('motion', fallback: true);
+
+  void reset() {
+    _n = 0;
+    _stamp = null;
+    _pixels = null;
+    _still = 0;
+  }
+
+  /// Feed one frame. Call from a persistent frame callback, after layout.
+  void onFrame(Duration stamp, double pixels) {
+    if (!_enabled) return;
+    final lastStamp = _stamp;
+    final lastPixels = _pixels;
+    _stamp = stamp;
+    _pixels = pixels;
+    if (lastStamp == null || lastPixels == null) return;
+    final dt = (stamp - lastStamp).inMicroseconds / 1000000.0;
+    if (dt <= 0) return;
+    if (dt > 0.05) {
+      // The chain was idle — no frames were produced at all — or the app was
+      // backgrounded. That gap is not a sample, and reading it as one frame of
+      // very slow movement would corrupt every average. Report the burst that
+      // ended before it and start over from here, with the stamp already
+      // advanced so the first real frame of the next drag is measured.
+      _report();
+      _n = 0;
+      _still = 0;
+      return;
+    }
+    if (_n < _capacity) {
+      _dt[_n] = dt;
+      _d[_n] = pixels - lastPixels;
+      _t[_n] = DateTime.now().millisecondsSinceEpoch.toDouble();
+      _n++;
+    }
+    if ((pixels - lastPixels).abs() < 0.01) {
+      // ~0.14 s of stillness at 144 Hz while frames are still being produced:
+      // the gesture is over, so this drag's numbers are complete.
+      if (++_still >= 20) {
+        _report();
+        reset();
+      }
+    } else {
+      _still = 0;
+    }
+  }
+
+  double _meanDt(int n) {
+    var s = 0.0;
+    for (var i = 0; i < n; i++) {
+      s += _dt[i];
+    }
+    return s / n;
+  }
+
+  void _report() {
+    final n = _n;
+    _n = 0;
+    if (n < 8) return;
+    var absSum = 0.0;
+    var maxDt = 0.0;
+    for (var i = 0; i < n; i++) {
+      absSum += _d[i].abs();
+      if (_dt[i] > maxDt) maxDt = _dt[i];
+    }
+    final meanAbs = absSum / n;
+    // A reader sitting still, or a single stray pixel: nothing to judge.
+    if (meanAbs < 0.05) return;
+
+    var still = 0;
+    var bursts = 0;
+    var longGaps = 0;
+    for (var i = 0; i < n; i++) {
+      if (_d[i].abs() < 0.05) still++;
+      if (_d[i].abs() > meanAbs * 2.5) bursts++;
+      if (_dt[i] > 0.012) longGaps++;
+    }
+
+    // Velocity per frame, and the break in it from the frame before.
+    final v = Float64List(n);
+    final dv = Float64List(n);
+    var prev = 0.0;
+    for (var i = 0; i < n; i++) {
+      v[i] = _d[i] / _dt[i];
+      dv[i] = v[i] - prev;
+      prev = v[i];
+    }
+
+    Log.info(
+      'ReaderMotion',
+      'frames=$n meanAbsD=${meanAbs.toStringAsFixed(2)} '
+          'dtAvg=${(_meanDt(n) * 1000).toStringAsFixed(2)}ms '
+          'dtMax=${(maxDt * 1000).toStringAsFixed(1)}ms '
+          'still=$still longGaps=$longGaps bursts=$bursts',
+    );
+
+    // The four worst velocity breaks, each with the two frames either side, so
+    // a burst is visible as a shape rather than a single number.
+    final worst = <int>[];
+    for (var i = 2; i < n - 2; i++) {
+      if (worst.length < 4) {
+        worst.add(i);
+        worst.sort((a, b) => dv[b].abs().compareTo(dv[a].abs()));
+      } else if (dv[i].abs() > dv[worst.last].abs()) {
+        worst[worst.length - 1] = i;
+        worst.sort((a, b) => dv[b].abs().compareTo(dv[a].abs()));
+      }
+    }
+    for (final i in worst) {
+      final seq = StringBuffer();
+      for (var k = i - 2; k <= i + 2; k++) {
+        seq.write(
+          '[dt=${(_dt[k] * 1000).toStringAsFixed(1)}'
+          ' d=${_d[k].toStringAsFixed(1)}]',
+        );
+      }
+      Log.info(
+        'ReaderMotion',
+        'break i=$i t=${_t[i].toInt()} dv=${dv[i].toStringAsFixed(0)}px/s $seq',
+      );
+    }
+  }
 }

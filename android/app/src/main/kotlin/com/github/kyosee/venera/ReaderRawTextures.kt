@@ -430,6 +430,20 @@ class ReaderRawTextures(private val renderer: TextureRegistry) {
 
     companion object {
         private const val TAG = "ReaderRawTexture"
-        private const val POOL_SIZE = 4
+
+        /**
+         * Five slots, not four.
+         *
+         * The reader protects every page whose box is on screen (three at
+         * 1840x2944 with ~2900 px tall pages) plus the page about to come in.
+         * With four slots that leaves the protection set one member too big,
+         * and `acquireSlot` then has to recycle a slot under a page the user is
+         * *looking at*: the page drops to its 900 px preview and re-renders
+         * ~100 ms later. Measured on device (2026-11-23 log): one page lost
+         * its texture 8 times in a single drag, and 9 of 24 page entries were
+         * blurry or blank on the frame they appeared. One spare slot is what
+         * keeps the page under the finger sharp.
+         */
+        private const val POOL_SIZE = 6
     }
 }

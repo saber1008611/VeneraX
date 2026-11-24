@@ -192,6 +192,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
   int _lastRawProtectChapter = -1;
   int _lastRawProtectPage = -1;
 
+  /// Viewport range the current protection set was built for, so the set is
+  /// recomputed when a page edge crosses the viewport even though the
+  /// reading-line page has not changed.
+  int _lastRawProtectFirst = -1;
+  int _lastRawProtectLast = -1;
+
   /// Inclusive range of entry indices whose boxes intersect the viewport.
   ///
   /// Null when no render box is available yet. Used to pin native page textures
@@ -229,40 +235,83 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return (first, last);
   }
 
+  /// +1 while the strip is moving towards later pages, -1 towards earlier.
+  ///
+  /// Read only by the texture prefetch below, so it deliberately survives a
+  /// missed sample: it is the direction of the last movement larger than half
+  /// a logical pixel, not of the last frame.
+  int _scrollDirection = 0;
+
+  int _lastRawProtectDirection = 0;
+
   void _protectRawTexturesAround(_ContinuousReaderEntry entry) {
     if (!_kUseRawPageTextures || !App.isAndroid) return;
+    final base = _indexOfEntry(entry.chapter, entry.page);
+    if (base < 0) return;
+    // Every page whose box is actually on screen, plus the pages the finger is
+    // heading towards.
+    //
+    // The set has to follow the *viewport*, not only the reading line. A slow
+    // drag can keep the same reading-line page for a hundred frames while the
+    // next page's top edge slides in; recomputing only on a page change left
+    // that page unprotected for the whole entrance, so the one free slot was
+    // handed to a prefetch further out and recycled right back. On device
+    // (2026-11-23 log) that showed up as 9 of 24 page entries appearing as the
+    // 900 px preview or a spinner before snapping to their texture, and as one
+    // page losing its texture 8 times inside a single drag. Each of those is a
+    // visible change of the picture at the seam — exactly where the eye is.
+    final visible = _visibleEntryRange();
+    final visibleFirst = visible?.$1 ?? -1;
+    final visibleLast = visible?.$2 ?? -1;
+    final direction = _scrollDirection;
     if (_lastRawProtectChapter == entry.chapter &&
-        _lastRawProtectPage == entry.page) {
+        _lastRawProtectPage == entry.page &&
+        _lastRawProtectFirst == visibleFirst &&
+        _lastRawProtectLast == visibleLast &&
+        _lastRawProtectDirection == direction) {
       return;
     }
     _lastRawProtectChapter = entry.chapter;
     _lastRawProtectPage = entry.page;
-    final base = _indexOfEntry(entry.chapter, entry.page);
-    if (base < 0) return;
-    // Protect every page whose box is actually on screen, not just the reading
-    // line's neighbours.
-    //
-    // The pool holds four slots, so protecting three keys left exactly one free
-    // for the page the sliver builds ahead — and as soon as that one was taken,
-    // the native side had to recycle a slot under a page that was being
-    // *looked at*. The visible page then lost its texture, fell back to the
-    // low-resolution preview and re-acquired a texture a few frames later. Those
-    // rebinds are the texture -> preview -> texture churn in the probe, and each
-    // one changes how the page fills its box (a texture stretches to the box, a
-    // preview letterboxes inside it): a visible 1-2 px jump right where the
-    // seam between two pages is on screen.
-    final visible = _visibleEntryRange();
-    final from = visible == null ? base - 1 : math.min(visible.$1, base - 1);
-    final to = visible == null ? base + 1 : math.max(visible.$2, base + 1);
+    _lastRawProtectFirst = visibleFirst;
+    _lastRawProtectLast = visibleLast;
+    _lastRawProtectDirection = direction;
+
+    final ahead = direction >= 0 ? 1 : -1;
+    final candidates = <int>{
+      if (visible != null)
+        for (var i = visible.$1; i <= visible.$2; i++) i,
+      base,
+      for (var k = 1; k <= 3; k++) base + ahead * k,
+      base - ahead,
+    }.where((i) => i >= 0 && i < _entries.length).toList()
+      ..sort((a, b) {
+        final onScreenA = visible != null && a >= visible.$1 && a <= visible.$2;
+        final onScreenB = visible != null && b >= visible.$1 && b <= visible.$2;
+        if (onScreenA != onScreenB) return onScreenA ? -1 : 1;
+        // Ahead of the reading line outranks behind it. This is the whole
+        // fix for "the page jitters as it enters": measured on device
+        // 2026-11-24, every `preview -> texture` swap happened while the page
+        // was already on screen, because only the four *protected* pages were
+        // ever allowed to start a texture and the two slots the pool keeps
+        // free were used by nobody. A page that has its texture uploaded
+        // before its top edge arrives never shows the swap at all.
+        final aheadA = (a - base) * ahead;
+        final aheadB = (b - base) * ahead;
+        if ((aheadA >= 0) != (aheadB >= 0)) return aheadA >= 0 ? -1 : 1;
+        return aheadA.abs().compareTo(aheadB.abs());
+      });
+
+    // Two slots stay unprotected so the native pool always has somewhere to
+    // build the page that is about to appear; the same two are what the
+    // prefetch above is allowed to occupy, since a wanted page may be recycled
+    // at any time while a protected one may not.
+    final protectLimit = ReaderRawTexturePool.poolSizeLimit - 2;
+    final wantLimit = ReaderRawTexturePool.poolSizeLimit;
     final keys = <String>{};
-    // Order matters: the pages nearest the reading line are protected first,
-    // so when the set has to be trimmed it is the far edges that lose.
-    final order = <int>[];
-    for (var i = math.max(0, from); i <= math.min(to, _entries.length - 1); i++) {
-      order.add(i);
-    }
-    order.sort((a, b) => (a - base).abs().compareTo((b - base).abs()));
-    for (final i in order) {
+    final wanted = <String>{};
+    for (final i in candidates) {
+      if (wanted.length >= wantLimit) break;
       final candidate = _entries[i];
       if (!candidate.isImage || candidate.imageKey == null) continue;
       final provider = _createImageProviderFromKey(
@@ -272,21 +321,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
         chapter: candidate.chapter,
         preferRaw: true,
       );
-      final pageKey = candidate.imageKey!;
-      if (!_canUseRawPageTexture(provider, pageKey)) continue;
-      // The native pool recycles only a slot that is *not* protected. A set
-      // that fills every slot therefore leaves the pool nothing to build the
-      // page the sliver is about to show: `render` answers `busy`, the visible
-      // page falls back to the bitmap path, and a few frames later it grabs a
-      // slot again. That is a visible re-render of a page under the finger, and
-      // measured on device it was 29 native renders of one page in five
-      // minutes. Keeping one slot free is what makes the prefetch possible;
-      // the page it builds is the one entering the viewport, so protecting it
-      // in advance is worth more than protecting a page at the far edge.
-      if (keys.length >= ReaderRawTexturePool.poolSizeLimit - 1) break;
-      keys.add(provider.key);
+      if (!_canUseRawPageTexture(provider, candidate.imageKey!)) continue;
+      wanted.add(provider.key);
+      if (keys.length < protectLimit) keys.add(provider.key);
     }
     ReaderRawTexturePool.instance.setProtectedKeys(keys);
+    ReaderRawTexturePool.instance.setWantedKeys(wanted);
   }
 
   /// Reader-wide "图片缩放" factor from the slider of the same key (a
@@ -560,6 +600,36 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _rebuildEntries();
     ComicImage.layoutOutlier.addListener(_onLayoutOutlier);
     _scrollController.addListener(onScroll);
+    // Pointer-event resampling must stay OFF.
+    //
+    // `GestureBinding.resamplingEnabled` reads like a smoothness switch, and an
+    // earlier build turned it on to test exactly that. On this device it is the
+    // opposite. The resampler picks its sample time as
+    // `frameTime + samplingOffset` with `samplingOffset` hardcoded to -38 ms,
+    // and it dispatches from its own 16.67 ms timer rather than from the frame
+    // loop. On a 144 Hz panel (frame = 6.94 ms) the scroll offset therefore
+    // advances at a time unrelated to the frame that will read it: some frames
+    // get the previous offset, the next one applies two samples' worth. Every
+    // one of those frames draws the picture at the wrong place for one frame.
+    //
+    // Measured with the same finger motion on the same page, same APK, only
+    // this flag flipped (layout-vs-offset residual probe):
+    //   resampling on  -> 948 of 4602 frames, worst 77.9 px
+    //   resampling off -> 0 of 6881 frames
+    // The platform default is already false; this pins it so no later A/B can
+    // silently switch it back on.
+    if (WidgetsBinding.instance.resamplingEnabled) {
+      WidgetsBinding.instance.resamplingEnabled = false;
+      Log.info('ReaderJitter', 'pointerResampling forced off');
+    }
+    // Sample the scroll offset once per rendered frame.
+    //
+    // This is not the geometry probe: it walks nothing, so it cannot perturb
+    // the frames it measures, and it answers the one question the geometry
+    // probe structurally cannot — whether the offset *arrived evenly*. A strip
+    // that is always correctly placed but advances 0 / 3x / 0 / 3x throws no
+    // geometry event at all, yet it is exactly what a finger sees as jitter.
+    _scheduleMotionTrace();
     // Warm up around the anchor once the first frame is laid out.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
@@ -613,6 +683,31 @@ class _ContinuousModeState extends State<_ContinuousMode>
     );
     super.dispose();
   }
+
+  /// One offset sample per rendered frame, for [ReaderMotionTrace].
+  ///
+  /// Chained through [SchedulerBinding.addPostFrameCallback] instead of a
+  /// persistent callback: the scheduler has no way to *remove* a persistent
+  /// one, so it would keep the whole reader state (and every decoded page it
+  /// holds) alive for the rest of the process. This chain stops itself once
+  /// the state is unmounted, and it never asks for a frame of its own — a
+  /// still reader produces no samples, which is the point.
+  void _traceMotion(Duration stamp) {
+    _motionTraceScheduled = false;
+    if (!mounted) return;
+    final controller = _scrollController;
+    if (!controller.hasClients) return;
+    ReaderMotionTrace.instance.onFrame(stamp, controller.position.pixels);
+    _scheduleMotionTrace();
+  }
+
+  void _scheduleMotionTrace() {
+    if (_motionTraceScheduled || !mounted) return;
+    _motionTraceScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback(_traceMotion);
+  }
+
+  bool _motionTraceScheduled = false;
 
   void _increaseFingers() {
     fingers++;
@@ -971,6 +1066,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
           AcnetUpscaler.noteScrollVelocity((pixels - lastPixels) / dt);
         }
       }
+      // Direction, for the prefetch bias in [_protectRawTexturesAround].
+      // Half a logical pixel is the threshold: below it the sample is noise,
+      // and flipping the prefetch side on noise would thrash the pool.
+      final delta = lastPixels == null ? 0.0 : pixels - lastPixels;
+      if (delta.abs() > 0.5) {
+        final forward = delta > 0 ? 1 : -1;
+        _scrollDirection = _reverse ? -forward : forward;
+      }
     }
     AcnetUpscaler.notifyScrollActivity();
     // Swipe-past-edge to change chapter only applies in non-seamless mode.
@@ -1055,6 +1158,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Scroll movement since the previous jitter sample, in logical pixels.
   double _jitterScrollDelta = 0;
   double? _jitterLastPixels;
+  Duration? _jitterLastFrameTs;
 
   void _trackJitterScrollDelta() {
     if (!_scrollController.hasClients) return;
@@ -1062,6 +1166,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final last = _jitterLastPixels;
     _jitterLastPixels = pixels;
     _jitterScrollDelta = last == null ? 0 : pixels - last;
+    if (ReaderJitterProbe.enabled) {
+      // Both sides of the same frame: the interval the compositor actually
+      // produced and the distance the strip actually advanced. Whether the
+      // scroll *steps* can only be decided from these two together — a pixel
+      // delta alone means nothing without the time it took.
+      final now = WidgetsBinding.instance.currentFrameTimeStamp;
+      final dt = _jitterLastFrameTs == null
+          ? 0.0
+          : (now - _jitterLastFrameTs!).inMicroseconds / 1000.0;
+      _jitterLastFrameTs = now;
+      ReaderJitterProbe.instance.noteFrame(dt, _jitterScrollDelta, pixels);
+    }
   }
 
   /// Distance from the viewport's leading edge to the line the current page is
@@ -1464,6 +1580,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// phase, and snapping it would make the pan feel notched.
   bool get _snapScrollToPixel =>
       !isImageZoomed && ReaderJitterProbe.flag('snap');
+
+  /// Whether drag deltas are spread evenly over frames instead of being applied
+  /// in whatever bursts the platform delivers them.
+  ///
+  /// On by default; `even=off` in `jitter_flags.txt` restores the raw behaviour
+  /// for A/B measurement. Off while zoomed in, for the same reason snapping is:
+  /// the drag is panning a zoomed picture, not scrolling a strip, and holding
+  /// deltas back would only add lag to a pan the finger expects to follow it
+  /// exactly.
+  bool get _redistributeDeltas =>
+      !isImageZoomed && ReaderJitterProbe.flag('even');
 
   @override
   void syncAutoScroll() {
@@ -2706,6 +2833,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
       color: reader.readerBackgroundColor,
       child: CustomScrollView(
         controller: _scrollController,
+        // Left uncut so [_SmoothScrollShift] can translate the strip by a few
+        // pixels without exposing the background. The clip still happens, one
+        // layer up, at the viewport's own bounds — what is outside the viewport
+        // is already inside `cacheExtent` and painted anyway, so not cutting
+        // here costs nothing and buys the translation below.
+        clipBehavior: Clip.none,
         center: _centerKey,
         scrollDirection: _axis,
         reverse: _reverse,
@@ -3031,7 +3164,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// it entirely and the strip is painted straight. That is the A/B for whether
   /// this layer is involved.
   Widget _photoViewHost(Widget child, double width, double height) {
-    final host = SizedBox(width: width, height: height, child: child);
+    final host = SizedBox(
+      width: width,
+      height: height,
+      child: _SmoothScrollShift(
+        controller: _scrollController,
+        axis: _axis,
+        child: child,
+      ),
+    );
     if (!ReaderJitterProbe.flag('zoom', fallback: true)) {
       return ColoredBox(color: reader.readerBackgroundColor, child: host);
     }
@@ -3889,6 +4030,7 @@ class _PixelSnappedScrollController extends ScrollController {
       debugLabel: debugLabel,
       devicePixelRatio: () => _owner._devicePixelRatio,
       enabled: () => _owner._snapScrollToPixel,
+      redistribute: () => _owner._redistributeDeltas,
     );
   }
 }
@@ -3903,23 +4045,249 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     super.debugLabel,
     required this._devicePixelRatio,
     required this._enabled,
+    required this._redistribute,
   });
 
   final double Function() _devicePixelRatio;
   final bool Function() _enabled;
+  final bool Function() _redistribute;
+
+  /// Records every change of the scrollable's content size.
+  ///
+  /// A page entering the viewport is when a sliver may swap an estimated row
+  /// height for a real one; that changes the content extent, and the position
+  /// is then corrected to keep the view still. If the correction is imperfect
+  /// the picture jumps — and this is the only place that jump is visible as a
+  /// number, because the position probe runs after it has already happened.
+  @override
+  bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
+    final had = hasContentDimensions;
+    final oldMin = had ? this.minScrollExtent : 0.0;
+    final oldMax = had ? this.maxScrollExtent : 0.0;
+    final oldPixels = pixels;
+    final ok = super.applyContentDimensions(minScrollExtent, maxScrollExtent);
+    if (had && ReaderJitterProbe.enabled) {
+      final dMin = this.minScrollExtent - oldMin;
+      final dMax = this.maxScrollExtent - oldMax;
+      if (dMin.abs() > 0.01 || dMax.abs() > 0.01) {
+        ReaderJitterProbe.instance.noteExtent(
+          dMin: dMin,
+          dMax: dMax,
+          pixelsBefore: oldPixels,
+          pixelsAfter: pixels,
+          tag:
+              'min=${minScrollExtent.toStringAsFixed(1)}'
+              ',max=${maxScrollExtent.toStringAsFixed(1)}',
+        );
+      }
+    }
+    return ok;
+  }
+
+  /// Whether a drag or a fling is moving the strip right now.
+  ///
+  /// [setPixels] reads it to decide between the two conflicting requirements
+  /// described in [_settleOnPixelGrid]: exact fractional motion while the
+  /// finger is on the glass, device-pixel alignment once it is not.
+  bool _moving = false;
+
+  @override
+  void beginActivity(ScrollActivity? newActivity) {
+    _moving = newActivity != null && newActivity is! IdleScrollActivity;
+    super.beginActivity(newActivity);
+  }
+
+  @override
+  void goIdle() {
+    _moving = false;
+    super.goIdle();
+    _settleOnPixelGrid();
+  }
 
   @override
   double setPixels(double newPixels) {
     if (!_enabled()) return super.setPixels(newPixels);
+    // In motion the offset is passed through untouched. Rounding it here is
+    // what every 4.31.x build did, and it is the one thing in this file that
+    // changes *when* the picture moves rather than *where* it ends up — which
+    // is exactly why every geometry probe read zero while the picture still
+    // looked like it was shivering.
+    //
+    // At 144 Hz a slow drag covers ~0.3 logical px per frame = 0.7 physical px.
+    // Rounding that to the grid turns it into 0 / 1 / 0 / 1 physical px: motion
+    // that is correct in total but arrives as a one-pixel buzz at the refresh
+    // rate. It is invisible on a soft gradient and glaring on the one edge the
+    // reader always has on screen — the full-width, high-contrast seam between
+    // two pages, which is precisely what is "entering and leaving the
+    // viewport" when the complaint is about the next/previous page.
+    //
+    // `snapMoving=on` in `jitter_flags.txt` restores the old behaviour for A/B.
+    if (_moving && !ReaderJitterProbe.flag('snapMoving', fallback: false)) {
+      return super.setPixels(newPixels);
+    }
     final dpr = _devicePixelRatio();
     if (!dpr.isFinite || dpr <= 0) return super.setPixels(newPixels);
-    final physical = newPixels * dpr;
+    return super.setPixels(_onGrid(newPixels, dpr));
+  }
+
+  /// [value] with its sub-pixel phase removed.
+  ///
+  /// Deliberately unbounded: this list is two-way (`center` is anchored with a
+  /// negative min extent), so clamping here would pin the strip at the pivot.
+  double _onGrid(double value, double dpr) {
+    final physical = value * dpr;
     final snapped = physical.roundToDouble();
-    // Already on the grid, or the move is too small to be worth touching (a
-    // sub-pixel fling tail would otherwise be frozen entirely).
-    if ((physical - snapped).abs() < 1e-6) return super.setPixels(newPixels);
-    if ((snapped - physical).abs() < 0.05) return super.setPixels(newPixels);
-    return super.setPixels(snapped / dpr);
+    // A sub-pixel fling tail would otherwise be frozen on the grid entirely.
+    if ((snapped - physical).abs() < 0.05) return value;
+    return snapped / dpr;
+  }
+
+  /// Puts the resting offset on the device pixel grid.
+  ///
+  /// This is where alignment belongs. At rest it makes the whole strip share
+  /// one sub-pixel phase, so every page seam is rasterised on whole device
+  /// pixels and does not shimmer the next time it scrolls into view — the
+  /// original reason the rounding exists. It costs at most half a device pixel
+  /// (0.2 logical px here), applied once, after the picture has stopped.
+  void _settleOnPixelGrid() {
+    if (!_enabled() || !hasPixels || !hasContentDimensions) return;
+    final dpr = _devicePixelRatio();
+    if (!dpr.isFinite || dpr <= 0) return;
+    final physical = pixels * dpr;
+    final snapped = physical.roundToDouble();
+    // Only the rounding itself. A larger difference means a correction that is
+    // not this one, and moving the strip for it here would be a visible jump.
+    if ((snapped - physical).abs() < 1e-6) return;
+    if ((snapped - physical).abs() > 0.5 + 1e-6) return;
+    final target = (snapped / dpr).clamp(minScrollExtent, maxScrollExtent);
+    if ((target - pixels).abs() < 1e-6) return;
+    correctPixels(target);
+  }
+
+  // ----- Even-time redistribution of drag deltas -----
+  //
+  // Measured on the tablet with a real finger (2026-11-24, 391 frames over
+  // 2.86 s): 12 frames had `d == 0`, and every one of them was followed by a
+  // frame whose `dt` was 2-3 vsync periods and whose `d` was 2-3x the running
+  // average. The worst pair was `d = 0` then `d = -39.1` logical px in 20.8 ms
+  // — 91 physical px, about 6 mm, in a single frame.
+  //
+  // That was *not* a rendering stall: build p50 1 ms, raster p50 2 ms, janky 0,
+  // lateRaster 0, p99 6-10 ms against a 6.94 ms budget. It was also not tied to
+  // a page entering the viewport — only 2 of 11 such frames were within 50 ms
+  // of an `ENTER`. The offset was always *correct*: geometry probes, the
+  // in-row check, the content check and the pixel-band alignment all read zero.
+  // The movement simply *arrived in bursts*, because Android delivers pointer
+  // samples in batches that do not line up with a 144 Hz vsync, and a frame
+  // that happens to receive none sits still while the next one receives three.
+  //
+  // Since the total is right and only the distribution is wrong, the fix cannot
+  // live in the painting layer (translating the picture re-introduces the
+  // sub-pixel resampling that `setPixels` above exists to avoid, and rounding
+  // that translation to whole pixels flips it between 0 and 1 px every frame).
+  // It has to happen here: hold the received delta, walk towards it with a
+  // smoothed velocity, and let the remainder settle over the following frames.
+  // Nothing is ever skipped and nothing is ever added — the sum applied equals
+  // the sum received.
+  double _carry = 0;
+  Duration? _lastStep;
+  bool _pumping = false;
+  bool _disposed = false;
+
+  /// Portion of the held-back displacement applied each frame.
+  ///
+  /// The steady state is `carry == d / _gain`, so each frame applies exactly
+  /// `d` — the distance the finger actually covered — no matter how many
+  /// samples arrived. That is the whole point: on a frame that received no
+  /// sample at all, `carry` still holds `d / _gain`, so `step` is `d` and the
+  /// picture keeps moving at the average speed instead of stopping. A burst
+  /// frame that received three samples raises `carry` to `d/_gain + 3d` and
+  /// only applies `d + 1.2d`, so the surplus lands over the next few frames.
+  ///
+  /// 0.4 costs about two and a half frames (~17 ms at 144 Hz) of following
+  /// distance. Smaller values smooth more but feel laggier; this is the point
+  /// where the measured 0 / 3x step is gone while the drag still reads as
+  /// direct.
+  static const double _gain = 0.4;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _carry = 0;
+    super.dispose();
+  }
+
+  @override
+  void applyUserOffset(double delta) {
+    if (!_redistribute()) {
+      // A frame callback may already be queued from while it was on; let it
+      // land before handing the raw delta through, so the sum stays exact.
+      if (_carry != 0) _flushCarry();
+      super.applyUserOffset(delta);
+      return;
+    }
+    _carry += delta;
+    _pump();
+  }
+
+  void _pump() {
+    if (_pumping) return;
+    _pumping = true;
+    SchedulerBinding.instance.scheduleFrameCallback(_onStep);
+    // The callback above runs on the next vsync, but only if one is scheduled.
+    // While a drag is in progress the scrollable schedules frames anyway; the
+    // explicit request is what keeps the last few remaining pixels from
+    // waiting for an unrelated repaint.
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  void _onStep(Duration stamp) {
+    _pumping = false;
+    if (_disposed || !hasPixels) return;
+    final last = _lastStep;
+    _lastStep = stamp;
+    final dt = last == null ? 0.0 : (stamp - last).inMicroseconds / 1000000.0;
+    if (dt <= 0 || dt > 0.05) {
+      // First frame of a drag, or a genuine stall: hand everything over at once
+      // rather than pretending to smooth a gap the finger did not make.
+      _flushCarry();
+      return;
+    }
+    // Converged: land the remainder exactly once, so the offset ends on the
+    // real total instead of approaching it asymptotically and leaving the strip
+    // on a fractional pixel.
+    if (_carry.abs() <= 0.01) {
+      _flushCarry();
+      return;
+    }
+    final step = _carry * _gain;
+    final before = pixels;
+    super.applyUserOffset(step);
+    // At an edge the physics clamps the offset, so the carry would never drain
+    // and this loop would spin forever. Drop it there.
+    if (pixels == before) {
+      _flushCarry(discard: true);
+      return;
+    }
+    _carry -= step;
+    _pump();
+  }
+
+  void _flushCarry({bool discard = false}) {
+    final rest = _carry;
+    _carry = 0;
+    _lastStep = null;
+    if (discard || rest == 0) return;
+    super.applyUserOffset(rest);
+  }
+
+  @override
+  void goBallistic(double velocity) {
+    // The finger is up. Anything still held back has to land before the fling
+    // is created from the current offset, or the picture would jump by exactly
+    // that remainder the moment the fling takes over.
+    if (_redistribute() && _carry != 0) _flushCarry();
+    super.goBallistic(velocity);
   }
 }
 
@@ -4257,5 +4625,211 @@ class _PageUpgradeWatcherState extends State<_PageUpgradeWatcher> {
   @override
   Widget build(BuildContext context) {
     return widget.builder();
+  }
+}
+
+/// Removes the per-frame step in the scroll position.
+///
+/// Flutter applies every pointer event that arrived since the last vsync in
+/// one go, so how far the offset advances in a frame depends on how many
+/// events happened to land inside it. On this 144 Hz panel the touch
+/// controller reports at about 120 Hz, so one frame consumes a single event
+/// and the next consumes two: the offset advances 6 px, then 13 px, then 6 px
+/// again. Every frame is drawn in exactly the right place — which is why every
+/// geometry probe here reads zero — but the *speed* alternates by a factor of
+/// two, and the eye reads that as the picture being shoved forward and then
+/// dragging. Measured from a finger drag: `dP50=6.45 dP90=12.47 dMax=20.22`,
+/// exactly 1x/2x/3x of one event's travel, with `dtP50` steady at 6.94 ms.
+///
+/// Flutter's own `GestureBinding.resamplingEnabled` exists for this and cannot
+/// be used: its sample clock is hard-coded to 16667 µs, so it resamples onto a
+/// 60 Hz grid that a 144 Hz display never lands on. Switching it on measured
+/// 948 frames where the picture trailed the offset, up from zero.
+///
+/// So this integrates a smoothed velocity against real frame time and paints
+/// the difference between that and what the scroll view produced. The strip is
+/// built with `Clip.none` and this clips at the viewport instead, so a few
+/// pixels of translation reveal the background the reader already paints —
+/// layout, extents and hit testing are untouched.
+class _SmoothScrollShift extends StatefulWidget {
+  const _SmoothScrollShift({
+    required this.controller,
+    required this.axis,
+    required this.child,
+  });
+
+  final ScrollController controller;
+  final Axis axis;
+  final Widget child;
+
+  @override
+  State<_SmoothScrollShift> createState() => _SmoothScrollShiftState();
+}
+
+class _SmoothScrollShiftState extends State<_SmoothScrollShift>
+    with SingleTickerProviderStateMixin {
+  /// Portion of the instantaneous velocity taken per frame. Large enough to
+  /// follow a flick's ramp, small enough that a single step does not pass
+  /// straight through.
+  static const double _velocityGain = 0.35;
+
+  /// Portion of the leftover position error removed per frame.
+  ///
+  /// This is what stops the integral drifting once the velocity settles. It is
+  /// deliberately small — a large value re-introduces the step it hides.
+  static const double _positionGain = 0.12;
+
+  /// Anything further than this in one frame is a jump (chapter change,
+  /// tap-to-turn, edge snap), not a drag, and is followed exactly.
+  static const double _maxJump = 200;
+
+  /// Hard limit on the translation, in logical pixels. One fast frame moves
+  /// ~30 px; the clamp only matters if the smoother is ever fed a stall.
+  static const double _maxShift = 32;
+
+  final ValueNotifier<double> _shift = ValueNotifier<double>(0);
+  late final Ticker _ticker;
+  double? _lastPixels;
+  double _smooth = 0;
+  double _velocity = 0;
+    Duration _lastStamp = Duration.zero;
+    int _idleFrames = 0;
+    double _dpr = 1.0;
+
+    @override
+    void didChangeDependencies() {
+      super.didChangeDependencies();
+      // Read once per dependency change: [MediaQuery] inherited lookups are only
+      // legal during build or here, and the ticker needs it every frame.
+      _dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+    }
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick)..start();
+    // A ticker left running while the reader is still would keep the engine
+    // rendering at the display rate for the whole session.
+    _ticker.muted = true;
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _shift.dispose();
+    super.dispose();
+  }
+
+  void _wake() {
+    _idleFrames = 0;
+    if (!_ticker.muted) return;
+    _lastPixels = null;
+    _lastStamp = Duration.zero;
+    _velocity = 0;
+    _ticker.muted = false;
+  }
+
+  void _reset(double pixels) {
+    _smooth = pixels;
+    _velocity = 0;
+    if (_shift.value != 0) _shift.value = 0;
+  }
+
+  void _onTick(Duration stamp) {
+    if (!mounted) return;
+    final controller = widget.controller;
+    if (!controller.hasClients) return;
+    final actual = controller.position.pixels;
+    final previous = _lastPixels;
+    final dt = _lastStamp == Duration.zero
+        ? 0.0
+        : (stamp - _lastStamp).inMicroseconds / 1000000.0;
+    _lastStamp = stamp;
+    _lastPixels = actual;
+    if (previous == null || dt <= 0 || dt > 0.05) {
+      _reset(actual);
+      return;
+    }
+    final delta = actual - previous;
+    if (delta.abs() > _maxJump) {
+      _reset(actual);
+      return;
+    }
+    _velocity += (delta / dt - _velocity) * _velocityGain;
+    _smooth += _velocity * dt + (actual - _smooth) * _positionGain;
+      var shift = _smooth - actual;
+      // Land the translation on a whole physical pixel.
+      //
+      // A fractional translation resamples the entire strip, and that
+      // resampling is exactly what [_PixelSnappedScrollPosition] and
+      // [ComicImage.snapToPhysicalPixels] exist to avoid: at a page seam it
+      // makes the boundary shimmer. Rounding here costs at most half a physical
+      // pixel of smoothing granularity, which is an order of magnitude finer
+      // than the step being removed.
+      final dpr = _dpr;
+      if (shift.abs() < 0.5 / dpr) {
+        shift = 0;
+      } else {
+        shift = (shift * dpr).roundToDouble() / dpr;
+        if (shift > _maxShift) {
+          shift = _maxShift;
+        } else if (shift < -_maxShift) {
+          shift = -_maxShift;
+        }
+      }
+    if ((shift - _shift.value).abs() > 0.01) _shift.value = shift;
+    // Stop painting once the picture and the offset agree again. The next
+    // scroll notification wakes it back up.
+    if (shift == 0 && _velocity.abs() < 2) {
+      if (++_idleFrames > 12) {
+        _ticker.muted = true;
+        _idleFrames = 0;
+      }
+    } else {
+      _idleFrames = 0;
+    }
+  }
+
+  bool _onNotification(ScrollNotification notification) {
+    if (notification is ScrollStartNotification ||
+        notification is ScrollUpdateNotification ||
+        notification is ScrollEndNotification ||
+        notification is OverscrollNotification) {
+      _wake();
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Off by default.
+    //
+    // The smoother integrates velocity and then rounds the leftover translation
+    // to a whole physical pixel. With a 144 Hz panel and 6-13 px per frame the
+    // leftover is always smaller than one pixel, so the rounded value flips
+    // between 0 and ±1 px every frame: it replaced a 6 px step with a 1-pixel
+    // buzz at the frame rate, which is worse than what it was meant to hide.
+    // Kept behind `smooth=on` so the idea can be measured again with a
+    // sub-pixel-preserving compositing path, but it must not ship on.
+    if (!ReaderJitterProbe.flag('smooth', fallback: false)) {
+      return widget.child;
+    }
+    final vertical = widget.axis == Axis.vertical;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onNotification,
+      child: ClipRect(
+        child: ValueListenableBuilder<double>(
+          valueListenable: _shift,
+          builder: (context, shift, child) {
+            if (shift == 0) return child!;
+            return Transform.translate(
+              offset: vertical ? Offset(0, shift) : Offset(shift, 0),
+              child: child,
+            );
+          },
+          child: widget.child,
+        ),
+      ),
+    );
   }
 }

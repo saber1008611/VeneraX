@@ -126,6 +126,10 @@ class _RawPageImageState extends State<RawPageImage> {
       image.dispose();
       return;
     }
+    _noteKind(
+      'prev',
+      'size=${image.width}x${image.height}',
+    );
     final old = _preview;
     setState(() => _preview = image);
     if (old != null) {
@@ -160,10 +164,15 @@ class _RawPageImageState extends State<RawPageImage> {
   }
 
   Future<void> _prepare() async {
+    // [isWanted], not [isProtected]: a page the reader is about to scroll to is
+    // allowed to start uploading into one of the two slots the pool keeps
+    // free. Waiting for it to become protected means waiting until it is
+    // already on screen, and by then the swap from the 900 px preview is
+    // visible — measured 15 times in one drag, always on screen.
     if (_preparing ||
         _fallback ||
         _texture != null ||
-        !_pool.isProtected(widget.provider.key)) {
+        !_pool.isWanted(widget.provider.key)) {
       return;
     }
     _preparing = true;
@@ -172,7 +181,7 @@ class _RawPageImageState extends State<RawPageImage> {
     try {
       final path = await resolveReaderRawFile(widget.provider, download: true);
       if (!mounted || token != _request) return;
-      if (!_pool.isProtected(widget.provider.key)) return;
+      if (!_pool.isWanted(widget.provider.key)) return;
       if (path == null) {
         setState(() => _fallback = true);
         return;
@@ -213,6 +222,7 @@ class _RawPageImageState extends State<RawPageImage> {
       return;
     }
     if (_texture != null) {
+      _noteKind('lost', '');
       // A visible page must remain readable after its slot is recycled. A
       // distant page simply waits for its next neighbourhood window instead
       // of starting a second bitmap decode outside the texture pool.
@@ -224,7 +234,7 @@ class _RawPageImageState extends State<RawPageImage> {
     if (_texture == null &&
         !_fallback &&
         !_preparing &&
-        _pool.isProtected(widget.provider.key)) {
+        _pool.isWanted(widget.provider.key)) {
       _prepare();
     }
   }
@@ -233,11 +243,49 @@ class _RawPageImageState extends State<RawPageImage> {
     if (!mounted) return;
     _recordSize(texture);
     if (_texture?.textureId == texture.textureId && !_fallback) return;
+    _noteKind(
+      'tex',
+      'id=${texture.textureId} '
+          'size=${texture.width}x${texture.height}',
+    );
     setState(() {
       _fallback = false;
       _texture = texture;
     });
     _notifyReady();
+  }
+
+  /// One line whenever this page's painted content changes kind.
+  ///
+  /// `onScreen` is the whole question. A texture landing while the page is
+  /// outside the viewport is invisible; the same landing while it is inside is
+  /// the picture changing under a finger that is not moving the frame
+  /// boundaries — i.e. a jump with no geometry event, which is what the user
+  /// has been describing as "the next page jitters as it enters".
+  void _noteKind(String kind, String detail) {
+    if (!ReaderJitterProbe.flag('kind', fallback: true)) return;
+    final onScreen = _isOnScreen();
+    Log.info(
+      'ReaderKind',
+      '$kind page=${widget.pageKey} onScreen=$onScreen '
+          't=${DateTime.now().millisecondsSinceEpoch}'
+          '${detail.isEmpty ? '' : ' $detail'}',
+    );
+  }
+
+  bool _isOnScreen() {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return false;
+    // `getInheritedWidgetOfExactType` rather than `MediaQuery.maybeSizeOf`:
+    // this runs from an async callback, outside build, and registering an
+    // inherited dependency there is an error.
+    final screen = context.getInheritedWidgetOfExactType<MediaQuery>()?.data.size;
+    if (screen == null) return false;
+    final topLeft = box.localToGlobal(Offset.zero);
+    return topLeft.dy < screen.height &&
+        topLeft.dy + box.size.height > 0 &&
+        topLeft.dx < screen.width &&
+        topLeft.dx + box.size.width > 0;
   }
 
   void _recordSize(ReaderRawTexture texture) {
