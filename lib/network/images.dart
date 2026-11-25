@@ -8,6 +8,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/image_translation/rate_limiter.dart';
 import 'package:venera/foundation/js_engine.dart';
 import 'package:venera/foundation/consts.dart';
+import 'package:venera/foundation/perf_probe.dart';
 import 'package:venera/utils/translations.dart';
 import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/image.dart';
@@ -361,11 +362,13 @@ abstract class ImageDownloader {
     final lookupStarted = DateTime.now();
     final cache = await CacheManager().findCache(cacheKey);
     final lookupMs = DateTime.now().difference(lookupStarted).inMilliseconds;
+    PerfProbe.mark('io.lookup');
 
     if (cache != null) {
       final readStarted = DateTime.now();
       var data = await cache.readAsBytes();
       final readMs = DateTime.now().difference(readStarted).inMilliseconds;
+      PerfProbe.mark('io.read');
       if (forDownload && !isValidDownloadedImage(data)) {
         // A poisoned entry (e.g. a cached HTML error page) would otherwise be
         // served to every download retry. Drop it and fetch from the network.

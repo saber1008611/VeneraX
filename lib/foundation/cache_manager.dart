@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/perf_probe.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/utils/io.dart';
 
@@ -231,7 +232,29 @@ class CacheManager {
       }
     }
     await file.create(recursive: true);
-    await file.writeAsBytes(data);
+    // Write beside the destination, then rename over it.
+    //
+    // A reader resolves this key from the database and opens the path directly,
+    // so `writeAsBytes` on the destination is a window in which the file is
+    // shorter than its own header claims. That is not a theoretical race: the
+    // vendor WebP decoder crashed the app with SIGSEGV inside
+    // `SkWebpCodec::MakeFromStream` at 2026-11-24 17:37:15 while a page was
+    // being decoded on the `ReaderRawDecode` thread during a network fetch
+    // (`ReaderIO ... source=network fetchMs=1737` on the next lines, and a
+    // third page still in flight). A rename inside one directory is atomic, so
+    // a reader either sees the previous complete file or the new complete one.
+    final part = File('${file.path}.part');
+    try {
+      await part.writeAsBytes(data);
+      await part.rename(file.path);
+    } catch (_) {
+      if (await part.exists()) {
+        try {
+          await part.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
     final expires = DateTime.now().millisecondsSinceEpoch + duration;
     await _db.execute(
       '''
@@ -248,6 +271,7 @@ class CacheManager {
     if (_currentSize != null) {
       _currentSize = _currentSize! - oldSize + data.length;
     }
+    PerfProbe.mark('cache.write');
     checkCacheIfRequired();
   }
 

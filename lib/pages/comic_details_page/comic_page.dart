@@ -187,6 +187,11 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   void _onHistoryChanged() {
     if (!mounted) return;
+    // While the reader is on screen, every progress write (one per page) would
+    // rebuild this details page - including its related-comics SliverGrid -
+    // inside the reader's frame budget. The reader's own close path calls
+    // onReadEnd(), which refreshes this page once, so nothing is lost.
+    if (HistoryManager.readerActive) return;
     history = _comicStateRepository.load(widget.sourceKey, widget.id).history;
     update();
   }

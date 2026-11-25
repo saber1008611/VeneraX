@@ -8,6 +8,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
+import 'package:venera/foundation/reader_jitter_probe.dart';
 
 /// A plain page whose encoded file has been decoded and drawn by Android into
 /// a Flutter external texture. Unlike ACNet's C2 path this does not need a
@@ -106,7 +107,7 @@ class ReaderRawTexturePool extends ChangeNotifier {
   /// 67 page entries arriving blurry or blank before snapping sharp. Six slots
   /// leave two free for the build-ahead. Costs about one page of texture memory
   /// (~14 MB at 1500x2400).
-  static const int poolSizeLimit = 6;
+  static const int poolSizeLimit = 8;
 
   final _textures = <String, ReaderRawTexture>{};
   final _pending = <String, Future<ReaderRawTexture?>>{};
@@ -140,6 +141,8 @@ class ReaderRawTexturePool extends ChangeNotifier {
   Future<ReaderRawTexture?> prepare({
     required ReaderImageProvider provider,
     required String path,
+    bool urgent = true,
+    int paintedWidth = 0,
   }) {
     if (!isSupported) return Future.value(null);
     final key = provider.key;
@@ -151,7 +154,13 @@ class ReaderRawTexturePool extends ChangeNotifier {
 
     final generation = _generation;
     late final Future<ReaderRawTexture?> future;
-    future = _render(provider, path, generation).whenComplete(() {
+    future = _render(
+      provider,
+      path,
+      generation,
+      urgent: urgent,
+      paintedWidth: paintedWidth,
+    ).whenComplete(() {
       if (identical(_pending[key], future)) _pending.remove(key);
     });
     _pending[key] = future;
@@ -161,16 +170,31 @@ class ReaderRawTexturePool extends ChangeNotifier {
   Future<ReaderRawTexture?> _render(
     ReaderImageProvider provider,
     String path,
-    int generation,
-  ) async {
+    int generation, {
+    bool urgent = true,
+    int paintedWidth = 0,
+  }) async {
     final key = provider.key;
     try {
       final response = await _channel
           .invokeMapMethod<String, dynamic>('render', {
             'key': key,
             'path': path,
-            'maxWidth': provider.enableResize ? provider.decodeMaxWidth : 0,
+            'maxWidth': paintedWidth > 0
+                ? paintedWidth
+                : (provider.enableResize ? provider.decodeMaxWidth : 0),
+            // Decode 1:1 with the display instead of only shrinking. A 1500 px
+            // scan painted across a 1840 px viewport is a 1.2267x resample that
+            // the GPU redoes on every scrolled frame, at a slightly different
+            // texel phase each time — see [ReaderRawTextures.decode]. `tex1to1=off`
+            // restores the shrink-only decode for A/B on device.
+            'upscale': ReaderJitterProbe.flag('tex1to1'),
             'pixelLimit': pixelLimit,
+            // A prefetch must not evict another prefetch. The native pool keeps
+            // a wanted slot for a page that is still needed, and only an urgent
+            // request (the page is protected, i.e. on screen) may take it. See
+            // [ReaderRawTextures.wantedKeys].
+            'urgent': urgent,
           })
           .timeout(const Duration(seconds: 20));
       if (generation != _generation) return null;
@@ -196,7 +220,11 @@ class ReaderRawTexturePool extends ChangeNotifier {
     } on PlatformException catch (error) {
       // A full/protected pool is transient. A visible RawPageImage retries it;
       // permanent decoder/argument failures use the bitmap fallback instead.
-      if (error.code == 'busy') {
+      // `incomplete` joins `busy`: the cache file was still being written when
+      // the decode started (see `ReaderRawTextures.IncompleteFile` — the vendor
+      // WebP decoder SIGSEGVs on a truncated file, so the check is native and
+      // this is its answer).
+      if (error.code == 'busy' || error.code == 'incomplete') {
         _transientFailures.add(key);
       } else {
         _failures.add(key);
@@ -256,11 +284,18 @@ class ReaderRawTexturePool extends ChangeNotifier {
   bool isWanted(String key) =>
       _protectedKeys.contains(key) || _wantedKeys.contains(key);
 
-  /// Local only: the native side is never told about wanted keys, it only
-  /// needs the protected set to know what it may not recycle.
+  /// Local and native: a wanted key may be recycled only by an *urgent*
+  /// request. The native pool needs the set for the same reason the reader
+  /// does — without it a prefetch that evicts another prefetch is a rotation,
+  /// not a prefetch, and the whole window re-decodes itself forever.
   void setWantedKeys(Set<String> keys) {
     if (setEquals(_wantedKeys, keys)) return;
     _wantedKeys = Set<String>.of(keys);
+    unawaited(
+      _channel
+          .invokeMethod<void>('want', {'keys': keys.toList(growable: false)})
+          .catchError((_) {}),
+    );
   }
 
   Future<void> clear() async {

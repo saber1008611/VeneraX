@@ -350,6 +350,12 @@ class _ReaderState extends State<Reader>
   // `dumpsys gfxinfo` snapshot that may not cover the reported session.
   final List<FrameTiming> _frameTimings = [];
   int _loggedJanky = 0;
+
+  /// Frames whose UI-thread work alone exceeded most of a 144 Hz budget, and
+  /// the worst one. Cumulative, so an A/B comparison is a single number
+  /// instead of a distribution of window p90s.
+  int _slowBuilds = 0;
+  int _peakBuild = 0;
   FrameTiming? _lastFrameTiming;
   // TEMPORARY: a slow frame whose raster thread was idle at its vsync but whose
   // build did not start for tens of ms means the delay happened before build.
@@ -360,6 +366,28 @@ class _ReaderState extends State<Reader>
   Timer? _uiWatchTimer;
   int _uiWatchLastUs = 0;
   final List<int> _uiStalls = [];
+
+  /// Resident set in MB, read only when a stall is reported. A heap event
+  /// (long young-gen scavenge, a multi-MB page buffer landing) shows up as a
+  /// step here; a blocked syscall leaves it flat.
+  int get _rssMb {
+    try {
+      return ProcessInfo.currentRss ~/ (1024 * 1024);
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  /// Peak resident set since process start, in MB. A freeze whose peak sits far
+  /// above the current value is the stop-the-world signature: the heap grew,
+  /// the collector ran, and the RSS has since come back down.
+  int get _peakRssMb {
+    try {
+      return ProcessInfo.maxRss ~/ (1024 * 1024);
+    } catch (_) {
+      return -1;
+    }
+  }
 
   void _reportFrameTimings(List<FrameTiming> timings) {
     _frameTimings.addAll(timings);
@@ -414,7 +442,8 @@ class _ReaderState extends State<Reader>
               'raster=${(t.rasterDuration.inMicroseconds / 1000).round()} '
               'overhead=${overheadMs.round()} idle=${idleMs.round()} page=$page '
               'prevRaster=${prevRasterMs.round()} vsyncGap=${vsyncGapMs.round()} '
-              '${PerfProbe.takeHits()}',
+              'doing=${PerfProbe.nowDoing()} '
+              '${PerfProbe.takeHits()} ${PerfProbe.take()}',
         );
       }
       total.add(ms.round());
@@ -423,7 +452,14 @@ class _ReaderState extends State<Reader>
       // frame took longer than one refresh interval, so it missed its vsync.
       // 1000/144 = 6.94 ms on the tablet.
       if (ms > 1000 / 144) missed++;
-      build.add((t.buildDuration.inMicroseconds / 1000).round());
+      final buildMs = (t.buildDuration.inMicroseconds / 1000).round();
+      // `build90` is a p90, so it reads 1 ms on every window and hides exactly
+      // the frames worth studying: the page-entry ones are ~2% of frames, which
+      // is the p99 tail. These two are cumulative for the whole session, so an
+      // A/B run of a few hundred frames gives one comparable number each.
+      if (buildMs >= 6) _slowBuilds++;
+      if (buildMs > _peakBuild) _peakBuild = buildMs;
+      build.add(buildMs);
       raster.add((t.rasterDuration.inMicroseconds / 1000).round());
       overhead.add(overheadMs.round());
       idle.add(idleMs.round());
@@ -442,6 +478,7 @@ class _ReaderState extends State<Reader>
           'totalJanky=$_loggedJanky '
           'p50=${p(total, 0.5)} p90=${p(total, 0.9)} p99=${p(total, 0.99)} '
           'build90=${p(build, 0.9)} raster90=${p(raster, 0.9)} '
+          'buildN6=$_slowBuilds buildMax=$_peakBuild ${PerfProbe.takeUi()} '
           'overhead90=${p(overhead, 0.9)} idle90=${p(idle, 0.9)} '
           'lateRaster=$lateRaster lateUi=$lateUi '
           'uiStalls=${_uiStalls.length} '
@@ -456,7 +493,26 @@ class _ReaderState extends State<Reader>
 
   @override
   void initState() {
+    HistoryManager.readerActive = true;
     WidgetsBinding.instance.addObserver(this);
+    // Phase timing for the frame log: a transient callback marks the frame's
+    // start, a post-frame callback marks its end, and [_PhaseProbe] marks where
+    // layout sits in between. `phase=on` keeps a frame requested at all times,
+    // which is fine for a measurement run and wrong for normal use.
+    if (ReaderJitterProbe.flag('phase', fallback: false)) {
+      PerfProbe.onSlowFrame = (uiUs, trail) => Log.info(
+        'ReaderSlowUi',
+        'ui=${uiUs ~/ 1000} page=$page $trail',
+      );
+
+      void tick(Duration _) {
+        PerfProbe.beginFrame();
+        WidgetsBinding.instance.addPostFrameCallback((_) => PerfProbe.frameEnded());
+        SchedulerBinding.instance.scheduleFrameCallback(tick);
+      }
+
+      SchedulerBinding.instance.scheduleFrameCallback(tick);
+    }
     // Queue priority is process-wide: a reader opened in gallery mode must not
     // inherit the chapter the previous continuous reader left behind, or every
     // gallery page whose chapter does not match would be demoted to preload.
@@ -498,7 +554,36 @@ class _ReaderState extends State<Reader>
       final now = _uiWatch.elapsedMicroseconds;
       final gap = now - _uiWatchLastUs;
       _uiWatchLastUs = now;
-      if (gap > 10000) _uiStalls.add((gap / 1000).round());
+      if (gap > 10000) {
+        _uiStalls.add((gap / 1000).round());
+        // 10 ms is the counting threshold, but it is also the noise floor: a
+        // 4 ms tick that lands either side of a 6.94 ms frame straddles ~11 ms
+        // without anything being blocked. The 4.38.2 log was 96 stalls of
+        // 11-16 ms, every one of them reporting the span that had just
+        // finished (since=0), which is the signature of that straddle rather
+        // than of a freeze. Only report well past it.
+        if (gap > 20000) {
+          // The frame log can only say "this frame started late"; it cannot
+          // say what held the isolate. This line is the other half: `mark`
+          // names the span that finished last and how long ago, so the
+          // blocking call sits between that checkpoint and now. `rss`
+          // separates a heap event from a blocked syscall, and `phase` tells a
+          // frame that was scheduled but not run (isolate blocked) from a
+          // window where nothing was scheduled at all (engine idle).
+          final binding = WidgetsBinding.instance;
+          final cache = PaintingBinding.instance.imageCache;
+          Log.info(
+            'ReaderStall',
+            'ms=${(gap / 1000).round()} ${PerfProbe.nowDoing()} rss=$_rssMb '
+                'peak=$_peakRssMb '
+                'img=${cache.currentSizeBytes ~/ (1024 * 1024)}MB/'
+                '${cache.currentSize} '
+                'phase=${binding.schedulerPhase.name} '
+                'scheduled=${binding.hasScheduledFrame} '
+                'transient=${binding.transientCallbackCount}',
+          );
+        }
+      }
     });
     // The first native-GPU page costs a one-off device setup, so ask for it
     // while the chapter list is still arriving rather than letting it stall
@@ -666,7 +751,9 @@ class _ReaderState extends State<Reader>
 
   @override
   void dispose() {
+    HistoryManager.readerActive = false;
     SchedulerBinding.instance.removeTimingsCallback(_reportFrameTimings);
+    _pageNotifier.dispose();
     _uiWatchTimer?.cancel();
     _uiWatchTimer = null;
     AcnetUpscaler.instance.upgraded.removeListener(_onPageEnhanced);
@@ -1428,7 +1515,23 @@ abstract mixin class _ReaderLocation {
     }
     _turnedBack = page < _page;
     this.page = page;
+    _pageNotifier.value = page;
   }
+
+  /// The page number, for the widgets that display it and nothing else.
+  ///
+  /// Turning a page in continuous mode used to call `readerScaffold.update()`,
+  /// a `setState` on the whole scaffold: the toolbar, the clock, the battery
+  /// indicator, the progress slider and the page text were all rebuilt once per
+  /// page, and the frame that did it measured 11 ms against a 6.9 ms budget —
+  /// the "one small hitch per page" the reader reports. Skipping that rebuild
+  /// entirely was measured at 18 % fewer over-budget build frames; a notifier
+  /// keeps the number live for one `ValueListenableBuilder` instead.
+  ///
+  /// `late` so it starts at whatever page `initState` settled on, which is where
+  /// the comments page and the two-images-per-page modes are resolved.
+  late final ValueNotifier<int> _pageNotifier = ValueNotifier<int>(page);
+
 
   bool _validatePage(int page) {
     return page >= 1 && page <= totalPages;

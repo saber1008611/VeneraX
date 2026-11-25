@@ -39,7 +39,17 @@ const bool _kUsePageTextures = true;
 
 /// Plain pages use a separate SurfaceProducer pool. This does not re-enable
 /// ACNet's C2 presentation path above; unsupported pages still use ComicImage.
-const bool _kUseRawPageTextures = true;
+/// Whether reader pages are painted through native external textures.
+///
+/// Runtime-switchable on purpose (`rawtex=off` in `jitter_flags.txt`, then a
+/// restart). It used to be `const bool ... = true`, which meant the A/B that
+/// supposedly ruled the texture layer out — "the jitter survives with textures
+/// off" — silently did nothing. Every conclusion that rested on it is void,
+/// and this flag is what actually tests it.
+bool? _cachedUseRawPageTextures;
+
+bool get _useRawPageTextures => _cachedUseRawPageTextures ??=
+    App.isAndroid && ReaderJitterProbe.flag('rawtex', fallback: true);
 
 class _ContinuousMode extends StatefulWidget {
   const _ContinuousMode({super.key});
@@ -136,7 +146,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       : WidePageSplit.off;
 
   bool _canUseRawPageTexture(ReaderImageProvider provider, String pageKey) {
-    if (!_kUseRawPageTextures ||
+    if (!_useRawPageTextures ||
         // A/B switch (see [ReaderJitterProbe.flag]): `texture=off` forces every
         // plain page down the `ComicImage` bitmap path. If the jitter survives
         // that, it is not the external-texture compositing path.
@@ -245,7 +255,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   int _lastRawProtectDirection = 0;
 
   void _protectRawTexturesAround(_ContinuousReaderEntry entry) {
-    if (!_kUseRawPageTextures || !App.isAndroid) return;
+    if (!_useRawPageTextures || !App.isAndroid) return;
     final base = _indexOfEntry(entry.chapter, entry.page);
     if (base < 0) return;
     // Every page whose box is actually on screen, plus the pages the finger is
@@ -305,9 +315,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // Two slots stay unprotected so the native pool always has somewhere to
     // build the page that is about to appear; the same two are what the
     // prefetch above is allowed to occupy, since a wanted page may be recycled
-    // at any time while a protected one may not.
+    // by an arriving *visible* page but never by another prefetch. One slot is
+    // left outside the wanted window for exactly that reason: a prefetch that
+    // evicts another prefetch is a rotation, and the evicted page's widget
+    // immediately asks again — measured on device (2026-11-24) as 1.7 uploads
+    // for every page actually read.
     final protectLimit = ReaderRawTexturePool.poolSizeLimit - 2;
-    final wantLimit = ReaderRawTexturePool.poolSizeLimit;
+    final wantLimit = ReaderRawTexturePool.poolSizeLimit - 1;
     final keys = <String>{};
     final wanted = <String>{};
     for (final i in candidates) {
@@ -495,12 +509,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
   }
 
-  /// Entry index by item key, rebuilt with [_entries].
-  ///
-  /// [SliverChildBuilderDelegate] wraps each child key in a salted
-  /// [ValueKey], so the lookup unwraps that first (see [_indexForKey]).
-  Map<GlobalKey, int> _itemIndexByKey = const {};
-
   /// Index into [_entries] that the last frame resolved to. A page is thousands
   /// of pixels tall while the probe moves a few hundred pixels per frame, so
   /// re-probing this entry first almost always answers the next frame without
@@ -531,12 +539,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _entryKeyNames = [
       for (final entry in _entries) '${entry.chapter}:${entry.page}',
     ];
-    _itemIndexByKey = {
-      for (var i = 0; i < _entries.length; i++)
-        _itemKeyFor(_entries[i].chapter, _entries[i].page): i,
-      for (var i = 0; i < _entries.length; i++)
-        if (_entries[i].isSeparator) _itemKeyFor(_entries[i].chapter, 0): i,
-    };
     _lastResolvedIndex = null;
     _lastCacheAroundChapter = -1;
     _lastCacheAroundPage = -1;
@@ -662,6 +664,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // A chapter switched to while auto scrolling carries on, after a beat
       // to take in the new chapter's top.
       if (reader.autoScrollRunning) _scheduleAutoScrollResume();
+      if (_debugAutoScroll) {
+        Log.info(
+          'ReaderAutoScroll',
+          'debug start level=$_debugAutoScrollLevel',
+        );
+        _scheduleAutoScrollResume(Duration.zero);
+      }
     });
     super.initState();
   }
@@ -697,11 +706,108 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (!mounted) return;
     final controller = _scrollController;
     if (!controller.hasClients) return;
-    ReaderMotionTrace.instance.onFrame(stamp, controller.position.pixels);
+    final position = controller.position;
+    final anchor = _anchorPageY();
+    ReaderMotionTrace.instance.devicePixelRatio =
+        MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+    ReaderMotionTrace.instance.onFrame(
+      stamp,
+      position.pixels,
+      received: position is _PixelSnappedScrollPosition
+          ? position.takeReceived()
+          : double.nan,
+      anchorY: anchor.$2,
+      anchorKey: anchor.$1,
+      pages: _visiblePageYs(),
+    );
     _scheduleMotionTrace();
   }
 
+  /// The page the viewport's leading edge cuts through, with its top edge in
+  /// screen coordinates.
+  ///
+  /// This is the measurement the position curve cannot make. [pixels] and the
+  /// frame's delta only say how far the *offset* travelled; the page is the
+  /// thing the eye tracks, and it moves by `-delta` only if the layout left it
+  /// alone. `RenderViewport` keeps an offset-referenced layout stable as long
+  /// as no sliver above the anchor changes height, so a nonzero residual is
+  /// exactly "something above me changed size while I was scrolling".
+  (String, double) _anchorPageY() {
+    var key = '';
+    var best = double.nan;
+    for (final state in rawImageStates) {
+      final box = state.context.findRenderObject();
+      if (box is! RenderBox || !box.hasSize) continue;
+      final dy = box.localToGlobal(Offset.zero).dy;
+      if (dy > 0 || dy + box.size.height <= 0) continue;
+      // The one whose top is nearest zero, i.e. the most recent page to have
+      // been cut by the leading edge.
+      if (key.isEmpty || dy > best) {
+        key = state.widget.pageKey;
+        best = dy;
+      }
+    }
+    return (key, best);
+  }
+
+  /// One `RepaintBoundary` per page, on by default since 4.37.0.
+  ///
+  /// Turning them off was correct while the strip was not pixel-aligned: the
+  /// raster cache draws a cached picture back with a *snapped* translation, and
+  /// two adjacent pages — whose origins differ by a page height that was itself
+  /// fractional — snapped to different offsets, so the seam between them moved
+  /// a pixel relative to its neighbours. Now the row height, the page spacing,
+  /// the scroll offset and the texture's own draw rect are all whole device
+  /// pixels, so neighbours snap identically and that objection is gone.
+  ///
+  /// What is left is the reason to have them: a page arriving on screen used to
+  /// dirty the viewport's single paint layer, so every frame in which a new
+  /// page appeared re-rasterised *all* visible pages. With a boundary each, the
+  /// arriving page is the only thing that gets drawn again — which is the frame
+  /// the reader says jitters most.
+  ///
+  /// `repaintBounds=off` restores the single-layer build for A/B.
+  bool get _usePerPageRepaintBoundaries =>
+      ReaderJitterProbe.flag('repaintBounds', fallback: true);
+
+  /// Every laid-out page's top edge in screen coordinates, by page key.
+  ///
+  /// [_anchorPageY] tracks a single page, and the comparison it feeds is dropped
+  /// the moment that page is replaced by the next one — which is precisely the
+  /// frame the reader reports as jitter ("the next page entering the
+  /// viewport"). Handing out all of them lets the trace compute a residual per
+  /// page, so a page that is *arriving* is measured from the first frame it has
+  /// two consecutive positions.
+  Map<String, double> _visiblePageYs() {
+    final result = <String, double>{};
+    // Only what the eye can see, plus half a screen either side. Pages two
+    // screens away are inside `cacheExtent` and may not have been laid out this
+    // frame at all — their `layoutOffset` is stale, so the residual they report
+    // is the accumulated motion since their last layout, not a jump. Measured
+    // before this window was tightened: 600 "jumps" of exactly 33.5 px per
+    // 600-frame window, all on one page, while the in-viewport anchor reported
+    // zero. That was this artefact, not the reader's complaint.
+    final screenH = MediaQuery.maybeSizeOf(context)?.height ?? 0;
+    for (final state in rawImageStates) {
+      final box = state.context.findRenderObject();
+      if (box is! RenderBox || !box.hasSize || !box.attached) continue;
+      final dy = box.localToGlobal(Offset.zero).dy;
+      if (screenH > 0) {
+        if (dy < -screenH * 0.5 || dy > screenH * 1.5) continue;
+      } else if (dy < -1200 || dy > 3600) {
+        continue;
+      }
+      result[state.widget.pageKey] = dy;
+    }
+    return result;
+  }
+
   void _scheduleMotionTrace() {
+    // Nothing scheduled at all unless the trace is explicitly enabled: this
+    // chain re-arms itself every frame, so a stray scheduling would keep the
+    // probe (and its per-frame walk over every page) alive for the whole
+    // session.
+    if (!ReaderMotionTrace.instance.enabled) return;
     if (_motionTraceScheduled || !mounted) return;
     _motionTraceScheduled = true;
     SchedulerBinding.instance.addPostFrameCallback(_traceMotion);
@@ -939,8 +1045,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // behind during a fling, so a landing page could evict the page the reader
     // had already reached. Keep the cheap bookkeeping in step with the scroll
     // position; the toolbar rebuild stays coalesced.
-    AcnetUpscaler.instance.setCurrentPage(entry.page);
-    _protectRawTexturesAround(entry);
+    // `noprotect=on` A/B: this bookkeeping talks to the native texture pool and
+    // to the upscaler on every page turn. If the page-entry frame is unchanged
+    // without it, the cost is not here.
+    if (!ReaderJitterProbe.flag('noprotect', fallback: false)) {
+      AcnetUpscaler.instance.setCurrentPage(entry.page);
+      _protectRawTexturesAround(entry);
+    }
     // Only rebuild the scaffold when the logical location actually changes.
     // The scroll listener fires at sub-frame frequency; calling
     // readerScaffold.update() (a full setState on the toolbar/battery/clock/
@@ -959,7 +1070,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
       _scheduleScaffoldUpdate();
     } else if (entry.page != reader.page) {
       reader.setPage(entry.page);
-      _scheduleScaffoldUpdate();
+      // The page number now reaches the screen through
+      // [_ReaderState._pageNotifier], so turning a page no longer rebuilds the
+      // toolbar, clock, battery and slider. `legacyPageChrome=on` restores the
+      // old full-scaffold `setState` for A/B in the same binary.
+      if (ReaderJitterProbe.flag('legacyPageChrome', fallback: false)) {
+        _scheduleScaffoldUpdate();
+      }
     }
   }
 
@@ -971,6 +1088,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Coalesces the toolbar rebuild so a fling does not rebuild the reader
   /// subtree on every page it passes.
   void _scheduleScaffoldUpdate() {
+    // `noscaf=on` A/B: does the scaffold's per-page rebuild own the page-entry
+    // frame? With this on, the page number stops updating.
+    if (ReaderJitterProbe.flag('noscaf', fallback: false)) return;
     _scaffoldUpdateTimer?.cancel();
     _scaffoldUpdateTimer = Timer(const Duration(milliseconds: 120), () {
       if (!mounted) return;
@@ -1051,7 +1171,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// reader is on is then the chapter's last.
   bool _readingComments = false;
 
-  void onScroll() {
+  void onScroll() => PerfProbe.sync('onScroll', _onScroll);
+
+  void _onScroll() {
     _textureWarmTimer?.cancel();
     if (_scrollController.hasClients) {
       final now = DateTime.now().microsecondsSinceEpoch;
@@ -1093,7 +1215,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // frame's build span.
       if (mounted) {
         PerfProbe.sync('posSettle', _onScrollPositionSettled);
-        _sampleJitter();
+        PerfProbe.sync('sampleJitter', _sampleJitter);
       }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -1188,6 +1310,48 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// next tap re-centers the same target and the reader looks stuck one page
   /// in (issue #117-2 regression). Probe the center instead so the centered
   /// page resolves as current.
+  /// Offset of the strip child containing [child], measured from the viewport's
+  /// leading edge, plus that child's extent along the strip axis.
+  ///
+  /// The page's own box is not the sliver's child: `SliverChildBuilderDelegate`
+  /// wraps every item in a `RepaintBoundary`, so the box a page's `GlobalKey`
+  /// resolves to sits a couple of render objects deeper. Walking up to the box
+  /// whose parent data carries `layoutOffset` is a handful of pointer hops;
+  /// `localToGlobal`, by contrast, multiplies a matrix for every ancestor, and
+  /// that is what made the resolve walk cost ~0.6 ms per laid-out page.
+  ///
+  /// Direction matters. A sliver that grows upward (the half of the center-keyed
+  /// pair before the pivot) stores each child's *trailing* edge in
+  /// `layoutOffset`, so the same number runs the other way and its start sits
+  /// one child-extent further along the screen. Getting this wrong is not a
+  /// subtle drift: the 4.38.1 build measured `fast=4748.4` against
+  /// `transform=-5935.5`, i.e. the right magnitude with the wrong sign, on
+  /// every single probe.
+  static (double, double)? _stripGeometryOf(RenderObject child) {
+    RenderObject? node = child;
+    while (node != null) {
+      final parentData = node.parentData;
+      if (parentData is SliverMultiBoxAdaptorParentData &&
+          parentData.layoutOffset != null) {
+        final sliver = node.parent;
+        if (sliver is! RenderSliver || node is! RenderBox || !node.hasSize) {
+          return null;
+        }
+        final extent = node.size.height;
+        final along =
+            parentData.layoutOffset! - sliver.constraints.scrollOffset;
+        return (
+          sliver.constraints.growthDirection == GrowthDirection.forward
+              ? along
+              : -along - extent,
+          extent,
+        );
+      }
+      node = node.parent;
+    }
+    return null;
+  }
+
   double _readingLine(double viewExtent) {
     final center =
         reader.mode == ReaderMode.continuousTopToBottom &&
@@ -1244,21 +1408,61 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
     /// Placement of entry [index] relative to the viewport, as
     /// (start, extent), or null when its render box is not laid out yet.
+    ///
+    /// Vertical at 1× zoom answers from the layout pass's own numbers instead
+    /// of projecting to global space (see the branch below). The transform was
+    /// the entire cost of the fallback walk: ~0.6 ms per page, 114-151 ms for
+    /// a 204-page chapter — that is the 152 ms frame in the 4.38.0 log, and the
+    /// 12-14 ms ones are the same walk over ~20 pages.
+    final direct =
+        vertical && ((photoViewController.scale ?? 1.0) - 1.0).abs() < 0.001;
+    // Cross-check budget, spent on the first few probes of each settle: the
+    // O(1) pair is only equivalent to the transform when the strip's layout
+    // offsets share the viewport's space. If padding or a second sliver breaks
+    // that, the transform wins and the walk continues on the old path instead
+    // of reporting a wrong page.
+    var checks = 0;
     (double, double)? extentOf(int index) {
       final ctx = _itemKeys[_entryKeyNames[index]]?.currentContext;
       if (ctx == null) return null;
       final itemBox = ctx.findRenderObject();
-      if (itemBox is! RenderBox || !itemBox.attached) return null;
-      final topLeft = itemBox.localToGlobal(Offset.zero);
-      final start = vertical
-          ? topLeft.dy - viewportLeadingGlobal.dy
-          : _reverse
-          ? viewportLeadingGlobal.dx +
-                box.size.width -
-                topLeft.dx -
-                itemBox.size.width
-          : topLeft.dx - viewportLeadingGlobal.dx;
-      return (start, vertical ? itemBox.size.height : itemBox.size.width);
+      if (itemBox is! RenderBox || !itemBox.attached || !itemBox.hasSize) {
+        return null;
+      }
+      final extent = vertical ? itemBox.size.height : itemBox.size.width;
+      (double, double)? byTransform() {
+        final topLeft = itemBox.localToGlobal(Offset.zero);
+        final start = vertical
+            ? topLeft.dy - viewportLeadingGlobal.dy
+            : _reverse
+            ? viewportLeadingGlobal.dx +
+                  box.size.width -
+                  topLeft.dx -
+                  itemBox.size.width
+            : topLeft.dx - viewportLeadingGlobal.dx;
+        return (start, extent);
+      }
+
+      if (direct) {
+        final strip = _stripGeometryOf(itemBox);
+        if (strip != null) {
+          final fast = strip.$1;
+          if (checks < 4) {
+            checks++;
+            final slow = byTransform()!.$1;
+            if ((fast - slow).abs() > 2.0) {
+              Log.info(
+                'ReaderResolve',
+                'fast=$fast transform=$slow entry=$index '
+                    'extent=${strip.$2}',
+              );
+              return (slow, extent);
+            }
+          }
+          return (fast, strip.$2);
+        }
+      }
+      return byTransform();
     }
 
     bool resolvable(int index) {
@@ -1573,6 +1777,22 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   double _devicePixelRatio = 1;
 
+  /// Debug: `autoscroll=<1..30>` in `jitter_flags.txt` starts the auto-scroll
+  /// activity by itself once the reader is laid out.
+  ///
+  /// Auto scroll is the only way to watch this reader move without a finger on
+  /// the glass, and that matters: a hand adds 240 Hz pointer batches, fling
+  /// velocity estimates and lift-off, so the one motion the user reports — the
+  /// strip sliding at a constant, slow, perfectly predictable pace — is the one
+  /// no gesture reproduces. With the speed coming from the flag instead of the
+  /// reader setting, the motion is identical run to run, which is what makes
+  /// two builds comparable frame by frame.
+  static final int? _debugAutoScrollLevel = int.tryParse(
+    ReaderJitterProbe.flagValue('autoscroll') ?? '',
+  );
+
+  bool get _debugAutoScroll => _debugAutoScrollLevel != null;
+
   /// Whether the scroll offset is kept on the physical pixel grid.
   ///
   /// Off while zoomed in: the picture is being panned inside a scaled
@@ -1594,7 +1814,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   @override
   void syncAutoScroll() {
-    if (!mounted) return;
+    if (!mounted || _debugAutoScroll) return;
     if (reader.autoScrollRunning) {
       // A resume already pending keeps its delay, e.g. the beat after a touch.
       if (_autoScrollResumeTimer == null) {
@@ -1621,7 +1841,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   void _resumeAutoScroll() {
     _autoScrollResumeTimer = null;
     if (!mounted ||
-        !reader.autoScrollRunning ||
+        !(reader.autoScrollRunning || _debugAutoScroll) ||
         _autoScrollActivity != null ||
         _autoScrollEndTimer != null) {
       return;
@@ -1664,24 +1884,38 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   void _onAutoScrollActivityEnded() {
     _autoScrollActivity = null;
-    if (mounted && reader.autoScrollRunning) _scheduleAutoScrollResume();
+    if (mounted && (reader.autoScrollRunning || _debugAutoScroll)) {
+      _scheduleAutoScrollResume();
+    }
   }
 
   double? _nextAutoScrollPixels(double seconds) {
     if (!mounted ||
         !_scrollController.hasClients ||
         fingers > 0 ||
-        reader._autoTurnInterrupted) {
+        (!_debugAutoScroll && reader._autoTurnInterrupted)) {
       return null;
     }
     final position = _scrollController.position;
+    // `_isVisibleImageLoading()` used to be part of this guard, and it was the
+    // worst thing in the auto-scroll path: it is a full pass over every image
+    // state with a `getTransformTo` per unresolved page, run on *every tick*
+    // (i.e. every frame), and returning null here does not merely pause — it
+    // disposes the activity, and `_onAutoScrollActivityEnded` then waits
+    // [autoScrollResumeDelay] = 600 ms before starting a new one. A page whose
+    // preview was on screen therefore froze the strip for over half a second,
+    // which is the "stops and starts, one step at a time" report.
+    //
+    // Continuous scrolling does not need the guard at all: a page that is not
+    // ready yet shows its placeholder and fills in, which is what every webtoon
+    // viewer does. It is kept for *starting* a run (see [_resumeAutoScroll]),
+    // where it answers a different question — "is there anything to read yet".
     if (!position.hasContentDimensions ||
-        position.pixels >= position.maxScrollExtent - 0.5 ||
-        _isVisibleImageLoading()) {
+        position.pixels >= position.maxScrollExtent - 0.5) {
       return null;
     }
     final (step, carry) = autoScrollStep(
-      _autoScrollSpeed() * seconds,
+      _autoScrollSpeed() * _evenFrameSeconds(seconds),
       _autoScrollCarry,
       _devicePixelRatio,
     );
@@ -1689,9 +1923,57 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return math.min(position.pixels + step, position.maxScrollExtent);
   }
 
+  /// The last few raw frame intervals, minimum included.
+  ///
+  /// Auto scroll is time-based: `step = speed * dt`. That is right while frames
+  /// arrive on time and wrong the instant one does not — a frame that arrives
+  /// after two vsyncs asks for a double step, so the strip stands still for one
+  /// vsync and then leaps twice as far. Measured on the tablet (2026-11-24,
+  /// 20064 frames of `autoscroll=25`): `missed=249`, i.e. **1.24 % of frames
+  /// arrive late, at random** — about 1.8 leaps per second, each one a 26 px
+  /// jump. That is the "it still jitters, there is no pattern" report, and no
+  /// geometry, layout or sampling probe can see it because the *positions* it
+  /// passes are all correct; only the timing of the arrival is not.
+  ///
+  /// The smallest of the recent intervals is the real refresh interval: a stall
+  /// can only lengthen an interval, never shorten one. A frame that arrives
+  /// more than 1.5x that late advances by exactly one refresh interval, so the
+  /// motion pauses for a vsync instead of leaping to catch up. The distance
+  /// then ends up short by the stall itself — invisible — where a leap is not.
+  final _autoScrollIntervals = List<double>.filled(8, 0);
+  int _autoScrollIntervalIndex = 0;
+
+  /// 240 Hz upper bound: below this, a "frame interval" is a ticker artefact.
+  static const double _fastestPlausibleFrame = 1 / 240;
+
+  /// 30 Hz lower bound: above this, an interval is a stall, not a display.
+  static const double _slowestPlausibleFrame = 1 / 30;
+
+  double _evenFrameSeconds(double raw) {
+    if (!raw.isFinite || raw <= 0) return _fastestPlausibleFrame;
+    if (raw >= _fastestPlausibleFrame) {
+      _autoScrollIntervals[_autoScrollIntervalIndex] = raw;
+      _autoScrollIntervalIndex = (_autoScrollIntervalIndex + 1) & 7;
+    }
+    var fastest = double.infinity;
+    for (final interval in _autoScrollIntervals) {
+      if (interval > 0 && interval < fastest) fastest = interval;
+    }
+    if (!fastest.isFinite) {
+      return raw.clamp(_fastestPlausibleFrame, _slowestPlausibleFrame);
+    }
+    final nominal = fastest.clamp(
+      _fastestPlausibleFrame,
+      _slowestPlausibleFrame,
+    );
+    return raw <= nominal * 1.5 ? raw : nominal;
+  }
+
   /// Logical pixels per second.
   double _autoScrollSpeed() {
-    final level = autoScrollSpeedOf(reader.effectiveSetting('autoScrollSpeed'));
+    final level = autoScrollSpeedOf(
+      _debugAutoScrollLevel ?? reader.effectiveSetting('autoScrollSpeed'),
+    );
     return autoScrollWidthsPerSecond(level) * _crossExtent;
   }
 
@@ -1741,7 +2023,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
   }
 
-  /// Whether a page on screen is still waiting for its image.
+  /// Whether a page on screen has nothing at all to paint yet.
+  ///
+  /// Deliberately not "is still loading its final image": a page showing its
+  /// preview has something to read, so waiting for it is waiting for a
+  /// sharpness change, not for content. See [_RawPageImageState._isBlank] and
+  /// the note in [_nextAutoScrollPixels] for why the distinction matters.
   bool _isVisibleImageLoading() {
     final viewportBox = context.findRenderObject();
     if (viewportBox is! RenderBox || !viewportBox.hasSize) return false;
@@ -1763,7 +2050,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       }
     }
     for (final state in rawImageStates.whereType<_RawPageImageState>()) {
-      if (!state.mounted || !state._isPending) continue;
+      if (!state.mounted || !state._isBlank) continue;
       final box = state.context.findRenderObject();
       if (box is! RenderBox || !box.attached || !box.hasSize) continue;
       final rect = MatrixUtils.transformRect(
@@ -1903,6 +2190,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         current.page == _lastCacheAroundPage) {
       return;
     }
+    PerfProbe.mark('cacheAround');
     // The visible page is already downloading; this listener only learns its
     // header size so its layout height is right before the codec finishes.
     // The visible page must not start life as a preload. `loadComicImage`
@@ -1951,11 +2239,24 @@ class _ContinuousModeState extends State<_ContinuousMode>
         now.difference(previous) < const Duration(milliseconds: 400)) {
       return;
     }
-    // Only the page about to scroll into view; the rest waits for the idle pass.
+    // Network lead, not frame budget: the pages the reader will reach next.
+    //
+    // One page of lead was not enough. A page image takes 1.4~3.1 s to fetch
+    // (measured 2026-11-24 on the tablet) and a fast auto-scroll crosses one
+    // every 1.6 s, so the texture request for the next page started while its
+    // bytes were still arriving: the decode waited on the download, the page
+    // entered as a preview, and the swap to its texture then happened on
+    // screen. Filling `preCacheCount` pages here — the same window the idle
+    // pass fills, just also while moving — keeps the download off the critical
+    // path. The requests stay at [ImageLoadQueue.preload] priority (only ±2
+    // pages of the visible one are `page`), so they can never delay the row
+    // being read, and `_continuousCachedImages` keeps each page to one request.
     final idx = _indexOfEntry(current.chapter, current.page);
-    for (var i = idx + 1; i < _entries.length; i++) {
+    var remaining = preCacheCount.clamp(2, 6);
+    for (var i = idx + 1; i < _entries.length && remaining > 0; i++) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
+      remaining--;
       if (_continuousCachedImages.add(
         '${entry.chapter}:${entry.page}:${entry.imageKey}',
       )) {
@@ -1969,7 +2270,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
           ),
         );
       }
-      break;
     }
   }
 
@@ -2249,14 +2549,20 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// A page swaps from the raw scan to the enhanced copy when its enhancement
   /// lands, and the provider key carries a stamp for that swap. Only this page
   /// needs to rebuild for it; see the note in [ReaderState._onPageEnhanced].
-  Widget _buildImageEntry(_ContinuousReaderEntry entry) {
-    if (!AcnetUpscaler.instance.isEnabled) return _buildImageEntryBody(entry);
-    return _PageUpgradeWatcher(
-      page: entry.page,
-      stampOf: () => _entryUpgradeStamp(entry),
-      builder: () => _buildImageEntryBody(entry),
-    );
-  }
+  Widget _buildImageEntry(_ContinuousReaderEntry entry) =>
+      PerfProbe.sync('entryBuild', () {
+        if (!AcnetUpscaler.instance.isEnabled) return _buildImageEntryBody(entry);
+        // `nowatch=on` A/B: the watcher is one more StatefulWidget (and one
+        // more listener) per page; does removing it move the page-entry frame?
+        if (ReaderJitterProbe.flag('nowatch', fallback: false)) {
+          return _buildImageEntryBody(entry);
+        }
+        return _PageUpgradeWatcher(
+          page: entry.page,
+          stampOf: () => _entryUpgradeStamp(entry),
+          builder: () => _buildImageEntryBody(entry),
+        );
+      });
 
   /// How far this entry's picture has moved from the raw scan.
   ///
@@ -2423,7 +2729,38 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
   }
 
-  Widget _buildImageEntryBody(_ContinuousReaderEntry entry) {
+  /// A page slot with no content, for A/B measurement only.
+  ///
+  /// The per-layer timers already say the page's own code is fast, so the
+  /// question left is where the rest of the frame goes when a page enters the
+  /// strip. `lean=on` makes every page a bare reserved box: if the build stays
+  /// at ~10 ms, the cost is the sliver/delegate machinery and not the page's
+  /// widget tree; if it collapses, the tree is the cost and the next bisect is
+  /// inside it.
+  Widget _buildLeanEntry(_ContinuousReaderEntry entry) {
+    final size = MediaQuery.maybeSizeOf(context);
+    final cross = size?.width ?? 400.0;
+    final ratio = _placeholderAspectRatioFor(
+      entry.chapter,
+      entry.page,
+      entry.imageKey ?? '',
+    );
+    return KeyedSubtree(
+      key: _itemKeyFor(entry.chapter, entry.page),
+      child: reader.mode == ReaderMode.continuousTopToBottom
+          ? SizedBox(height: cross * ratio)
+          : SizedBox(width: (size?.height ?? 600.0) * ratio),
+    );
+  }
+
+  Widget _buildImageEntryBody(_ContinuousReaderEntry entry) =>
+      PerfProbe.sync('imgBody', () => _buildImageEntryBodyImpl(entry));
+
+  Widget _buildImageEntryBodyImpl(_ContinuousReaderEntry entry) {
+    PerfProbe.hit('img');
+    if (ReaderJitterProbe.flag('lean', fallback: false)) {
+      return _buildLeanEntry(entry);
+    }
     double? width, height;
     if (reader.mode == ReaderMode.continuousLeftToRight ||
         reader.mode == ReaderMode.continuousRightToLeft) {
@@ -2712,6 +3049,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Builds the widget for a flat entry (image, chapter-join separator, or a
   /// non-seamless single page).
   Widget _buildEntry(_ContinuousReaderEntry entry) {
+    // PerfProbe counters: the slow-frame line reports these as `entry=N`,
+    // which is what says whether a 13 ms build was one page or five.
+    PerfProbe.hit('entry');
     if (entry.isSeparator) {
       if (seamlessChapterReading &&
           entry.hasNext &&
@@ -2725,7 +3065,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     Widget child = _buildImageEntry(entry);
     // 相邻图片之间的可选间隙(issue #117-3)。沿主轴在图片后加内边距，间隙区域
     // 由外层 ColoredBox 背景色填充。仅图片条目加，衔接页不受影响。
-    final spacing =
+    final rawSpacing =
         (appdata.settings.getReaderSetting(
                   reader.cid,
                   reader.type.sourceKey,
@@ -2734,6 +3074,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
                 as num?)
             ?.toDouble() ??
         0.0;
+    // Snapped for the same reason the row height is: the gap accumulates into
+    // the origin of every page below it, so a fractional one puts the whole
+    // strip on a phase that the scroll offset alone cannot be aligned to.
+    final spacing = ComicImage.snapToPhysicalPixels(
+      rawSpacing,
+      MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
+    );
     if (spacing > 0) {
       child = reader.mode == ReaderMode.continuousTopToBottom
           ? child.paddingBottom(spacing)
@@ -2765,14 +3112,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Entry index for a child key, or null when the child is no longer in
   /// [_entries].
   ///
-  /// SliverChildBuilderDelegate salts the key it hands back with a
-  /// `ValueKey<Key>`; unwrap that so the lookup still finds the entry's
-  /// GlobalKey after a chapter is prepended or appended.
-  int? _indexForKey(Key key) {
-    final raw = key is ValueKey<Key> ? key.value : key;
-    return _itemIndexByKey[raw];
-  }
-
   bool get _reverse => reader.mode == ReaderMode.continuousRightToLeft;
 
   /// How many viewports of children the sliver may build/decode ahead.
@@ -2791,9 +3130,21 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final size = ComicImage.knownPageSize(key);
     if (size == null || size.width <= 0) return requested;
     final aspect = size.height / size.width;
+    // Capped at three screens, not the user's full preload window.
+    //
+    // `preloadImageCount` defaults to 4, so the build window was 4 screens =
+    // ~4.6 pages of this book. `SliverList` lays out every child inside
+    // `cacheExtent` in one pass, so a page entering that window arrives
+    // together with the ones already there — measured `build=13 ms` against a
+    // 6.9 ms budget, i.e. two dropped frames, on pages 116 / 118 / 121 / 124.
+    // That is the "one step per page" the reader feels while scrolling.
+    //
+    // This cap only bounds the *widget tree*. Network prefetch and texture
+    // preparation are driven separately by `_cacheAround`, so a page's content
+    // is still ready before the sliver builds it.
     if (aspect >= 3) return math.min(requested, 2.0);
-    if (aspect >= 2) return math.min(requested, 3.0);
-    return requested;
+    if (aspect >= 2) return math.min(requested, 2.5);
+    return math.min(requested, 3.0);
   }
 
   /// Center-keyed scroll view used by both seamless and single-chapter modes.
@@ -2831,7 +3182,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // see the note in [_buildImageEntry].
     return ColoredBox(
       color: reader.readerBackgroundColor,
-      child: CustomScrollView(
+      child: _layoutProbe(
+        CustomScrollView(
         controller: _scrollController,
         // Left uncut so [_SmoothScrollShift] can translate the strip by a few
         // pixels without exposing the background. The clip still happens, one
@@ -2854,32 +3206,31 @@ class _ContinuousModeState extends State<_ContinuousMode>
             delegate: SliverChildBuilderDelegate(
               (context, i) => _buildEntry(_entries[before - 1 - i]),
               childCount: before,
-              findChildIndexCallback: (key) {
-                final index = _indexForKey(key);
-                if (index == null || index >= before) return null;
-                return before - 1 - index;
-              },
+              // No `findChildIndexCallback` here, deliberately.
+              //
+              // Every page is keyed by a `GlobalKey` — the reader needs
+              // `currentContext` to measure and to reveal a page — and Flutter
+              // documents exactly one way to combine that with a `SliverList`:
+              // key the child, let `updateChildren` match it globally, and do
+              // *not* hand the sliver an index lookup. With both, a pivot change
+              // makes the sliver move an element to the index the callback
+              // returns while `GlobalKey` independently reparents its render
+              // object; `RenderSliverMultiBoxAdaptor`'s `firstChild` chain is
+              // not part of that move, so `paint` walks a child whose
+              // `_childScrollOffset` no longer exists and throws out of
+              // `childMainAxisPosition`.
+              //
+              // Measured on device (2026-11-24 16:18:35-16:19:06): 4406
+              // exceptions in 31 s, 142/s — every frame of that window. A
+              // throwing `paint` aborts `drawFrame`, so the screen keeps the
+              // previous picture and the next good frame snaps back: the
+              // "jumps up and comes straight back" report, plus the stall the
+              // finger feels on the same frame.
               addAutomaticKeepAlives: false,
               addSemanticIndexes: false,
-              // Each page stays inside the viewport's single paint layer.
-              //
-              // With the default (`true`) every page becomes its own
-              // RepaintBoundary, which the raster cache stores as a picture and
-              // draws back with a *snapped* translation — the snapping is what
-              // keeps the cached bitmap from being resampled. Two adjacent
-              // pages then round to different offsets, because their positions
-              // differ by a page height that is itself fractional, and the seam
-              // between them shifts by a pixel relative to its neighbours. That
-              // is exactly the reported symptom: the picture as a whole reads as
-              // "stepping", and it is only *visible* where two independent
-              // bitmaps meet at a high-contrast edge, i.e. a page boundary.
-              //
-              // For a strip of photos there is nothing to cache: painting a page
-              // is one textured quad, so the layer buys a copy of the picture
-              // and nothing else. Dropping the boundaries removes the per-page
-              // cache entries (and their eviction/re-entry on the way in and out
-              // of the viewport) without measurably costing raster time.
-              addRepaintBoundaries: false,
+              // One RepaintBoundary per page (see
+              // [_usePerPageRepaintBoundaries]).
+              addRepaintBoundaries: _usePerPageRepaintBoundaries,
             ),
           ),
           // Trailing sliver (the center): pivot entry and everything after it.
@@ -2888,25 +3239,41 @@ class _ContinuousModeState extends State<_ContinuousMode>
             delegate: SliverChildBuilderDelegate(
               (context, i) => _buildEntry(_entries[before + i]),
               childCount: afterCount,
-              findChildIndexCallback: (key) {
-                final index = _indexForKey(key);
-                if (index == null || index < before) return null;
-                return index - before;
-              },
+              // See the note on the leading sliver: `GlobalKey` and
+              // `findChildIndexCallback` must not both be in play.
               addAutomaticKeepAlives: false,
               addSemanticIndexes: false,
               // See the note on the leading sliver: one paint layer for the
               // whole viewport instead of one cached picture per page.
-              addRepaintBoundaries: false,
+              addRepaintBoundaries: _usePerPageRepaintBoundaries,
             ),
           ),
         ],
+        ),
       ),
     );
   }
 
+  /// Only installed for `phase=on`: an extra render box around the viewport is
+  /// harmless but pointless in a shipping build.
+  Widget _layoutProbe(Widget child) =>
+      ReaderJitterProbe.flag('phase', fallback: false)
+          ? PerfLayoutProbe(child: child)
+          : child;
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      PerfProbe.sync('cmBuild', () => _build(context));
+
+  /// Timed as a whole by [build].
+  ///
+  /// The slow-frame lines carry `build=10..12` on frames with `entry=1`, i.e.
+  /// one page built and far more time than that page costs (`imgBody` never
+  /// crossed 4 ms). `cmBuild` settles where the rest goes: if it stays small
+  /// while the frame reports 12 ms, the cost is not in the widget phase at all,
+  /// and the next suspects are sliver layout, layer commit and semantics —
+  /// not the page widget, which three earlier releases went after.
+  Widget _build(BuildContext context) {
     // Reuse the scroll view across rebuilds.
     //
     // `_buildScrollView` returns a `CustomScrollView` that only depends on the
@@ -4066,7 +4433,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final oldMax = had ? this.maxScrollExtent : 0.0;
     final oldPixels = pixels;
     final ok = super.applyContentDimensions(minScrollExtent, maxScrollExtent);
-    if (had && ReaderJitterProbe.enabled) {
+    if (had) {
       final dMin = this.minScrollExtent - oldMin;
       final dMax = this.maxScrollExtent - oldMax;
       if (dMin.abs() > 0.01 || dMax.abs() > 0.01) {
@@ -4122,11 +4489,43 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // viewport" when the complaint is about the next/previous page.
     //
     // `snapMoving=on` in `jitter_flags.txt` restores the old behaviour for A/B.
-    if (_moving && !ReaderJitterProbe.flag('snapMoving', fallback: false)) {
-      return super.setPixels(newPixels);
-    }
+    //
+    // 4.37.0 — the paragraph above is wrong about the direction of the
+    // tradeoff, and this is the mistake that survived eight releases.
+    //
+    // Passing the offset through untouched does *not* buy continuous motion:
+    // the compositor can only sample the texture at whole-pixel destinations,
+    // so a fractional offset becomes a *bilinear resample of the entire page*
+    // whose interpolation weights are the fractional part. At 25 / auto-scroll
+    // the step is 5.6 logical = 13.02 physical px, so the phase advances by
+    // 0.02 per frame and completes one cycle every 50 frames — **2.9 Hz**.
+    // That is square in the band the eye is most sensitive to, and it reads as
+    // the whole picture breathing in sharpness. At 15 (7.81 physical px) the
+    // phase advances 0.81 per frame, i.e. ~29 Hz, above the flicker band, which
+    // is exactly why that speed looked fine. No geometry probe can see this:
+    // the offset is correct, only its sub-pixel phase moves.
+    //
+    // Snapping every frame to the physical grid pins the sampling phase to a
+    // constant, so the picture becomes a pure translation of whole pixels.
+    // The cost is at most half a device pixel of positional error per frame,
+    // and it is not cumulative: the value is rounded from the absolute offset,
+    // never accumulated.
+    //
+    // `pxsnap=off` restores 4.36.2 for A/B.
+    final snapping =
+        ReaderJitterProbe.flag('pxsnap', fallback: true) ||
+        ReaderJitterProbe.flag('snapMoving', fallback: false);
     final dpr = _devicePixelRatio();
     if (!dpr.isFinite || dpr <= 0) return super.setPixels(newPixels);
+    if (!snapping) return super.setPixels(newPixels);
+    // Too slow to be worth snapping — see [minSnapPhysical]. A sub-pixel glide
+    // is continuous and aliases out of sight; snapping it would turn the motion
+    // into a 0 / 1 px stutter. Fast motion is the opposite case, and it is the
+    // one that was making the picture breathe.
+    final step = (newPixels - (hasPixels ? pixels : newPixels)).abs() * dpr;
+    if (_moving && step < minSnapPhysical) {
+      return super.setPixels(newPixels);
+    }
     return super.setPixels(_onGrid(newPixels, dpr));
   }
 
@@ -4190,6 +4589,18 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   // Nothing is ever skipped and nothing is ever added — the sum applied equals
   // the sum received.
   double _carry = 0;
+
+  /// Sum of the deltas [applyUserOffset] was handed since the last frame
+  /// sample. Diagnostics only: it separates "the finger stopped" from "the
+  /// frame arrived with nothing to move by" — see [ReaderMotionTrace].
+  double _received = 0;
+
+  double takeReceived() {
+    final value = _received;
+    _received = 0;
+    return value;
+  }
+
   Duration? _lastStep;
   bool _pumping = false;
   bool _disposed = false;
@@ -4219,6 +4630,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void applyUserOffset(double delta) {
+    _received += delta;
     if (!_redistribute()) {
       // A frame callback may already be queued from while it was on; let it
       // land before handing the raw delta through, so the sum stays exact.
@@ -4546,6 +4958,8 @@ class _PageLayersState extends State<_PageLayers> {
     // The sliver keeps several screens alive, so this is one less compositing
     // node per page during a scroll.
     if (sharp == null) {
+      // `noclip=on` A/B: is the per-page ClipRect worth a layer?
+      if (ReaderJitterProbe.flag('noclip', fallback: false)) return widget.base;
       return ClipRect(child: widget.base);
     }
     return ClipRect(

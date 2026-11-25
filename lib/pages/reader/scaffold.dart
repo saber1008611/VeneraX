@@ -6,6 +6,16 @@ const _readerChromeAnimationDuration = Duration(milliseconds: 140);
 @visibleForTesting
 int readerPageFromSliderValue(double value) => value.round();
 
+/// Marks where the frame's layout phase starts and ends, for [PerfProbe].
+///
+/// REMOVED after it measured nothing: `layoutBegin`/`layoutEnd` never ran, so
+/// every frame reported the marks as zero. The render object is in the tree and
+/// its child lays out, so the marks are being reset before the post-frame
+/// callback reads them — an instrument that silently reports zeros is worse
+/// than none, so the widget was dropped rather than shipped. The frame's
+/// wall-clock length (`PerfProbe.frameEnded`) does work and is kept: it matched
+/// `FrameTiming.buildDuration` (12 ms against 13 ms), which is the useful half
+/// of the answer — the time really is spent on the UI thread.
 class _ReaderScaffold extends StatefulWidget {
   const _ReaderScaffold({required this.child});
 
@@ -1120,6 +1130,16 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   }
 
   Widget buildPageInfoText() {
+    // Listens to the page number alone. The whole scaffold used to rebuild for
+    // it (see [_ReaderState._pageNotifier]); this keeps the visible number live
+    // while the frame that turns the page only touches one leaf.
+    return ValueListenableBuilder<int>(
+      valueListenable: context.reader._pageNotifier,
+      builder: (context, page, _) => _buildPageInfoText(page),
+    );
+  }
+
+  Widget _buildPageInfoText(int page) {
     var epName =
         context.reader.widget.chapters?.titles.elementAtOrNull(
           context.reader.chapter - 1,
@@ -1128,7 +1148,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     if (epName.length > 8) {
       epName = "${epName.substring(0, 8)}...";
     }
-    var pageText = "${context.reader.page}/${context.reader.maxPage}";
+    var pageText = "$page/${context.reader.maxPage}";
     var text = context.reader.widget.chapters != null
         ? "$epName : $pageText"
         : pageText;

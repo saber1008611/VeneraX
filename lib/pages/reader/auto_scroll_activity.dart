@@ -1,5 +1,6 @@
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+import 'package:venera/foundation/perf_probe.dart';
 
 /// Moves a scroll view by a caller-computed amount every frame.
 ///
@@ -30,7 +31,7 @@ class AutoScrollActivity extends ScrollActivity {
 
   bool _disposed = false;
 
-  void _tick(Duration elapsed) {
+  void _tick(Duration elapsed) => PerfProbe.sync('autoTick', () {
     // A long frame must not turn into a visible jump.
     final seconds = ((elapsed - _last).inMicroseconds / 1e6).clamp(0.0, 0.1);
     _last = elapsed;
@@ -41,7 +42,7 @@ class AutoScrollActivity extends ScrollActivity {
     } else {
       delegate.setPixels(target);
     }
-  }
+  });
 
   @override
   bool get shouldIgnorePointer => false;

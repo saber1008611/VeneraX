@@ -62,6 +62,17 @@ class ReaderJitterProbe {
     return value.endsWith('=on');
   }
 
+  /// The raw value of `name=<value>`, or null when the flag is absent.
+  ///
+  /// Used for numeric debug knobs (`autoscroll=15`), which [flag] cannot carry:
+  /// it only answers yes/no. Same file, same one-read-per-process rule.
+  static String? flagValue(String name) {
+    for (final line in _flags) {
+      if (line.startsWith('$name=')) return line.substring(name.length + 1);
+    }
+    return null;
+  }
+
   static Set<String> _loadFlags() {
     // Look in every directory the app can reach. On Android `App.dataPath` is
     // the *internal* application-support directory, which `adb` cannot write to
@@ -899,7 +910,13 @@ class ReaderJitterProbe {
     required double pixelsAfter,
     required String tag,
   }) {
-    if (!enabled) return;
+    // Independent of [enabled]: this is the one probe cheap enough to leave on
+    // in a production build (it only fires when the content extent actually
+    // changes, not per frame), and it answers the question the per-frame
+    // geometry probes cannot: whether a page entering the viewport resized the
+    // sliver, which makes Flutter correct the scroll offset and shifts
+    // everything on screen.
+    if (!ReaderJitterProbe.flag('extent', fallback: true)) return;
     _extentChanges++;
     final worst = math.max(dMin.abs(), dMax.abs());
     if (worst > _worstExtentChange) _worstExtentChange = worst;
@@ -1114,48 +1131,151 @@ class ReaderMotionTrace {
   /// a page swapping preview for texture is a *content* jump, one that does
   /// not is a *timing* jump, and the fix is completely different.
   final Float64List _t = Float64List(_capacity);
+
+  /// Drag delta the scroll position was *handed* on this frame, before any
+  /// smoothing. Compared against `d`, it splits a still frame in two:
+  /// `r > 0, d == 0` is our own redistribution holding the motion back, while
+  /// `r == 0, d == 0` means Android delivered no pointer sample at all.
+  final Float64List _r = Float64List(_capacity);
+
+  /// Screen-space Y of one page's top edge, per frame.
+  ///
+  /// [pixels] and [_d] measure the *scroll offset*. A page that is partly
+  /// scrolled off the top has to move by exactly `-d` on screen; if it does
+  /// not, the layout moved the content while the offset stood still, and that
+  /// is the only way the picture can jump with a clean position curve. The
+  /// difference is what [_yk] guards: it holds the page's identity, because a
+  /// change of anchor is not a jump.
+  final Float64List _y = Float64List(_capacity);
+  final List<String> _yk = List<String>.filled(_capacity, '');
   int _n = 0;
   Duration? _stamp;
   double? _pixels;
 
+  /// Device pixel ratio of the frame being sampled.
+  ///
+  /// Only the phase report below uses it, and it is set by the caller rather
+  /// than read from a context because [onFrame] runs in a bare frame callback.
+  double devicePixelRatio = 1.0;
+
+  // ----- Per-page residual -----
+  //
+  // [_y]/[_yk] compare one page against itself and give up when the anchor
+  // changes, which is exactly the frame a new page arrives. This tracks every
+  // laid-out page instead: each one's screen `y` minus the motion the scroll
+  // offset accounts for must be zero, on every frame, whatever else is
+  // happening. Non-zero means the layout moved content that the offset did not,
+  // and that is the only way a page can visibly shift as it enters.
+  Map<String, double> _prevPages = const {};
+  int _pageJumpCount = 0;
+  int _pageJumpSamples = 0;
+  double _pageJumpMax = 0;
+  String _pageJumpKey = '';
+  double _pageJumpAt = 0;
+  double _pageJumpDelta = 0;
+
   /// Consecutive frames with no movement, used to decide a burst is over.
   int _still = 0;
 
-  bool get _enabled => ReaderJitterProbe.flag('motion', fallback: true);
+  /// Off unless asked for.
+  ///
+  /// This used to default to on, which meant a reader with `probe=off` still
+  /// walked every laid-out page's `RenderBox` and built a `Map` on *every
+  /// frame* — tens of `localToGlobal` calls and an allocation per frame, inside
+  /// a 6.9 ms budget, on the thread that is supposed to be idle by the time the
+  /// frame is rasterised. Any measurement taken with it running was measuring
+  /// itself.
+  bool get _enabled => ReaderJitterProbe.flag('motion', fallback: false);
+
+  bool get enabled => _enabled;
 
   void reset() {
     _n = 0;
     _stamp = null;
     _pixels = null;
     _still = 0;
+    _prevPages = const {};
   }
 
   /// Feed one frame. Call from a persistent frame callback, after layout.
-  void onFrame(Duration stamp, double pixels) {
+  ///
+  /// [anchorY] is the screen-space top edge of the page crossing the viewport's
+  /// leading edge, and [anchorKey] its identity; [double.nan]/empty when no
+  /// page is straddling it. See [_y].
+  void onFrame(
+    Duration stamp,
+    double pixels, {
+    double received = double.nan,
+    double anchorY = double.nan,
+    String anchorKey = '',
+    Map<String, double> pages = const {},
+  }) {
     if (!_enabled) return;
     final lastStamp = _stamp;
     final lastPixels = _pixels;
     _stamp = stamp;
     _pixels = pixels;
-    if (lastStamp == null || lastPixels == null) return;
+    if (lastStamp == null || lastPixels == null) {
+      _prevPages = pages;
+      return;
+    }
     final dt = (stamp - lastStamp).inMicroseconds / 1000000.0;
-    if (dt <= 0) return;
+    if (dt <= 0) {
+      _prevPages = pages;
+      return;
+    }
     if (dt > 0.05) {
       // The chain was idle — no frames were produced at all — or the app was
       // backgrounded. That gap is not a sample, and reading it as one frame of
       // very slow movement would corrupt every average. Report the burst that
       // ended before it and start over from here, with the stamp already
       // advanced so the first real frame of the next drag is measured.
+      // The page comparison is skipped for the same reason: a layout that had
+      // 200 ms to settle is not a jump.
       _report();
       _n = 0;
       _still = 0;
+      _prevPages = pages;
       return;
     }
+    // Per-page residual, before the record is kept: a page that arrives on
+    // screen has to move by exactly `-delta`, and every page already on screen
+    // with it. A page missing from the previous frame is skipped, not treated
+    // as zero — it has no position to compare against yet.
+    if (pages.isNotEmpty && _prevPages.isNotEmpty) {
+      final delta = pixels - lastPixels;
+      for (final entry in pages.entries) {
+        final previous = _prevPages[entry.key];
+        if (previous == null) continue;
+        _pageJumpSamples++;
+        final residual = (entry.value - previous) + delta;
+        if (residual.abs() < 0.5) continue;
+        _pageJumpCount++;
+        if (residual.abs() > _pageJumpMax) {
+          _pageJumpMax = residual.abs();
+          _pageJumpKey = entry.key;
+          _pageJumpAt = DateTime.now().millisecondsSinceEpoch.toDouble();
+          _pageJumpDelta = residual;
+        }
+      }
+    }
+    _prevPages = pages;
     if (_n < _capacity) {
       _dt[_n] = dt;
       _d[_n] = pixels - lastPixels;
+      _r[_n] = received;
       _t[_n] = DateTime.now().millisecondsSinceEpoch.toDouble();
+      _y[_n] = anchorY;
+      _yk[_n] = anchorKey;
       _n++;
+    }
+    // Steady auto-scroll never goes still, so the "still" trigger below would
+    // never fire and nothing would ever be reported. Dump a window every ~4 s
+    // instead; the numbers are per-window averages, so they stay comparable.
+    if (_n >= 600) {
+      _report();
+      _still = 0;
+      return;
     }
     if ((pixels - lastPixels).abs() < 0.01) {
       // ~0.14 s of stillness at 144 Hz while frames are still being produced:
@@ -1180,6 +1300,28 @@ class ReaderMotionTrace {
   void _report() {
     final n = _n;
     _n = 0;
+    // Reported independently of the frame window: a jump is the one measurement
+    // that must survive a window too short to average.
+    final jumps = _pageJumpCount;
+    final samples = _pageJumpSamples;
+    final pageMax = _pageJumpMax;
+    final pageKey = _pageJumpKey;
+    final pageAt = _pageJumpAt;
+    final pageDelta = _pageJumpDelta;
+    _pageJumpCount = 0;
+    _pageJumpSamples = 0;
+    _pageJumpMax = 0;
+    _pageJumpKey = '';
+    _pageJumpAt = 0;
+    _pageJumpDelta = 0;
+    if (samples > 0) {
+      Log.info(
+        'ReaderMotion',
+        'pagejump frames=$jumps/$samples max=${pageMax.toStringAsFixed(1)}px '
+            'worst=${pageDelta.toStringAsFixed(1)}px at=${pageAt.toInt()} '
+            'page=$pageKey',
+      );
+    }
     if (n < 8) return;
     var absSum = 0.0;
     var maxDt = 0.0;
@@ -1218,6 +1360,102 @@ class ReaderMotionTrace {
           'still=$still longGaps=$longGaps bursts=$bursts',
     );
 
+    // Layout jumps: the anchor page failed to follow the offset. `jump` is the
+    // residual after subtracting the motion the offset accounts for, so a
+    // clean frame reads 0 no matter how fast the scroll is.
+    var jumpFrames = 0;
+    var anchored = 0;
+    var maxJump = 0.0;
+    var jumpSum = 0.0;
+    var maxD = 0.0;
+    final jumpAt = <int>[];
+    for (var i = 1; i < n; i++) {
+      if (_d[i].abs() > maxD) maxD = _d[i].abs();
+      if (_y[i].isNaN || _y[i - 1].isNaN) continue;
+      if (_yk[i].isEmpty || _yk[i] != _yk[i - 1]) continue;
+      anchored++;
+      final jump = (_y[i] - _y[i - 1]) + _d[i];
+      if (jump.abs() < 0.5) continue;
+      jumpFrames++;
+      jumpSum += jump.abs();
+      if (jump.abs() > maxJump) maxJump = jump.abs();
+      jumpAt.add(i);
+    }
+    // Always reported, even at zero jumps: `anchored/n` is what says whether
+    // the anchor existed at all, and a run of 0/n would otherwise look like a
+    // clean bill of health instead of a broken measurement.
+    Log.info(
+      'ReaderMotion',
+      'anchor frames=$anchored/$n jumps=$jumpFrames '
+          'maxJump=${maxJump.toStringAsFixed(1)}px '
+          'avgJump=${jumpFrames == 0 ? '0' : (jumpSum / jumpFrames).toStringAsFixed(1)}px '
+          'maxD=${maxD.toStringAsFixed(1)}px',
+    );
+
+    // Sub-pixel sampling phase.
+    //
+    // This is the one quantity that predicts the artefact the geometry probes
+    // kept missing. The page is a texture drawn at a fractional destination;
+    // the GPU bilinear-resamples it, and the interpolation weights *are* the
+    // fractional part of the destination. If the per-frame phase step is tiny,
+    // the weights sweep slowly and the whole picture pulses in sharpness at
+    // `step * fps` — at 13.02 physical px per frame and 144 Hz that is 2.9 Hz,
+    // squarely in the eye's most sensitive band. A step near 0.5 aliases to
+    // Nyquist and is invisible; a step of 0 means the offset is on the grid
+    // and nothing is resampled at all.
+    //
+    // `frac` is folded to the nearest edge (0.98 reads as 0.02) because the
+    // phase moved the same distance either way, and `frac == 0` is the healthy
+    // reading.
+    final dpr = devicePixelRatio;
+    if (dpr.isFinite && dpr > 0) {
+      var fracSum = 0.0;
+      var fracN = 0;
+      for (var i = 0; i < n; i++) {
+        if (_d[i].abs() < 0.05) continue;
+        final step = (_d[i] * dpr).abs();
+        var frac = step - step.floorToDouble();
+        if (frac > 0.5) frac = 1 - frac;
+        fracSum += frac;
+        fracN++;
+      }
+      if (fracN > 0) {
+        final meanFrac = fracSum / fracN;
+        final fps = 1 / _meanDt(n);
+        // Phase repeats every 1/meanFrac frames; its frequency is the inverse.
+        final cycleHz = meanFrac * fps;
+        Log.info(
+          'ReaderMotion',
+          'phase step=${meanFrac.toStringAsFixed(4)} '
+              'cycleHz=${cycleHz.toStringAsFixed(2)} '
+              'dpr=${dpr.toStringAsFixed(3)} '
+              '${cycleHz == 0 || cycleHz >= 12 ? 'ok' : 'LOWFREQ'}',
+        );
+      }
+    }
+    if (jumpAt.isNotEmpty) {
+      jumpAt.sort((a, b) {
+        final ja = ((_y[a] - _y[a - 1]) + _d[a]).abs();
+        final jb = ((_y[b] - _y[b - 1]) + _d[b]).abs();
+        return jb.compareTo(ja);
+      });
+      for (final i in jumpAt.take(4)) {
+        final jump = (_y[i] - _y[i - 1]) + _d[i];
+        final seq = StringBuffer();
+        for (var k = i - 2; k <= i + 2; k++) {
+          seq.write(
+            '[d=${_d[k].toStringAsFixed(1)}'
+            ' y=${_y[k].isNaN ? '-' : _y[k].toStringAsFixed(1)}]',
+          );
+        }
+        Log.info(
+          'ReaderMotion',
+          'jumpat i=$i t=${_t[i].toInt()} jump=${jump.toStringAsFixed(1)}px '
+              'page=${_yk[i]} $seq',
+        );
+      }
+    }
+
     // The four worst velocity breaks, each with the two frames either side, so
     // a burst is visible as a shape rather than a single number.
     final worst = <int>[];
@@ -1235,7 +1473,8 @@ class ReaderMotionTrace {
       for (var k = i - 2; k <= i + 2; k++) {
         seq.write(
           '[dt=${(_dt[k] * 1000).toStringAsFixed(1)}'
-          ' d=${_d[k].toStringAsFixed(1)}]',
+          ' d=${_d[k].toStringAsFixed(1)}'
+          '${_r[k].isNaN ? '' : ' r=${_r[k].toStringAsFixed(1)}'}]',
         );
       }
       Log.info(

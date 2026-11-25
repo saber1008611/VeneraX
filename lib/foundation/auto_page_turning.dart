@@ -47,23 +47,50 @@ double autoScrollWidthsPerSecond(int level) {
 
 /// Moves [distance] logical pixels plus the [carry] left from earlier frames.
 ///
-/// The step is returned unrounded. It used to be floored to whole device
-/// pixels to stop a slow scroll from resampling the page onto a new sub-pixel
-/// offset every frame. That traded a real defect for a worse one: below one
-/// device pixel per frame the floor produces a step of exactly zero, so the
-/// picture stays frozen for several frames and then jumps a whole pixel. On a
-/// slow auto-scroll that is visible as the content moving in steps, on both a
-/// 144 Hz tablet and a 120 Hz phone.
+/// The step is returned in whole device pixels once the scroll is fast enough
+/// for that to be the right answer, and untouched when it is not. The two
+/// halves of that sentence come from two different failures:
 ///
-/// The sub-pixel offset is exactly what the compositor is for: Flutter hands
-/// the layer a fractional translation and the GPU samples at that offset, so
-/// the page slides continuously instead of snapping. `carry` is kept in the
-/// signature because callers still thread it through, but it is no longer
-/// consumed.
+///  * **Flooring always** (an early build) freezes the picture for several
+///    frames and then jumps a whole pixel, because below one device pixel per
+///    frame the floor is exactly zero. Visible as stepping.
+///  * **Never snapping** (every build since) leaves the destination at a
+///    fractional device pixel, so the GPU bilinear-resamples the whole page
+///    every frame with weights equal to the fractional part. At 25 / auto-scroll
+///    the step is 13.02 physical px: the weights advance 0.02 per frame and
+///    repeat every 50 frames, i.e. the picture pulses in sharpness at **2.9 Hz**
+///    — the band the eye is most sensitive to. At 15 the step is 3.37 px, whose
+///    phase advances 0.37 per frame (~53 Hz), well above that band, which is
+///    why the slower speed never looked wrong.
+///
+/// So: above [minSnapPhysical] pixels the step is rounded to the grid (with
+/// [carry] returning the remainder, so the average speed is exact and the
+/// rounding only re-times the motion by a fraction of a frame — well above
+/// flicker frequency). Below it the step is continuous, where a fractional
+/// offset costs nothing: at that speed the phase advances more than half a
+/// turn per frame and aliases out of sight, while snapping would turn a smooth
+/// glide into a 0 / 1 px stutter.
 (double step, double carry) autoScrollStep(
   double distance,
   double carry,
   double devicePixelRatio,
 ) {
-  return (distance, 0.0);
+  if (!distance.isFinite || distance <= 0) return (distance, 0.0);
+  if (!devicePixelRatio.isFinite || devicePixelRatio <= 0) {
+    return (distance, 0.0);
+  }
+  final total = distance + carry;
+  final physical = total * devicePixelRatio;
+  if (physical < minSnapPhysical) return (distance, 0.0);
+  final whole = physical.roundToDouble();
+  if (whole <= 0) return (distance, 0.0);
+  return (whole / devicePixelRatio, total - whole / devicePixelRatio);
 }
+
+/// Per-frame distance, in physical pixels, above which a scroll step is
+/// snapped to the device pixel grid. See [autoScrollStep].
+///
+/// 1.5 leaves room for the frame time to wobble by ±10 % without flipping the
+/// slow path on and off, and keeps two whole device pixels of motion per frame
+/// clear of the boundary.
+const double minSnapPhysical = 1.5;

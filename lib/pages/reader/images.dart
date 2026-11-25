@@ -661,7 +661,7 @@ Future<ImageProvider?> _precacheImageEntry(
     context,
     entry.page,
     chapter: entry.chapter,
-    preferRaw: _kUseRawPageTextures,
+    preferRaw: _useRawPageTextures,
   );
   final started = DateTime.now();
   await precacheImage(provider, context);

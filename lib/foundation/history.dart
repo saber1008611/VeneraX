@@ -208,6 +208,12 @@ class History implements Comic {
 class HistoryManager with ChangeNotifier {
   static HistoryManager? cache;
 
+  /// True while a reader route is on screen. The comic details page listens to
+  /// this notifier and rebuilds a large grid on every progress write; that work
+  /// is invisible while the reader covers it, and its layout lands inside the
+  /// reader's frame budget. [onReadEnd] refreshes the page once on close.
+  static bool readerActive = false;
+
   HistoryManager.create();
 
   factory HistoryManager() =>
