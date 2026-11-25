@@ -4698,7 +4698,26 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // The finger is up. Anything still held back has to land before the fling
     // is created from the current offset, or the picture would jump by exactly
     // that remainder the moment the fling takes over.
-    if (_redistribute() && _carry != 0) _flushCarry();
+    //
+    // ⚠️ 这里**不能**复用 [_flushCarry]：framework 的
+    // ScrollDragController.end() 是**先** `_lastDetails = DragEndDetails`、
+    // **再**调本方法，而 activity 此刻仍是 DragScrollActivity。于是
+    // applyUserOffset → setPixels → dispatchScrollUpdateNotification 会执行
+    // `DragEndDetails as DragUpdateDetails` 强转而抛 TypeError，异常一路冒泡到
+    // ScrollableState._handleDragEnd，把紧随其后的 `super.goBallistic`（惯性）
+    // 和 `_drag.dispose()` 一起掐掉 —— 表现就是**松手即停**、拖拽控制器残留。
+    // 4.39.7 实测：连拖 6 次命中 2 次（约 1/3 的松手丢掉惯性）。
+    //
+    // 补偿位移纯属内部账、不需要对外广播，直接按物理规则落地，重绘与页码交给
+    // 紧接着创建出来的 fling / idle 活动接管。
+    if (_redistribute() && _carry != 0) {
+      final rest = _carry;
+      _carry = 0;
+      _lastStep = null;
+      final target = pixels - physics.applyPhysicsToUserOffset(this, rest);
+      correctPixels(target - applyBoundaryConditions(target));
+      notifyListeners();
+    }
     super.goBallistic(velocity);
   }
 }
