@@ -4929,15 +4929,19 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void correctPixels(double value) {
-    final delta = value - pixels;
-    if (_flingTicker != null && delta.abs() > 0.5 && _correctionLogs < 20) {
-      _correctionLogs++;
-      Log.info(
-        'ReaderFling',
-        'CORRECT d=${delta.toStringAsFixed(2)} '
-            'v=${_flingSpeed.toStringAsFixed(1)} '
-            'act=${activity.runtimeType}',
-      );
+    // `ScrollPositionWithSingleContext`'s constructor calls this before
+    // `initialPixels` is stored, so `pixels` is still null there.
+    if (hasPixels && _flingTicker != null) {
+      final delta = value - pixels;
+      if (delta.abs() > 0.5 && _correctionLogs < 20) {
+        _correctionLogs++;
+        Log.info(
+          'ReaderFling',
+          'CORRECT d=${delta.toStringAsFixed(2)} '
+              'v=${_flingSpeed.toStringAsFixed(1)} '
+              'act=${activity.runtimeType}',
+        );
+      }
     }
     super.correctPixels(value);
   }
