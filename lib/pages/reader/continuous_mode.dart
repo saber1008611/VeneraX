@@ -4476,6 +4476,23 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   double setPixels(double newPixels) {
+    // The fling's first simulated value is `simulation.x(0)`, i.e. the offset
+    // the drag stopped on, and the ticker's clock starts at its first tick — so
+    // that frame can paint zero. Whether it does depends on where the release
+    // landed relative to the frame, so the amount to add is the *shortfall*
+    // against one frame of travel, not a fixed step: measured on device, the
+    // first tick sometimes already carried a full frame (`x(dt)`) and a blind
+    // prime then produced `d=24.9 → -0.2 → 12.3` instead of `12.3, 12.0, …`.
+    // See [goBallistic].
+    if (_primeFling != 0) {
+      final expected = _primeFling;
+      _primeFling = 0;
+      final moved = newPixels - _primeBaseline;
+      final shortfall = expected - moved;
+      if (shortfall * expected > 0 && shortfall.abs() > 0.3) {
+        newPixels += shortfall;
+      }
+    }
     if (!_enabled()) return super.setPixels(newPixels);
     // In motion the offset is passed through untouched. Rounding it here is
     // what every 4.31.x build did, and it is the one thing in this file that
@@ -4644,6 +4661,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void applyUserOffset(double delta) {
+    // A fling primed but not yet ticked must not be added to the new drag's
+    // first frame.
+    _primeFling = 0;
     _received += delta;
     final redistribute = _redistribute();
     if (!redistribute) {
@@ -4667,6 +4687,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       // leaving the smoothing intact for every frame after it, because
       // `_carry == 0` only happens on the first frame of a gesture.
       _carry = delta / _gain;
+      // Reset here, not on every delta: pointer samples keep arriving until the
+      // finger lifts, so clearing per delta would hand the release a zero.
+      _contentSpeed = 0;
     } else {
       _carry += delta;
     }
@@ -4705,6 +4728,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final last = _lastStep;
     _lastStep = stamp;
     final dt = last == null ? 0.0 : (stamp - last).inMicroseconds / 1000000.0;
+    if (dt > 0 && dt <= 0.05) _lastStepDt = dt;
     if (dt <= 0 || dt > 0.05) {
       // First frame of a drag, or a genuine stall: hand everything over at once
       // rather than pretending to smooth a gap the finger did not make.
@@ -4728,6 +4752,12 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       return;
     }
     _carry -= step;
+    // Speed the *picture* was moving at, as opposed to the speed the framework
+    // infers from the pointer samples. Diagnostics only: at release they can
+    // disagree, and a fling that starts slower than the drag was moving is the
+    // other half of "stops dead when I let go".
+    _contentSpeed = _contentSpeed * 0.6 + (-step / dt) * 0.4;
+    _lastAppliedStep = -step;
     _pump();
   }
 
@@ -4747,6 +4777,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // Restarting the clock belongs to the *gesture*, not to a flush: see
     // [goBallistic], which nulls it when the finger lifts.
     if (discard || rest == 0) return;
+    _lastAppliedStep = -rest;
     super.applyUserOffset(rest);
   }
 
@@ -4805,16 +4836,116 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // `_lastStep` would make the next drag's first frame compute a `dt` from a
     // stamp taken before the gesture started.
     _stepGeneration++;
-    if (_carry != 0) {
-      final lastStep = _carry * _gain;
-      _carry = 0;
-      final target = pixels - lastStep;
-      correctPixels(
-        target.clamp(minScrollExtent, maxScrollExtent).toDouble(),
-      );
-    }
+    final carry = _carry;
+    _carry = 0;
     _lastStep = null;
+    _startReleaseProbe(carry, velocity);
     super.goBallistic(velocity);
+    // ⚠️ 4.40.11 — prime the fling's first frame.
+    //
+    // `BallisticScrollActivity` drives an `AnimationController.animateWith`
+    // whose clock starts at its *first* tick, so that tick evaluates
+    // `simulation.x(0)` — exactly the offset the drag stopped on. Measured on
+    // device (4.40.8): the frame right after release paints `d=0.0` and the next
+    // one jumps to `d=13.3`. One dead frame, then a lurch — that pair is what
+    // the release is reported as ("顿住" then "窜一下").
+    //
+    // The fix cannot be a `correctPixels` before `goBallistic`: the simulation
+    // bakes `position.pixels` into `x(0)`, so a correction made there is only
+    // part of the baseline, never extra motion. It has to be added to the first
+    // *simulated* value instead, once, in [setPixels]. That moves the release
+    // frame by exactly one frame of travel, and the frames after it continue
+    // from there — measured `d = 12.5, 12.5, 12.5, 12.0, 12.0, 11.6` against
+    // `v = 1110 px/s` (7.7 px/frame) on a swipe whose own drag frames were
+    // 8–9.5 px.
+    //
+    // Dropping the residual `carry` here costs nothing visible: it holds the
+    // smoothing's lag (a constant, `d / _gain`), and the finger is gone. Nobody
+    // can tell the picture ended ~50 px short of where the fingertip was, but
+    // everybody can see it stop for a frame.
+    if (velocity.abs() > 1 && _lastStepDt > 0) {
+      // A long last frame (a stall) would otherwise prime a huge step.
+      final dt = _lastStepDt.clamp(0.004, 0.016);
+      final expected = velocity * dt;
+      final target = pixels + expected;
+      // Priming past an extent would make `applyMoveTo` fail on the very first
+      // tick and kill the fling (it goes idle on overscroll), so leave the edge
+      // cases to the physics.
+      if (target >= minScrollExtent && target <= maxScrollExtent) {
+        _primeBaseline = pixels;
+        _primeFling = expected;
+      }
+    }
+  }
+
+  /// Displacement to add to the fling's first simulated value; see
+  /// [_primeFling]'s comment in [goBallistic].
+  double _primeFling = 0;
+
+  /// Offset at the moment the fling was created, so [setPixels] can tell how
+  /// much of one frame's travel the first tick has already counted.
+  double _primeBaseline = 0;
+
+  /// Frame interval of the last drag frame, in seconds. The fling is primed
+  /// with `velocity * this`, so it matches the cadence the drag was running at.
+  double _lastStepDt = 0;
+
+  /// Exponentially smoothed speed of the picture during the drag, for the
+  /// release diagnostic. See [_onStep].
+  double _contentSpeed = 0;
+
+  /// Pixel displacement the last drag frame actually applied. Compared against
+  /// `velocity * dt` at release: a fling that starts slower than the picture
+  /// was already moving is a visible deceleration on the lift frame.
+  double _lastAppliedStep = 0;
+
+  int _relProbeFrames = 0;
+  Duration? _relProbeStamp;
+  double? _relProbePixels;
+
+  void _startReleaseProbe(double carry, double velocity) {
+    // Deliberately *not* gated on `motion`: that switch also turns on the
+    // per-frame trace, which walks every page's render box and would be
+    // measuring itself. This probe only chains eight post-frame callbacks, so
+    // it can be left on for a real-finger test.
+    if (!ReaderJitterProbe.flag('relprobe', fallback: false)) return;
+    Log.info(
+      'ReaderRel',
+      'carry=${carry.toStringAsFixed(2)} v=${velocity.toStringAsFixed(1)} '
+          'vContent=${_contentSpeed.toStringAsFixed(1)} '
+          'lastStep=${_lastAppliedStep.toStringAsFixed(2)} '
+          'dt=${(_lastStepDt * 1000).toStringAsFixed(2)}ms '
+          'px=${pixels.toStringAsFixed(1)}',
+    );
+    _relProbeFrames = 8;
+    _relProbeStamp = null;
+    _relProbePixels = pixels;
+    SchedulerBinding.instance.scheduleFrame();
+    SchedulerBinding.instance.addPostFrameCallback(_releaseProbeStep);
+  }
+
+  void _releaseProbeStep(Duration stamp) {
+    if (_relProbeFrames <= 0 || _disposed) return;
+    _relProbeFrames--;
+    final p = hasPixels ? pixels : 0.0;
+    final lastStamp = _relProbeStamp;
+    final lastPixels = _relProbePixels;
+    _relProbeStamp = stamp;
+    _relProbePixels = p;
+    final dtMs = lastStamp == null
+        ? 0.0
+        : (stamp - lastStamp).inMicroseconds / 1000.0;
+    final d = lastPixels == null ? 0.0 : p - lastPixels;
+    Log.info(
+      'ReaderRel',
+      'left=$_relProbeFrames dt=${dtMs.toStringAsFixed(2)} '
+          'd=${d.toStringAsFixed(1)} px=${p.toStringAsFixed(1)} '
+          'act=${activity.runtimeType}',
+    );
+    if (_relProbeFrames > 0) {
+      SchedulerBinding.instance.scheduleFrame();
+      SchedulerBinding.instance.addPostFrameCallback(_releaseProbeStep);
+    }
   }
 }
 
