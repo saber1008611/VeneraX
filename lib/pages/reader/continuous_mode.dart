@@ -4639,15 +4639,15 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   void dispose() {
     _disposed = true;
     _carry = 0;
+    _stopOwnFling();
     super.dispose();
   }
 
   @override
   void applyUserOffset(double delta) {
-    // A fling created but not yet ticked must not have its lead land on the
-    // new drag: the lead advances the simulation's clock, and the drag owns the
-    // offset from here on.
-    _flingLead = 0;
+    // The finger owns the offset from here on; the own fling must stop before
+    // the drag's first delta lands, or the two would both write this frame.
+    _stopOwnFling();
     _received += delta;
     final redistribute = _redistribute();
     if (!redistribute) {
@@ -4788,21 +4788,12 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     }
     if (!fromDrag) {
       // `ScrollPosition.applyNewDimensions` re-activates the fling whenever the
-      // list measures a page and the scroll extent changes — seven times per
-      // swipe here. `BallisticScrollActivity.resetActivity` builds a fresh
-      // controller, hence a fresh ticker, whose first tick is `x(0)` again: one
-      // dead frame in the middle of a fling, every time. Same lead as a release
-      // fixes it; there is no carry to land and no speed to cap, the fling is
-      // already at the speed it should be.
-      if (velocity.abs() > 1) {
-        final dt = (_recentDts.isNotEmpty ? _recentDts.last : _lastStepDt)
-            .clamp(0.004, 0.016);
-        final expected = velocity * dt;
-        if (pixels + expected >= minScrollExtent &&
-            pixels + expected <= maxScrollExtent) {
-          _flingLead = dt;
-        }
-      }
+      // list measures a page and the scroll extent changes — several times per
+      // swipe here. When the own fling is in charge this never reaches
+      // `BallisticScrollActivity`: see [_OwnFlingScrollActivity], whose
+      // `applyNewDimensions` is deliberately a no-op, so an extent change
+      // cannot restart the motion mid-flight (and therefore cannot drop its
+      // first tick). Without the own fling, the framework gets the plain call.
       super.goBallistic(velocity);
       return;
     }
@@ -4862,9 +4853,6 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final carry = _carry;
     _carry = 0;
     _lastStep = null;
-    // Any lead left over from a fling that never built must not advance the
-    // next one's clock.
-    _flingLead = 0;
     final picture = _pictureVelocity();
     // `ScrollDragController.cancel` (the other half of the same
     // applyNewDimensions path) ends the drag with velocity 0 while the picture
@@ -4876,40 +4864,143 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
         ? picture
         : _matchFlingToPicture(velocity, picture);
     _startReleaseProbe(carry, velocity, flingVelocity, picture);
-    // Lead the simulation by one frame so its *first* tick already lands a
-    // frame's worth of travel; see [_AdvanceSimulation]. `_lastStepDt` is the
-    // interval the drag was actually running at, so the fling takes over in the
-    // same cadence instead of snapping to the nominal refresh rate.
-    if (flingVelocity.abs() > 1) {
-      final dt = (_recentDts.isNotEmpty ? _recentDts.last : _lastStepDt)
-          .clamp(0.004, 0.016);
-      final expected = flingVelocity * dt;
-      // A lead that overshoots an extent makes `applyMoveTo` fail on the first
-      // tick and kills the fling, so the edges keep the unled physics.
-      if (pixels + expected >= minScrollExtent &&
-          pixels + expected <= maxScrollExtent) {
-        _flingLead = dt;
-      }
+    // ⚠️ 4.40.21 — 松手后的运动交给 [_OwnFlingScrollActivity]，不再走
+    // `BallisticScrollActivity`。
+    //
+    // 那条路径上有两个无法从外面关掉的不连续，二者都只在松手后才显形：
+    //
+    //  1. 每次滚动范围变化（连续阅读边滚边测页高，一次滑动七八次）
+    //     `applyNewDimensions` 都会 `delegate.goBallistic(velocity)` 重建一条
+    //     fling。重建 = 新 `AnimationController` = 新 ticker，首帧
+    //     `simulation.x(0)` 恒等于当前 `pixels`，于是**冻结一帧**。上一版用
+    //     `_AdvanceSimulation` 把整条曲线前移一帧来补，但那个补丁本身又引入
+    //     了新的相位差：`x(0)` 不再是 `pixels`，而 `setPixels` 的边界判定、
+    //     `_SnapStopSimulation` 的 60 px/s 截止阈值全都按 `x` 走，于是
+    //     "提前一帧"会随重建次数累加，读起来就是松手后**猛地一窜**。
+    //
+    //  2. `BallisticScrollActivity._tick` 只要 `setPixels` 返回一次 overscroll
+    //     就 `goIdle()`，而 `x(t)` 是时间的函数，位置一旦被边缘吃掉，剩下的
+    //     时间仍在流逝——下一个 tick 的 `x` 已经跑到更远的地方。
+    //
+    // 自己驱动就没有这两个问题：每帧只有 `pixels += v * dt`，`v` 指数衰减，
+    // 起点永远是"此刻的 pixels"。范围变化不重建（activity 的
+    // `applyNewDimensions` 是空实现），撞边则把速度清零停在边上。
+    if (_ownFling && flingVelocity.abs() >= 1) {
+      _startOwnFling(flingVelocity);
+      return;
     }
     super.goBallistic(flingVelocity);
   }
 
-  /// How far the fling simulation is advanced in time on its first tick.
-  ///
-  /// `Ticker` sets its zero on the first tick after `start()`, so
-  /// `BallisticScrollActivity`'s first `setPixels` gets `simulation.x(0)` —
-  /// exactly the offset the drag stopped on — and paints a frame that does not
-  /// move. Compensating in `setPixels` made the *next* tick land `x(dt)`, which
-  /// is also where the drag had already been, so the dead frame simply moved
-  /// one frame later (measured: `26.7, -0.1, 25.9, …`). Shifting the
-  /// simulation's clock instead makes the whole curve start one frame in, and
-  /// there is no dead frame to place anywhere.
-  double _flingLead = 0;
+  // ----- Own fling -----
+  //
+  // A fling the position drives itself, instead of letting
+  // `BallisticScrollActivity` drive a `Simulation` off a `Ticker`:
+  //
+  //   `pixels += v * dt`   every frame, `v` decaying exponentially,
+  //
+  // and nothing else. Three properties fall out of writing it this way, and
+  // they are exactly the three things that were reported as wrong:
+  //
+  //  - The *first* frame after the lift already moves: `dt` comes from the
+  //    ticker's own timestamps, not from a simulation evaluated at `t = 0`
+  //    (a fresh `AnimationController` reports zero elapsed on its first tick,
+  //    so `x(0)` is where the drag stopped and the frame paints still).
+  //  - A change of content extent cannot restart it. The activity's
+  //    `applyNewDimensions` is a no-op, so the seven-odd page measurements a
+  //    swipe triggers no longer rebuild the motion (each rebuild used to move
+  //    the curve forward a frame, which is the "猛一冲" this replaces).
+  //  - Reaching an edge decelerates to a stop instead of leaving a debt. The
+  //    origin of every frame is the current `pixels`, so a strip that was
+  //    clamped at `maxScrollExtent` cannot later jump to wherever an
+  //    independent time curve had got to.
+  Ticker? _flingTicker;
+  double _flingSpeed = 0;
+  int _flingLastMicros = 0;
+  double _flingNominalDt = 0.008;
 
-  double takeFlingLead() {
-    final lead = _flingLead;
-    _flingLead = 0;
-    return lead;
+  /// 1/s. Chosen so a 2000 px/s flick travels ~590 px and reaches the 60 px/s
+  /// stop threshold in about a second — the same envelope the clamping physics
+  /// produced, which is what the hand is used to.
+  static const double _flingFriction = 3.4;
+
+  /// `ownfling=off` in `jitter_flags.txt` restores the framework's ballistic
+  /// activity for A/B.
+  bool get _ownFling => ReaderJitterProbe.flag('ownfling', fallback: true);
+
+  @override
+  Drag drag(DragStartDetails details, VoidCallback dragCancelCallback) {
+    // A touch during the fling takes over: stop before the drag's first delta,
+    // otherwise the two write the same frame.
+    _stopOwnFling();
+    return super.drag(details, dragCancelCallback);
+  }
+
+  void _startOwnFling(double velocity) {
+    _stopOwnFling();
+    if (!hasPixels || velocity.abs() < 1) {
+      goIdle();
+      return;
+    }
+    // Already at the edge the velocity points at: there is nothing to travel.
+    if (velocity > 0 ? pixels >= maxScrollExtent : pixels <= minScrollExtent) {
+      goIdle();
+      return;
+    }
+    // Match the cadence the drag was running at, so the release frame and the
+    // first fling frame cover the same distance.
+    var nominal = _recentDts.isNotEmpty ? _recentDts.last : _lastStepDt;
+    if (!(nominal > 0)) nominal = 0.008;
+    _flingNominalDt = nominal.clamp(0.004, 0.020);
+    _flingSpeed = velocity;
+    _flingLastMicros = 0;
+    beginActivity(_OwnFlingScrollActivity(this));
+    _flingTicker = context.vsync.createTicker(_onOwnFlingTick)..start();
+  }
+
+  void _onOwnFlingTick(Duration stamp) {
+    if (!hasPixels) {
+      _stopOwnFling();
+      return;
+    }
+    final micros = stamp.inMicroseconds;
+    final last = _flingLastMicros;
+    _flingLastMicros = micros;
+    var dt = last == 0 ? _flingNominalDt : (micros - last) / 1000000.0;
+    if (dt <= 0 || dt > 0.05) dt = _flingNominalDt;
+    final target = pixels + _flingSpeed * dt;
+    final lo = minScrollExtent;
+    final hi = maxScrollExtent;
+    if (target <= lo || target >= hi) {
+      // Land exactly on the edge and stop. Note what is *not* done here: the
+      // speed is not kept, so a strip that reaches the end of the loaded pages
+      // stays there even after the next chapter appends and moves the extent.
+      final edge = target.clamp(lo, hi);
+      if ((edge - pixels).abs() > 0.001) setPixels(edge);
+      _stopOwnFling();
+      goIdle();
+      return;
+    }
+    setPixels(target);
+    _flingSpeed *= math.exp(-_flingFriction * dt);
+    if (_flingSpeed.abs() < _SnapStopScrollPhysics.snapStopVelocity) {
+      _stopOwnFling();
+      goIdle();
+    }
+  }
+
+  void _stopOwnFling() {
+    final ticker = _flingTicker;
+    _flingTicker = null;
+    _flingSpeed = 0;
+    _flingLastMicros = 0;
+    if (ticker == null) return;
+    // `stop` first: disposing an active ticker trips an assert, and this is
+    // reachable from inside the tick callback. Not `canceled`, because nothing
+    // awaits this ticker's future and a cancelled one completes with an error
+    // that would surface as an unhandled async exception.
+    ticker.stop(canceled: false);
+    ticker.dispose();
   }
 
   /// Frame interval of the last drag frame, in seconds. The fling is primed
@@ -5080,12 +5171,8 @@ class _SnapStopScrollPhysics extends ScrollPhysics {
     ScrollMetrics position,
     double velocity,
   ) {
-    var simulation = super.createBallisticSimulation(position, velocity);
+    final simulation = super.createBallisticSimulation(position, velocity);
     if (simulation == null) return null;
-    if (position is _PixelSnappedScrollPosition) {
-      final lead = position.takeFlingLead();
-      if (lead > 0) simulation = _AdvanceSimulation(simulation!, lead);
-    }
     if (!ReaderJitterProbe.flag('snapstop', fallback: true)) return simulation;
     return _SnapStopSimulation(
       simulation,
@@ -5096,31 +5183,40 @@ class _SnapStopScrollPhysics extends ScrollPhysics {
   }
 }
 
-/// A simulation whose clock starts [_lead] seconds in.
+/// The activity that owns the [Ticker] behind [_PixelSnappedScrollPosition]'s
+/// own fling.
 ///
-/// `Ticker` reports zero elapsed time on its first tick, so a fling's first
-/// `x(t)` is `x(0)` — the offset the drag already sat on. Starting the curve a
-/// frame late is not fixable by adding pixels: `x(dt)` is the same place, so
-/// the still frame merely moves one frame down the road. Advancing the clock
-/// makes the first tick paint `x(lead)`, one frame's worth of travel, and every
-/// tick after it continues from there.
-class _AdvanceSimulation extends Simulation {
-  _AdvanceSimulation(this.inner, this.lead);
-
-  final Simulation inner;
-  final double lead;
-
-  @override
-  double x(double time) => inner.x(time + lead);
+/// Two overrides matter, and both are about *not* doing what the framework
+/// activity does:
+///
+///  - [applyNewDimensions] is empty. `BallisticScrollActivity` re-creates the
+///    whole simulation there (which is what made a page measurement mid-fling
+///    freeze a frame and, with the previous release's lead compensation,
+///    accumulate a jump per measurement).
+///  - [isScrolling] stays true for the whole fling, so `ScrollStart/End`
+///    notifications keep their meaning: the strip is still gliding, the reader
+///    must not treat the lift as "settled" and snap the page indicator.
+class _OwnFlingScrollActivity extends ScrollActivity {
+  _OwnFlingScrollActivity(super.delegate);
 
   @override
-  double dx(double time) => inner.dx(time + lead);
+  bool get isScrolling => true;
 
   @override
-  bool isDone(double time) => inner.isDone(time + lead);
+  bool get shouldIgnorePointer => true;
 
   @override
-  Tolerance get tolerance => inner.tolerance;
+  double get velocity => 0;
+
+  @override
+  void applyNewDimensions() {}
+
+  @override
+  void dispose() {
+    final d = delegate;
+    if (d is _PixelSnappedScrollPosition) d._stopOwnFling();
+    super.dispose();
+  }
 }
 
 class _SnapStopSimulation extends Simulation {
