@@ -580,7 +580,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
   bool isLongPressing = false;
 
   @override
-  bool get isImageZoomed => (photoViewController.scale ?? 1.0) > 1.01;
+  bool get isImageZoomed =>
+      ReaderJitterProbe.flag('zoomgate', fallback: false)
+          ? (photoViewController.scale ?? 1.0) > 1.01
+          : isZoomedIn;
 
   @override
   void initState() {
@@ -4590,6 +4593,17 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   // the sum received.
   double _carry = 0;
 
+  /// Bumped whenever the drag that owns [_carry] ends.
+  ///
+  /// A frame callback scheduled by [_pump] cannot be cancelled, so it carries
+  /// the generation it was created in and turns itself into a no-op once the
+  /// finger is up. Without this, a delta held back on the last drag frame is
+  /// applied on top of the fling on the first ballistic frame.
+  int _stepGeneration = 0;
+
+  /// Test/diagnostic accessor for the held-back delta.
+  double get currentCarry => _carry;
+
   /// Sum of the deltas [applyUserOffset] was handed since the last frame
   /// sample. Diagnostics only: it separates "the finger stopped" from "the
   /// frame arrived with nothing to move by" — see [ReaderMotionTrace].
@@ -4631,21 +4645,49 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   @override
   void applyUserOffset(double delta) {
     _received += delta;
-    if (!_redistribute()) {
+    final redistribute = _redistribute();
+    if (!redistribute) {
       // A frame callback may already be queued from while it was on; let it
       // land before handing the raw delta through, so the sum stays exact.
       if (_carry != 0) _flushCarry();
       super.applyUserOffset(delta);
       return;
     }
-    _carry += delta;
+    if (_carry == 0) {
+      // ⚠️ 4.40.8 — preload the steady state instead of ramping into it.
+      //
+      // With `_carry == 0` the first frame applies only `delta * _gain`
+      // (40 %), the second 64 %, … so a drag reaches full speed after about
+      // five frames. Measured on device as `d = 8.2, 13.3, 16.3, 18.1, 19.4`
+      // against a constant `r = -20.8`: 35 ms during which the picture trails
+      // the finger by up to 12 px, every time the finger goes down.
+      //
+      // Starting from the steady state (`delta / _gain`) makes the first frame
+      // apply exactly `delta` — the same distance the finger covered — while
+      // leaving the smoothing intact for every frame after it, because
+      // `_carry == 0` only happens on the first frame of a gesture.
+      _carry = delta / _gain;
+    } else {
+      _carry += delta;
+    }
     _pump();
   }
 
   void _pump() {
     if (_pumping) return;
     _pumping = true;
-    SchedulerBinding.instance.scheduleFrameCallback(_onStep);
+    // ⚠️ 4.40.2: the callback has to be able to tell whether the drag it was
+    // scheduled for is still the live one. `goBallistic` bumps this counter,
+    // so a callback queued a frame before the finger lifted becomes a no-op
+    // instead of applying a leftover delta into the fling.
+    final generation = _stepGeneration;
+    SchedulerBinding.instance.scheduleFrameCallback((stamp) {
+      if (generation != _stepGeneration) {
+        _pumping = false;
+        return;
+      }
+      _onStep(stamp);
+    });
     // The callback above runs on the next vsync, but only if one is scheduled.
     // While a drag is in progress the scrollable schedules frames anyway; the
     // explicit request is what keeps the last few remaining pixels from
@@ -4656,6 +4698,10 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   void _onStep(Duration stamp) {
     _pumping = false;
     if (_disposed || !hasPixels) return;
+    // ⚠️ 4.40.1: the finger may lift while a callback is already queued.
+    // `_pump` stamps each callback with [_stepGeneration] and `goBallistic`
+    // bumps it, so the guard lives there; reaching this point means the drag
+    // is still the live one.
     final last = _lastStep;
     _lastStep = stamp;
     final dt = last == null ? 0.0 : (stamp - last).inMicroseconds / 1000000.0;
@@ -4688,7 +4734,18 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   void _flushCarry({bool discard = false}) {
     final rest = _carry;
     _carry = 0;
-    _lastStep = null;
+    // ⚠️ 4.40.5 — DO NOT clear `_lastStep` here. That single line was the
+    // whole bug: [_onStep] treats `last == null` as "first frame of a drag",
+    // forces `dt = 0`, and lands in the `dt <= 0` branch which calls *this*
+    // method again. So every frame cleared the stamp, every next frame saw
+    // `null` again, and the entire redistribution never smoothed anything —
+    // it just dumped the whole `_carry` in one frame, which is exactly the
+    // raw 0 / 3x delivery it exists to remove. Measured on device:
+    // `ReaderStep dt=0.00ms last=null` + `ReaderFlush rest=-20.84` on every
+    // single frame of a drag.
+    //
+    // Restarting the clock belongs to the *gesture*, not to a flush: see
+    // [goBallistic], which nulls it when the finger lifts.
     if (discard || rest == 0) return;
     super.applyUserOffset(rest);
   }
@@ -4710,14 +4767,53 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     //
     // 补偿位移纯属内部账、不需要对外广播，直接按物理规则落地，重绘与页码交给
     // 紧接着创建出来的 fling / idle 活动接管。
-    if (_redistribute() && _carry != 0) {
-      final rest = _carry;
+    // ⚠️ 4.40.5 — the remaining `_carry` is NOT applied here any more.
+    //
+    // Now that the redistribution actually runs (see [_flushCarry]), `_carry`
+    // reaches a steady state of `d / _gain` — about **-51 logical px** at the
+    // observed 20.4 px/frame. It used to be zero on every frame, so dumping it
+    // here was free; with the fix in place it is one extra 51 px jump on the
+    // exact frame the finger lifts, measured as `d=40.3` between frames of
+    // `d=21.1` (`ReaderMotion break`, 4.40.5 build). Three times a normal step
+    // on the frame the eye is most likely to notice.
+    //
+    // Dropping it costs one drag 51 px of travel — 2.8 % of the screen width,
+    // and only the last part of the *last* frame of the gesture, since the
+    // fling takes over from the current offset immediately after. It does not
+    // accumulate: `_carry` restarts at zero on every new drag.
+    //
+    // But dropping the *whole* thing also froze the release frame itself:
+    // `ReaderMotion break` then read `d=0.0` next to `r=-11.9`, i.e. the last
+    // delta the finger delivered was thrown away on the frame where the fling
+    // had not started yet. So exactly one frame's worth — `_carry * _gain`,
+    // the same amount [_onStep] would have applied — is landed here, and only
+    // the surplus is discarded. That keeps the release frame indistinguishable
+    // from the ones before it while still capping the correction at ~20 px.
+    //
+    // `correctPixels` is used rather than `applyUserOffset` for the reason in
+    // the original note below: framework's ScrollDragController.end() assigns
+    // `_lastDetails = DragEndDetails` *before* calling this, while the activity
+    // is still DragScrollActivity, so `applyUserOffset` → `setPixels` →
+    // `dispatchScrollUpdateNotification` throws `DragEndDetails as
+    // DragUpdateDetails`; the exception aborts `super.goBallistic` and the
+    // fling is lost (measured 2/6 drags on 4.39.7). `correctPixels` never goes
+    // through `setPixels`, so it cannot raise that cast.
+    //
+    // ⚠️ 4.40.1: the clear has to happen even when `_redistribute()` is off or
+    // `_carry` happens to be zero-but-`_lastStep`-set. Leaving either behind
+    // lets [_onStep] apply a leftover delta into the fling, and leaving
+    // `_lastStep` would make the next drag's first frame compute a `dt` from a
+    // stamp taken before the gesture started.
+    _stepGeneration++;
+    if (_carry != 0) {
+      final lastStep = _carry * _gain;
       _carry = 0;
-      _lastStep = null;
-      final target = pixels - physics.applyPhysicsToUserOffset(this, rest);
-      correctPixels(target - applyBoundaryConditions(target));
-      notifyListeners();
+      final target = pixels - lastStep;
+      correctPixels(
+        target.clamp(minScrollExtent, maxScrollExtent).toDouble(),
+      );
     }
+    _lastStep = null;
     super.goBallistic(velocity);
   }
 }
@@ -4759,6 +4855,7 @@ class _SnapStopScrollPhysics extends ScrollPhysics {
   ) {
     final simulation = super.createBallisticSimulation(position, velocity);
     if (simulation == null) return null;
+    if (!ReaderJitterProbe.flag('snapstop', fallback: true)) return simulation;
     return _SnapStopSimulation(
       simulation,
       snapStopVelocity,

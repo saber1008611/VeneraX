@@ -15,6 +15,7 @@ import 'package:venera/pages/reader/banded_page.dart';
 import 'package:venera/foundation/image_enhance/acnet_benchmark.dart';
 import 'package:venera/foundation/image_enhance/acnet_ncnn.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/reader_jitter_probe.dart';
 import 'package:venera/foundation/reader_texture.dart';
 
 /// Where one reader page sits in the super-resolution pipeline.
@@ -986,7 +987,11 @@ class AcnetUpscaler {
   bool _warnedTooLarge = false;
 
   /// Whether the user turned the feature on.
-  bool get isEnabled => appdata.settings['enableReaderAcnetUpscale'] == true;
+  /// TEMPORARY A/B (4.39.9): `acnet=off` in jitter_flags.txt disables the
+  /// upscaler entirely, for one-bijective-binary A/B runs of the frame log.
+  bool get isEnabled =>
+      appdata.settings['enableReaderAcnetUpscale'] == true &&
+      ReaderJitterProbe.flag('acnet', fallback: true);
 
   static Timer? _scrollIdleTimer;
 
@@ -1323,7 +1328,15 @@ class AcnetUpscaler {
   String? _ncnnParamPath;
   String? _ncnnBinPath;
 
-  static String get _cacheDir => '${App.cachePath}/acnet_upscale';
+  /// TEMPORARY A/B (4.39.9): `acnetcache=off` in jitter_flags.txt points the
+  /// cache at a fresh directory, which forces a full chapter to run through the
+  /// model again. That is the only way to reproduce "the reader stutters" from
+  /// a cold cache without root access to the private cache dir, and the frame
+  /// log implicates a running inference batch (177 of 205 slow frames landed in
+  /// the 40 s after the model started). Revert together with the flag.
+  static String get _cacheDir =>
+      '${App.cachePath}/'
+      '${ReaderJitterProbe.flag('acnetcache', fallback: true) ? 'acnet_upscale' : 'acnet_upscale_a'}';
 
   /// Copies the bundled model out of the asset bundle on first use.
   ///
