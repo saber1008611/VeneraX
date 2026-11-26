@@ -4476,23 +4476,6 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   double setPixels(double newPixels) {
-    // The fling's first simulated value is `simulation.x(0)`, i.e. the offset
-    // the drag stopped on, and the ticker's clock starts at its first tick — so
-    // that frame can paint zero. Whether it does depends on where the release
-    // landed relative to the frame, so the amount to add is the *shortfall*
-    // against one frame of travel, not a fixed step: measured on device, the
-    // first tick sometimes already carried a full frame (`x(dt)`) and a blind
-    // prime then produced `d=24.9 → -0.2 → 12.3` instead of `12.3, 12.0, …`.
-    // See [goBallistic].
-    if (_primeFling != 0) {
-      final expected = _primeFling;
-      _primeFling = 0;
-      final moved = newPixels - _primeBaseline;
-      final shortfall = expected - moved;
-      if (shortfall * expected > 0 && shortfall.abs() > 0.3) {
-        newPixels += shortfall;
-      }
-    }
     if (!_enabled()) return super.setPixels(newPixels);
     // In motion the offset is passed through untouched. Rounding it here is
     // what every 4.31.x build did, and it is the one thing in this file that
@@ -4661,9 +4644,10 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void applyUserOffset(double delta) {
-    // A fling primed but not yet ticked must not be added to the new drag's
-    // first frame.
-    _primeFling = 0;
+    // A fling created but not yet ticked must not have its lead land on the
+    // new drag: the lead advances the simulation's clock, and the drag owns the
+    // offset from here on.
+    _flingLead = 0;
     _received += delta;
     final redistribute = _redistribute();
     if (!redistribute) {
@@ -4690,6 +4674,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       // Reset here, not on every delta: pointer samples keep arriving until the
       // finger lifts, so clearing per delta would hand the release a zero.
       _contentSpeed = 0;
+      _recentSteps.clear();
+      _recentDts.clear();
     } else {
       _carry += delta;
     }
@@ -4758,6 +4744,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // other half of "stops dead when I let go".
     _contentSpeed = _contentSpeed * 0.6 + (-step / dt) * 0.4;
     _lastAppliedStep = -step;
+    _recordStep(-step, dt);
     _pump();
   }
 
@@ -4778,11 +4765,47 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // [goBallistic], which nulls it when the finger lifts.
     if (discard || rest == 0) return;
     _lastAppliedStep = -rest;
+    if (_lastStepDt > 0) _recordStep(-rest, _lastStepDt);
     super.applyUserOffset(rest);
   }
 
   @override
   void goBallistic(double velocity) {
+    // ⚠️ 4.40.17 measured: one swipe produced *four* goBallistic calls with a
+    // decaying velocity (2812 → 2347 → 1463 → 1221 px/s) and 200-580 px of
+    // travel between them, i.e. the framework re-creates the fling while one is
+    // already running. Shaping those too re-applies the lead from an offset
+    // that is already mid-fling, which produced `d = 0.0, 32.3, 15.5, …` — a
+    // dead frame followed by a double-length one, exactly the "顿一下再窜一下"
+    // this whole change set is meant to remove. Only the end of a *drag* is a
+    // release; anything else is passed straight through.
+    final fromDrag = activity is DragScrollActivity;
+    if (ReaderJitterProbe.flag('relprobe', fallback: false)) {
+      Log.info(
+        'ReaderRel',
+        'enter v=${velocity.toStringAsFixed(1)} act=${activity.runtimeType}',
+      );
+    }
+    if (!fromDrag) {
+      // `ScrollPosition.applyNewDimensions` re-activates the fling whenever the
+      // list measures a page and the scroll extent changes — seven times per
+      // swipe here. `BallisticScrollActivity.resetActivity` builds a fresh
+      // controller, hence a fresh ticker, whose first tick is `x(0)` again: one
+      // dead frame in the middle of a fling, every time. Same lead as a release
+      // fixes it; there is no carry to land and no speed to cap, the fling is
+      // already at the speed it should be.
+      if (velocity.abs() > 1) {
+        final dt = (_recentDts.isNotEmpty ? _recentDts.last : _lastStepDt)
+            .clamp(0.004, 0.016);
+        final expected = velocity * dt;
+        if (pixels + expected >= minScrollExtent &&
+            pixels + expected <= maxScrollExtent) {
+          _flingLead = dt;
+        }
+      }
+      super.goBallistic(velocity);
+      return;
+    }
     // The finger is up. Anything still held back has to land before the fling
     // is created from the current offset, or the picture would jump by exactly
     // that remainder the moment the fling takes over.
@@ -4839,52 +4862,55 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final carry = _carry;
     _carry = 0;
     _lastStep = null;
-    _startReleaseProbe(carry, velocity);
-    super.goBallistic(velocity);
-    // ⚠️ 4.40.11 — prime the fling's first frame.
-    //
-    // `BallisticScrollActivity` drives an `AnimationController.animateWith`
-    // whose clock starts at its *first* tick, so that tick evaluates
-    // `simulation.x(0)` — exactly the offset the drag stopped on. Measured on
-    // device (4.40.8): the frame right after release paints `d=0.0` and the next
-    // one jumps to `d=13.3`. One dead frame, then a lurch — that pair is what
-    // the release is reported as ("顿住" then "窜一下").
-    //
-    // The fix cannot be a `correctPixels` before `goBallistic`: the simulation
-    // bakes `position.pixels` into `x(0)`, so a correction made there is only
-    // part of the baseline, never extra motion. It has to be added to the first
-    // *simulated* value instead, once, in [setPixels]. That moves the release
-    // frame by exactly one frame of travel, and the frames after it continue
-    // from there — measured `d = 12.5, 12.5, 12.5, 12.0, 12.0, 11.6` against
-    // `v = 1110 px/s` (7.7 px/frame) on a swipe whose own drag frames were
-    // 8–9.5 px.
-    //
-    // Dropping the residual `carry` here costs nothing visible: it holds the
-    // smoothing's lag (a constant, `d / _gain`), and the finger is gone. Nobody
-    // can tell the picture ended ~50 px short of where the fingertip was, but
-    // everybody can see it stop for a frame.
-    if (velocity.abs() > 1 && _lastStepDt > 0) {
-      // A long last frame (a stall) would otherwise prime a huge step.
-      final dt = _lastStepDt.clamp(0.004, 0.016);
-      final expected = velocity * dt;
-      final target = pixels + expected;
-      // Priming past an extent would make `applyMoveTo` fail on the very first
-      // tick and kill the fling (it goes idle on overscroll), so leave the edge
-      // cases to the physics.
-      if (target >= minScrollExtent && target <= maxScrollExtent) {
-        _primeBaseline = pixels;
-        _primeFling = expected;
+    // Any lead left over from a fling that never built must not advance the
+    // next one's clock.
+    _flingLead = 0;
+    final picture = _pictureVelocity();
+    // `ScrollDragController.cancel` (the other half of the same
+    // applyNewDimensions path) ends the drag with velocity 0 while the picture
+    // is still moving at `picture` — six times in one recording. Handing 0 to
+    // the physics stops the strip dead on the frame the finger is still on the
+    // glass, which is reported as "顿住". A finger that genuinely stopped has
+    // `picture ≈ 0` and still gets 0.
+    final flingVelocity = velocity.abs() < 1 && picture.abs() >= 80
+        ? picture
+        : _matchFlingToPicture(velocity, picture);
+    _startReleaseProbe(carry, velocity, flingVelocity, picture);
+    // Lead the simulation by one frame so its *first* tick already lands a
+    // frame's worth of travel; see [_AdvanceSimulation]. `_lastStepDt` is the
+    // interval the drag was actually running at, so the fling takes over in the
+    // same cadence instead of snapping to the nominal refresh rate.
+    if (flingVelocity.abs() > 1) {
+      final dt = (_recentDts.isNotEmpty ? _recentDts.last : _lastStepDt)
+          .clamp(0.004, 0.016);
+      final expected = flingVelocity * dt;
+      // A lead that overshoots an extent makes `applyMoveTo` fail on the first
+      // tick and kills the fling, so the edges keep the unled physics.
+      if (pixels + expected >= minScrollExtent &&
+          pixels + expected <= maxScrollExtent) {
+        _flingLead = dt;
       }
     }
+    super.goBallistic(flingVelocity);
   }
 
-  /// Displacement to add to the fling's first simulated value; see
-  /// [_primeFling]'s comment in [goBallistic].
-  double _primeFling = 0;
+  /// How far the fling simulation is advanced in time on its first tick.
+  ///
+  /// `Ticker` sets its zero on the first tick after `start()`, so
+  /// `BallisticScrollActivity`'s first `setPixels` gets `simulation.x(0)` —
+  /// exactly the offset the drag stopped on — and paints a frame that does not
+  /// move. Compensating in `setPixels` made the *next* tick land `x(dt)`, which
+  /// is also where the drag had already been, so the dead frame simply moved
+  /// one frame later (measured: `26.7, -0.1, 25.9, …`). Shifting the
+  /// simulation's clock instead makes the whole curve start one frame in, and
+  /// there is no dead frame to place anywhere.
+  double _flingLead = 0;
 
-  /// Offset at the moment the fling was created, so [setPixels] can tell how
-  /// much of one frame's travel the first tick has already counted.
-  double _primeBaseline = 0;
+  double takeFlingLead() {
+    final lead = _flingLead;
+    _flingLead = 0;
+    return lead;
+  }
 
   /// Frame interval of the last drag frame, in seconds. The fling is primed
   /// with `velocity * this`, so it matches the cadence the drag was running at.
@@ -4899,11 +4925,79 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   /// was already moving is a visible deceleration on the lift frame.
   double _lastAppliedStep = 0;
 
+  /// The last few drag frames: signed displacement and the interval that
+  /// produced it. Their ratio is the speed the *picture* was moving at, which
+  /// is what the eye tracks — the framework's fling velocity is derived from
+  /// raw pointer samples and routinely disagrees by 50-80 % in either
+  /// direction (measured), which is the "lurch" at release.
+  final List<double> _recentSteps = <double>[];
+  final List<double> _recentDts = <double>[];
+
+  static const int _recentWindow = 3;
+
   int _relProbeFrames = 0;
   Duration? _relProbeStamp;
   double? _relProbePixels;
 
-  void _startReleaseProbe(double carry, double velocity) {
+  void _recordStep(double step, double dt) {
+    _recentSteps.add(step);
+    _recentDts.add(dt);
+    if (_recentSteps.length > _recentWindow) {
+      _recentSteps.removeAt(0);
+      _recentDts.removeAt(0);
+    }
+  }
+
+  /// Signed speed of the picture over the last [_recentWindow] drag frames.
+  ///
+  /// A single frame is a bad estimator — Android delivers pointer samples in
+  /// batches, so one frame takes 0 px and the next takes 3x — which is exactly
+  /// why the window is more than one. Returns 0 when there is nothing to go on.
+  double _pictureVelocity() {
+    if (_recentSteps.isEmpty) return 0;
+    double sum = 0;
+    double time = 0;
+    for (var i = 0; i < _recentSteps.length; i++) {
+      sum += _recentSteps[i];
+      time += _recentDts[i];
+    }
+    if (time <= 0) return 0;
+    return sum / time;
+  }
+
+  /// Caps the framework's fling velocity so the first fling frame does not move
+  /// further than the frames before it.
+  ///
+  /// Releasing a drag hands the fling whatever `VelocityTracker` made of the
+  /// raw pointer samples. Measured against the picture's own speed on this
+  /// device, that number came out anywhere between 0.74x and 1.83x — and the
+  /// high side is the "窜一下" at release: the eye is following a picture that
+  /// moves a constant amount per frame, and then one frame moves 80 % further
+  /// and the next *slows down again* as the fling decays from that inflated
+  /// start. Capping at 1.3x keeps the take-off continuous while still letting a
+  /// real flick carry (`_gain` smoothing means the picture always trails the
+  /// pointer slightly, so the tail of a *fast* flick reads a little low).
+  ///
+  /// Deliberately one-sided: a fling slower than the picture only decelerates,
+  /// which reads as the fling doing its job, and lifting the speed would make
+  /// short drags coast when the finger meant to stop.
+  static double _matchFlingToPicture(double velocity, double picture) {
+    if (velocity.abs() <= 1) return velocity;
+    // Below this, the window is noise (a near-stopped finger), not a speed.
+    if (picture.abs() < 80) return velocity;
+    // Opposite signs mean the two disagree about direction, not about speed.
+    if (velocity.sign != picture.sign) return velocity;
+    final cap = picture.abs() * 1.3 + 40;
+    if (velocity.abs() <= cap) return velocity;
+    return velocity.sign * cap;
+  }
+
+  void _startReleaseProbe(
+    double carry,
+    double velocity,
+    double flingVelocity,
+    double picture,
+  ) {
     // Deliberately *not* gated on `motion`: that switch also turns on the
     // per-frame trace, which walks every page's render box and would be
     // measuring itself. This probe only chains eight post-frame callbacks, so
@@ -4912,6 +5006,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     Log.info(
       'ReaderRel',
       'carry=${carry.toStringAsFixed(2)} v=${velocity.toStringAsFixed(1)} '
+          'vPic=${picture.toStringAsFixed(1)} '
+          'vFling=${flingVelocity.toStringAsFixed(1)} '
           'vContent=${_contentSpeed.toStringAsFixed(1)} '
           'lastStep=${_lastAppliedStep.toStringAsFixed(2)} '
           'dt=${(_lastStepDt * 1000).toStringAsFixed(2)}ms '
@@ -4984,8 +5080,12 @@ class _SnapStopScrollPhysics extends ScrollPhysics {
     ScrollMetrics position,
     double velocity,
   ) {
-    final simulation = super.createBallisticSimulation(position, velocity);
+    var simulation = super.createBallisticSimulation(position, velocity);
     if (simulation == null) return null;
+    if (position is _PixelSnappedScrollPosition) {
+      final lead = position.takeFlingLead();
+      if (lead > 0) simulation = _AdvanceSimulation(simulation!, lead);
+    }
     if (!ReaderJitterProbe.flag('snapstop', fallback: true)) return simulation;
     return _SnapStopSimulation(
       simulation,
@@ -4994,6 +5094,33 @@ class _SnapStopScrollPhysics extends ScrollPhysics {
       max: position.maxScrollExtent,
     );
   }
+}
+
+/// A simulation whose clock starts [_lead] seconds in.
+///
+/// `Ticker` reports zero elapsed time on its first tick, so a fling's first
+/// `x(t)` is `x(0)` — the offset the drag already sat on. Starting the curve a
+/// frame late is not fixable by adding pixels: `x(dt)` is the same place, so
+/// the still frame merely moves one frame down the road. Advancing the clock
+/// makes the first tick paint `x(lead)`, one frame's worth of travel, and every
+/// tick after it continues from there.
+class _AdvanceSimulation extends Simulation {
+  _AdvanceSimulation(this.inner, this.lead);
+
+  final Simulation inner;
+  final double lead;
+
+  @override
+  double x(double time) => inner.x(time + lead);
+
+  @override
+  double dx(double time) => inner.dx(time + lead);
+
+  @override
+  bool isDone(double time) => inner.isDone(time + lead);
+
+  @override
+  Tolerance get tolerance => inner.tolerance;
 }
 
 class _SnapStopSimulation extends Simulation {
