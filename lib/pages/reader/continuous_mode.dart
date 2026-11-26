@@ -4852,6 +4852,25 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _stepGeneration++;
     final carry = _carry;
     _carry = 0;
+    // 4.40.24 — land exactly one frame of the drag's smoothing lag.
+    //
+    // `_onStep` holds `d / _gain` in `_carry` at steady state and applies
+    // `carry * _gain == d` every frame. 4.40.11 dropped the whole remainder on
+    // release because a `correctPixels` there used to stack with the fling's
+    // own first step; 4.40.12 replaced it with a primed simulation, and 4.40.21
+    // removed that simulation entirely (the own fling moves on frame one).
+    // Nothing landed the carry since. On a quick flick it is ~2.5 drag frames
+    // of travel, so the release loses one frame's step while the fling starts
+    // at full speed — the residual "stop, then lurch". Land one frame only and
+    // discard the rest; `correctPixels` keeps the DragEndDetails cast out of
+    // the picture (see the note above).
+    if (ReaderJitterProbe.flag('carryland', fallback: true) &&
+        carry != 0 &&
+        hasPixels) {
+      final lastStep = carry * _gain;
+      final target = pixels - lastStep;
+      correctPixels(target.clamp(minScrollExtent, maxScrollExtent).toDouble());
+    }
     _lastStep = null;
     final picture = _pictureVelocity();
     // `ScrollDragController.cancel` (the other half of the same
@@ -4919,6 +4938,60 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   int _flingLastMicros = 0;
   double _flingNominalDt = 0.008;
 
+  /// Last fling frame displacements, oldest first, for anomaly detection.
+  /// Fixed-size so the per-frame path allocates nothing. Only printed when a
+  /// 0/2x pair is actually seen — a plain logcat then tells us whether a
+  /// residual stutter came from here or from a layout change further up.
+  static const int _flingHistory = 12;
+  final List<double> _flingFrameD = List<double>.filled(_flingHistory, 0);
+  final List<double> _flingFrameDt = List<double>.filled(_flingHistory, 0);
+  int _flingFrameCount = 0;
+  int _flingAnomalyLogs = 0;
+
+  void _recordOwnFlingFrame(double d, double dt, double speed) {
+    final n = _flingFrameCount;
+    if (n < _flingHistory) {
+      _flingFrameD[n] = d;
+      _flingFrameDt[n] = dt;
+      _flingFrameCount = n + 1;
+    } else {
+      for (var i = 1; i < _flingHistory; i++) {
+        _flingFrameD[i - 1] = _flingFrameD[i];
+        _flingFrameDt[i - 1] = _flingFrameDt[i];
+      }
+      _flingFrameD[_flingHistory - 1] = d;
+      _flingFrameDt[_flingHistory - 1] = dt;
+    }
+    if (n < 3 || _flingAnomalyLogs >= 12) return;
+    // A frame that barely moved, sandwiched between two normal ones, is the
+    // exact signature of "停一拍". Report it with the surrounding cadence so
+    // we can tell a ticker gap from a position correction or a snapped step.
+    final i = math.min(_flingFrameCount, _flingHistory) - 2;
+    final mid = _flingFrameD[i].abs();
+    final before = _flingFrameD[i - 1].abs();
+    final after = _flingFrameD[i + 1].abs();
+    final scale = math.max(before, after);
+    if (scale < 6 || mid > scale * 0.3) return;
+    _flingAnomalyLogs++;
+    final ds = StringBuffer();
+    final dts = StringBuffer();
+    final start = 0;
+    for (var k = start; k < math.min(_flingFrameCount, _flingHistory); k++) {
+      if (k > start) {
+        ds.write(',');
+        dts.write(',');
+      }
+      ds.write(_flingFrameD[k].toStringAsFixed(1));
+      dts.write((_flingFrameDt[k] * 1000).toStringAsFixed(1));
+    }
+    Log.info(
+      'ReaderFling',
+      'ANOM d=[$ds] dt=[$dts] v=${speed.toStringAsFixed(0)} '
+          'ext=[${minScrollExtent.toStringAsFixed(0)},'
+          '${maxScrollExtent.toStringAsFixed(0)}]',
+    );
+  }
+
   /// Reported through [_OwnFlingScrollActivity.velocity]; see the note there.
   double get _ownFlingVelocity => _flingSpeed;
 
@@ -4981,6 +5054,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _flingNominalDt = nominal.clamp(0.004, 0.020);
     _flingSpeed = velocity;
     _flingLastMicros = 0;
+    _flingFrameCount = 0;
     beginActivity(_OwnFlingScrollActivity(this));
     _flingTicker = context.vsync.createTicker(_onOwnFlingTick)..start();
   }
@@ -4995,20 +5069,27 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _flingLastMicros = micros;
     var dt = last == 0 ? _flingNominalDt : (micros - last) / 1000000.0;
     if (dt <= 0 || dt > 0.05) dt = _flingNominalDt;
-    final target = pixels + _flingSpeed * dt;
+    final speed = _flingSpeed;
+    final before = pixels;
+    final target = before + speed * dt;
     final lo = minScrollExtent;
     final hi = maxScrollExtent;
-    if (target <= lo || target >= hi) {
+    final atEdge = target <= lo || target >= hi;
+    if (atEdge) {
       // Land exactly on the edge and stop. Note what is *not* done here: the
       // speed is not kept, so a strip that reaches the end of the loaded pages
       // stays there even after the next chapter appends and moves the extent.
       final edge = target.clamp(lo, hi);
-      if ((edge - pixels).abs() > 0.001) setPixels(edge);
+      if ((edge - before).abs() > 0.001) setPixels(edge);
+    } else {
+      setPixels(target);
+    }
+    _recordOwnFlingFrame(pixels - before, dt, speed);
+    if (atEdge) {
       _stopOwnFling();
       goIdle();
       return;
     }
-    setPixels(target);
     _flingSpeed *= math.exp(-_flingFriction * dt);
     if (_flingSpeed.abs() < _SnapStopScrollPhysics.snapStopVelocity) {
       _stopOwnFling();
