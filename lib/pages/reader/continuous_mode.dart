@@ -1011,6 +1011,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
             ImageDownloader.imageCacheKey(pageKey, sourceKey, reader.cid, eid),
       ),
     );
+    // Cloud-library pages are not on disk yet, so the header pass above finds
+    // only a fraction of them. Warm a bounded prefix at preload priority so
+    // their sizes are known before the sliver pins their heights. Online
+    // sources are skipped inside [RemoteSizePrefetch.run].
+    unawaited(
+      RemoteSizePrefetch.run(
+        images,
+        sourceKey: sourceKey,
+        cid: reader.cid,
+        eid: eid,
+      ),
+    );
   }
 
   Future<List<String>> _loadContinuousChapterImages(int chapter) async {

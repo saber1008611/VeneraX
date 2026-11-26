@@ -96,6 +96,8 @@ part 'gesture.dart';
 
 part 'comic_image.dart';
 
+part 'remote_size_prefetch.dart';
+
 part 'raw_page_image.dart';
 
 part 'loading.dart';

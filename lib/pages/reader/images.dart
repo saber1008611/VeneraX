@@ -83,6 +83,14 @@ class _ReaderImagesState extends State<_ReaderImages> {
           ),
         ),
       );
+      unawaited(
+        RemoteSizePrefetch.run(
+          images,
+          sourceKey: sourceKey,
+          cid: reader.cid,
+          eid: eid,
+        ),
+      );
     }
     if (reader.effectiveSetting('adaptiveReading') == true &&
         reader._adaptiveLayout == null) {
