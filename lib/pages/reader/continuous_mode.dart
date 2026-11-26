@@ -4919,6 +4919,29 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   int _flingLastMicros = 0;
   double _flingNominalDt = 0.008;
 
+  /// Reported through [_OwnFlingScrollActivity.velocity]; see the note there.
+  double get _ownFlingVelocity => _flingSpeed;
+
+  /// Silent position corrections during a fling are the exact signature of the
+  /// `velocity == 0` bug fixed in 4.40.22. Log the first few so a regression is
+  /// visible in a plain logcat, with no flag to enable.
+  int _correctionLogs = 0;
+
+  @override
+  void correctPixels(double value) {
+    final delta = value - pixels;
+    if (_flingTicker != null && delta.abs() > 0.5 && _correctionLogs < 20) {
+      _correctionLogs++;
+      Log.info(
+        'ReaderFling',
+        'CORRECT d=${delta.toStringAsFixed(2)} '
+            'v=${_flingSpeed.toStringAsFixed(1)} '
+            'act=${activity.runtimeType}',
+      );
+    }
+    super.correctPixels(value);
+  }
+
   /// 1/s. Chosen so a 2000 px/s flick travels ~590 px and reaches the 60 px/s
   /// stop threshold in about a second — the same envelope the clamping physics
   /// produced, which is what the hand is used to.
@@ -5205,8 +5228,33 @@ class _OwnFlingScrollActivity extends ScrollActivity {
   @override
   bool get shouldIgnorePointer => true;
 
+  /// ⚠️ 4.40.22 — must be the live fling speed, never a constant 0.
+  ///
+  /// `ScrollPosition.correctForNewDimensions` passes this to
+  /// `ScrollPhysics.adjustPositionForNewDimensions`, and
+  /// `RangeMaintainingScrollPhysics` reads it like this:
+  ///
+  /// ```dart
+  /// if (velocity != 0.0) {
+  ///   // Don't try to adjust an animating position, the jumping around
+  ///   // would be distracting.
+  ///   maintainOverscroll = false;
+  ///   enforceBoundary = false;
+  /// }
+  /// ```
+  ///
+  /// With a hardcoded 0 the framework treats every page measurement during a
+  /// fling as "the strip is at rest" and silently `correctPixels`es it back
+  /// into range — `correctPixels` does **not** call `notifyListeners`, so the
+  /// viewport keeps painting the old offset for that frame ("停一拍") and the
+  /// next tick has to cover both the correction and its own step ("猛一冲").
+  /// `BallisticScrollActivity` reports `_controller.velocity` here for exactly
+  /// this reason.
   @override
-  double get velocity => 0;
+  double get velocity {
+    final d = delegate;
+    return d is _PixelSnappedScrollPosition ? d._ownFlingVelocity : 0;
+  }
 
   @override
   void applyNewDimensions() {}
