@@ -4971,25 +4971,31 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final before = _flingFrameD[i - 1].abs();
     final after = _flingFrameD[i + 1].abs();
     final scale = math.max(before, after);
-    if (scale < 6 || mid > scale * 0.3) return;
+    if (scale < 6 || mid > scale * 0.55) return;
     _flingAnomalyLogs++;
+    Log.info(
+      'ReaderFling',
+      'ANOM ${_formatFlingFrames()} v=${speed.toStringAsFixed(0)} '
+          'ext=[${minScrollExtent.toStringAsFixed(0)},'
+          '${maxScrollExtent.toStringAsFixed(0)}]',
+    );
+  }
+
+  /// Every fling's last [_flingHistory] frames, formatted for the log.
+  /// Called once when a fling stops, not per frame, so the allocation is free.
+  String _formatFlingFrames() {
     final ds = StringBuffer();
     final dts = StringBuffer();
-    final start = 0;
-    for (var k = start; k < math.min(_flingFrameCount, _flingHistory); k++) {
-      if (k > start) {
+    final count = math.min(_flingFrameCount, _flingHistory);
+    for (var k = 0; k < count; k++) {
+      if (k > 0) {
         ds.write(',');
         dts.write(',');
       }
       ds.write(_flingFrameD[k].toStringAsFixed(1));
       dts.write((_flingFrameDt[k] * 1000).toStringAsFixed(1));
     }
-    Log.info(
-      'ReaderFling',
-      'ANOM d=[$ds] dt=[$dts] v=${speed.toStringAsFixed(0)} '
-          'ext=[${minScrollExtent.toStringAsFixed(0)},'
-          '${maxScrollExtent.toStringAsFixed(0)}]',
-    );
+    return 'd=[$ds] dt=[$dts]';
   }
 
   /// Reported through [_OwnFlingScrollActivity.velocity]; see the note there.
@@ -5069,6 +5075,25 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _flingLastMicros = micros;
     var dt = last == 0 ? _flingNominalDt : (micros - last) / 1000000.0;
     if (dt <= 0 || dt > 0.05) dt = _flingNominalDt;
+    final rawDt = dt;
+    // 4.40.26 — a missed vsync doubles the ticker interval. Measured on device:
+    //   d=[16.8,15.9,15.1,14.6,13.8,13.3,13.3,25.8]
+    //   dt=[ 6.9, 6.9, 6.9, 6.9, 6.9, 6.9, 7.0,13.9]
+    // The last step is 1.9x its neighbour because the strip was given a whole
+    // extra frame's worth of time. That is the "猛一冲" the user still felt
+    // after the position-layer bugs were fixed: `pixels` is exactly right, the
+    // *cadence* is not. Cap a single frame at a small multiple of the drag's
+    // own cadence so a skipped vsync costs a little travel instead of dumping
+    // it all into one visible step. The fling is short by that one frame; the
+    // eye reads continuity, not total distance.
+    // `rawDt` still goes to the frame recorder so the log keeps the evidence.
+    // `dtclamp=off` restores the unbounded behaviour for A/B.
+    if (ReaderJitterProbe.flag('dtclamp', fallback: true)) {
+      final hi = _flingNominalDt * 1.3;
+      final lo = _flingNominalDt * 0.5;
+      if (dt > hi) dt = hi;
+      if (dt < lo) dt = lo;
+    }
     final speed = _flingSpeed;
     final before = pixels;
     final target = before + speed * dt;
@@ -5084,7 +5109,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     } else {
       setPixels(target);
     }
-    _recordOwnFlingFrame(pixels - before, dt, speed);
+    _recordOwnFlingFrame(pixels - before, rawDt, speed);
     if (atEdge) {
       _stopOwnFling();
       goIdle();
@@ -5097,12 +5122,21 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     }
   }
 
+  int _flingSummaryLogs = 0;
+
   void _stopOwnFling() {
     final ticker = _flingTicker;
     _flingTicker = null;
     _flingSpeed = 0;
     _flingLastMicros = 0;
     if (ticker == null) return;
+    // Record every fling, not just detected anomalies: an A/B on a rare
+    // stutter needs the complete frame sequence to know which layer moved.
+    // One line per fling, capped, and only built once the motion is over.
+    if (_flingFrameCount >= 3 && _flingSummaryLogs < 200) {
+      _flingSummaryLogs++;
+      Log.info('ReaderFling', 'FLING ${_formatFlingFrames()}');
+    }
     // `stop` first: disposing an active ticker trips an assert, and this is
     // reachable from inside the tick callback. Not `canceled`, because nothing
     // awaits this ticker's future and a cancelled one completes with an error
