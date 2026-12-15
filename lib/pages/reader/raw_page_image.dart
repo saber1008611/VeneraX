@@ -127,6 +127,15 @@ class _RawPageImageState extends State<RawPageImage> {
       if (!mounted || _previewStarted || _texture != null) return;
       if (!ReaderJitterProbe.flag('preview')) return;
       if (_isNearScreen()) {
+        // Give the native upload a head start off screen. A full-width
+        // fallback otherwise competes with it for the same page.
+        if (_preparing && !_isOnScreen(margin: 0.25)) {
+          _previewRetry = Timer(
+            const Duration(milliseconds: 50),
+            _schedulePreviewCheck,
+          );
+          return;
+        }
         _previewStarted = true;
         unawaited(_loadPreview());
         return;
@@ -149,26 +158,11 @@ class _RawPageImageState extends State<RawPageImage> {
     final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
     final width = MediaQuery.maybeSizeOf(context)?.width ?? 0;
     final physicalWidth = width * dpr;
-    // A/B switch: `previewFull=on` decodes the preview at the real physical
-    // width instead of a little over half. If the jitter is the *sharpness*
-    // step from a 900 px preview to a 1840 px texture, this is the cheapest
-    // way to see it change without touching the texture path at all.
-    if (ReaderJitterProbe.flag('previewFull', fallback: false)) {
+    // Keep text legible until the native texture arrives, including on
+    // eviction. The cache limits the pixel count of very tall strips.
+    if (ReaderJitterProbe.flag('previewFull', fallback: _pool.isSupported)) {
       return physicalWidth.round().clamp(320, 2400);
     }
-    // Small on purpose — the preview is a *placeholder*, not a picture.
-    //
-    // It used to be 0.55 of the physical width, which on this device decoded
-    // 866x1382: 4.8 MB of RGBA that the raster thread uploads to a GPU texture
-    // the first time it is painted. Measured (2026-11-24, 90 s of auto-scroll)
-    // as `raster=10..17 ms` on the frames that first drew one — 2.5 dropped
-    // frames, a 30 px leap in the strip, at a time decided by the decoder. The
-    // page is replaced by its external texture within ~100 ms anyway, so the
-    // only job here is "something recognisable instead of a hole": 0.22 of the
-    // width is ~400 px, an upload of about 1 MB, ~3 ms of raster at most.
-    //
-    // Off Android there is no texture to hand over to, so the preview is the
-    // only thing on screen until ComicImage decodes: keep it legible there.
     final scale = _pool.isSupported ? 0.22 : 0.55;
     return (physicalWidth * scale).round().clamp(240, 900);
   }
@@ -190,7 +184,7 @@ class _RawPageImageState extends State<RawPageImage> {
   }
 
   void _adoptPreview(ui.Image image, int token) {
-    if (!mounted || token != _previewRequest) {
+    if (!mounted || token != _previewRequest || _texture != null) {
       image.dispose();
       return;
     }
@@ -387,7 +381,7 @@ class _RawPageImageState extends State<RawPageImage> {
   /// boundaries — i.e. a jump with no geometry event, which is what the user
   /// has been describing as "the next page jitters as it enters".
   void _noteKind(String kind, String detail) {
-    if (!ReaderJitterProbe.flag('kind', fallback: true)) return;
+    if (!ReaderJitterProbe.flag('kind', fallback: false)) return;
     final onScreen = _isOnScreen();
     Log.info(
       'ReaderKind',

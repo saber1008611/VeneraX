@@ -390,10 +390,10 @@ abstract class ImageDownloader {
           totalBytes: data.length,
           imageBytes: data,
         );
-        // A download reuses an already-cached image instead of re-fetching it,
-        // and never re-caches (avoids double-writing the bytes to disk and
-        // evicting the reader's prefetch cache) — see #4 / #17.
-        if (forDownload) return;
+        // findCache already rejects expired pages. The shared stream keeps
+        // draining after the reader takes its first result, so falling through
+        // here would fetch and rewrite the same page on every cache hit.
+        return;
       }
     }
 

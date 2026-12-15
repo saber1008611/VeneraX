@@ -119,8 +119,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// The reader's scroll controller. Owned directly now that the list is a
   /// plain [CustomScrollView] (the previous [ScrollablePositionedList] supplied
   /// one through a callback).
-  late final _PixelSnappedScrollController _scrollController =
-      _PixelSnappedScrollController(this);
+  late final _scrollController = ReaderScrollController(
+    devicePixelRatio: () => _devicePixelRatio,
+    refreshRate: () => View.of(context).display.refreshRate,
+    enabled: () => _snapScrollToPixel,
+    redistribute: () => _redistributeDeltas,
+  );
 
   ScrollController get scrollController => _scrollController;
 
@@ -216,27 +220,51 @@ class _ContinuousModeState extends State<_ContinuousMode>
   (int, int)? _visibleEntryRange() {
     final box = context.findRenderObject();
     if (box is! RenderBox || !box.hasSize) return null;
-    final origin = box.localToGlobal(Offset.zero);
+    late final origin = box.localToGlobal(Offset.zero);
     final vertical = _axis == Axis.vertical;
     final extent = vertical ? box.size.height : box.size.width;
     int? first;
     int? last;
-    for (var i = 0; i < _entryKeyNames.length; i++) {
+    // A sliver only mounts a contiguous interval around the viewport.
+    // Walk those children, even when a WebDAV volume has thousands of pages.
+    final center = _centerKey.currentContext?.findRenderObject();
+    final viewport = center?.parent;
+    var from = 0;
+    var to = _entryKeyNames.length;
+    if (center is RenderSliverMultiBoxAdaptor && viewport is RenderViewport) {
+      final lead = viewport.childBefore(center);
+      final low = lead is RenderSliverMultiBoxAdaptor ? lead.lastChild : null;
+      final high = center.lastChild;
+      final lowIndex = (low?.parentData as SliverMultiBoxAdaptorParentData?)?.index;
+      final highIndex = (high?.parentData as SliverMultiBoxAdaptorParentData?)?.index;
+      from = math.max(0, _anchorIndex - 1 - (lowIndex ?? -1));
+      to = math.min(to, _anchorIndex + 1 + (highIndex ?? -1));
+      if (low == null && center.firstChild != null) {
+        from = _anchorIndex + center.indexOf(center.firstChild!);
+      } else if (high == null && lead is RenderSliverMultiBoxAdaptor && lead.firstChild != null) {
+        to = _anchorIndex - lead.indexOf(lead.firstChild!);
+      }
+    }
+    final direct = vertical && ((photoViewController.scale ?? 1) - 1).abs() < 0.001;
+    for (var i = from; i < to; i++) {
       final ctx = _itemKeys[_entryKeyNames[i]]?.currentContext;
       final itemBox = ctx?.findRenderObject();
       if (itemBox is! RenderBox || !itemBox.attached || !itemBox.hasSize) {
         continue;
       }
-      final topLeft = itemBox.localToGlobal(Offset.zero);
+      final strip = direct ? _stripGeometryOf(itemBox) : null;
+      late final topLeft = itemBox.localToGlobal(Offset.zero);
       final double start;
-      if (vertical) {
+      if (strip != null) {
+        start = strip.$1;
+      } else if (vertical) {
         start = topLeft.dy - origin.dy;
       } else if (_reverse) {
         start = origin.dx + box.size.width - topLeft.dx - itemBox.size.width;
       } else {
         start = topLeft.dx - origin.dx;
       }
-      final size = vertical ? itemBox.size.height : itemBox.size.width;
+      final size = strip?.$2 ?? (vertical ? itemBox.size.height : itemBox.size.width);
       if (start + size <= 0 || start >= extent) continue;
       first ??= i;
       last = i;
@@ -256,8 +284,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   void _protectRawTexturesAround(_ContinuousReaderEntry entry) {
     if (!_useRawPageTextures || !App.isAndroid) return;
-    final base = _indexOfEntry(entry.chapter, entry.page);
-    if (base < 0) return;
     // Every page whose box is actually on screen, plus the pages the finger is
     // heading towards.
     //
@@ -281,6 +307,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         _lastRawProtectDirection == direction) {
       return;
     }
+    final base = _indexOfEntry(entry.chapter, entry.page);
     _lastRawProtectChapter = entry.chapter;
     _lastRawProtectPage = entry.page;
     _lastRawProtectFirst = visibleFirst;
@@ -535,11 +562,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
           ),
       ];
     }
+    _lastResolvedIndex = null;
+    _lastPrefetchPage = null;
+    _lastRawProtectChapter = -1;
+    _cachedPages.clear();
     _anchorIndex = _indexOfEntry(_anchorChapter, _anchorPage);
     _entryKeyNames = [
       for (final entry in _entries) '${entry.chapter}:${entry.page}',
     ];
-    _lastResolvedIndex = null;
     _lastCacheAroundChapter = -1;
     _lastCacheAroundPage = -1;
   }
@@ -680,6 +710,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   @override
   void dispose() {
+    reader._manualScroll = false;
     _idlePrecacheTimer?.cancel();
     _scaffoldUpdateTimer?.cancel();
     _textureWarmTimer?.cancel();
@@ -927,6 +958,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Index into [_entries] of the image entry at (chapter, page), or the
   /// nearest valid index if not found.
   int _indexOfEntry(int chapter, int page) {
+    // Reuse the reading line unless comments or end snapping selected
+    // another entry. Long archives otherwise need repeated linear scans.
+    final index = _lastResolvedIndex;
+    if (index != null && index >= 0 && index < _entries.length) {
+      final entry = _entries[index];
+      if (entry.isImage && entry.chapter == chapter && entry.holds(page)) {
+        return index;
+      }
+    }
     for (var i = 0; i < _entries.length; i++) {
       final entry = _entries[i];
       if (entry.isImage && entry.chapter == chapter && entry.holds(page)) {
@@ -1018,6 +1058,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
     unawaited(
       RemoteSizePrefetch.run(
         images,
+        startPage: 0,
+        isCurrent: () => mounted && identical(_continuousChapterImages[chapter], images),
         sourceKey: sourceKey,
         cid: reader.cid,
         eid: eid,
@@ -1342,7 +1384,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// subtle drift: the 4.38.1 build measured `fast=4748.4` against
   /// `transform=-5935.5`, i.e. the right magnitude with the wrong sign, on
   /// every single probe.
-  static (double, double)? _stripGeometryOf(RenderObject child) {
+  (double, double)? _stripGeometryOf(RenderObject child) {
     RenderObject? node = child;
     while (node != null) {
       final parentData = node.parentData;
@@ -1353,14 +1395,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
           return null;
         }
         final extent = node.size.height;
-        final along =
-            parentData.layoutOffset! - sliver.constraints.scrollOffset;
-        return (
-          sliver.constraints.growthDirection == GrowthDirection.forward
-              ? along
-              : -along - extent,
-          extent,
-        );
+        // Both slivers share the pivot at offset zero. The individual
+        // sliver's scrollOffset is clamped to zero when the other side of
+        // the pivot is visible. Use the viewport offset for both halves.
+        final start = sliver.constraints.growthDirection == GrowthDirection.forward
+            ? parentData.layoutOffset!
+            : -parentData.layoutOffset! - extent;
+        return (start - _scrollController.position.pixels, extent);
       }
       node = node.parent;
     }
@@ -1400,7 +1441,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     if (_repivoting || !_scrollController.hasClients) return;
     final box = context.findRenderObject();
     if (box is! RenderBox) return;
-    final viewportLeadingGlobal = box.localToGlobal(Offset.zero);
+    late final viewportLeadingGlobal = box.localToGlobal(Offset.zero);
     final vertical = reader.mode == ReaderMode.continuousTopToBottom;
     final probe = _readingLine(vertical ? box.size.height : box.size.width);
 
@@ -1431,12 +1472,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
     /// 12-14 ms ones are the same walk over ~20 pages.
     final direct =
         vertical && ((photoViewController.scale ?? 1.0) - 1.0).abs() < 0.001;
-    // Cross-check budget, spent on the first few probes of each settle: the
-    // O(1) pair is only equivalent to the transform when the strip's layout
-    // offsets share the viewport's space. If padding or a second sliver breaks
-    // that, the transform wins and the walk continues on the old path instead
-    // of reporting a wrong page.
-    var checks = 0;
     (double, double)? extentOf(int index) {
       final ctx = _itemKeys[_entryKeyNames[index]]?.currentContext;
       if (ctx == null) return null;
@@ -1461,20 +1496,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       if (direct) {
         final strip = _stripGeometryOf(itemBox);
         if (strip != null) {
-          final fast = strip.$1;
-          if (checks < 4) {
-            checks++;
-            final slow = byTransform()!.$1;
-            if ((fast - slow).abs() > 2.0) {
-              Log.info(
-                'ReaderResolve',
-                'fast=$fast transform=$slow entry=$index '
-                    'extent=${strip.$2}',
-              );
-              return (slow, extent);
-            }
-          }
-          return (fast, strip.$2);
+          return strip;
         }
       }
       return byTransform();
@@ -2266,9 +2288,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // path. The requests stay at [ImageLoadQueue.preload] priority (only ±2
     // pages of the visible one are `page`), so they can never delay the row
     // being read, and `_continuousCachedImages` keeps each page to one request.
-    final idx = _indexOfEntry(current.chapter, current.page);
     var remaining = preCacheCount.clamp(2, 6);
-    for (var i = idx + 1; i < _entries.length && remaining > 0; i++) {
+    for (var i = currentIndex + 1; i < _entries.length && remaining > 0; i++) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
       remaining--;
@@ -2340,6 +2361,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Pre-download around [current] page in non-seamless (single-chapter) mode.
   void cacheImages(int current) {
     final previousPage = _lastPrefetchPage;
+    // Position resolution runs every frame. Avoid reopening the download
+    // stream and resetting the idle timer throughout a slow drag.
+    if (previousPage == current) return;
     _lastPrefetchPage = current;
     ImageLoadQueue.noteVisible(reader.eid, current);
     if (current >= 1 && current <= reader.maxPage) {
@@ -3387,7 +3411,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         // timer; repeating it for every raw touch sample is pure overhead at
         // the panel's ~286 move events per second.
         Offset value = event.delta;
-        if (photoViewController.scale == 1 || fingers != 1) {
+        if ((photoViewController.scale ?? 1) == 1 || fingers != 1) {
           return;
         }
         Offset offset;
@@ -3424,6 +3448,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
     );
     widget = NotificationListener<ScrollNotification>(
       onNotification: (notification) {
+        if (notification.depth == 0) {
+          if (notification is ScrollStartNotification) {
+            reader._manualScroll = _autoScrollActivity == null;
+          } else if (notification is ScrollEndNotification) {
+            reader._manualScroll = false;
+          }
+        }
         if (notification is ScrollStartNotification ||
             notification is ScrollUpdateNotification ||
             notification is OverscrollNotification) {
@@ -4368,34 +4399,20 @@ class _ProgressPainter extends CustomPainter {
 /// over the first one.
 enum _SharpLayerKind { texture, bands, bitmap }
 
-/// Keeps the scroll offset on the physical pixel grid.
-///
-/// This is the other half of [ComicImage.snapToPhysicalPixels]. That one puts
-/// each page's *height* on the grid, so the seams between pages meet exactly.
-/// It does not stop the whole strip from being drawn at a fractional physical
-/// offset: the scroll position moves by finger deltas and fling velocities that
-/// have nothing to do with the device's pixel grid, so `pixels * dpr` lands on
-/// an arbitrary fraction — measured on the tablet, **84% of frames**, mean
-/// offset 0.225 px, worst 0.43 px.
-///
-/// A fractional offset does not move anything: every rect stays exactly where
-/// it should be, which is why every geometry probe reported zero while the
-/// picture still shimmered. What it does is change the *sampling phase* — the
-/// raster resamples the whole strip at a different sub-pixel phase every frame.
-/// On soft gradients that is invisible. On a page boundary, which is a hard
-/// high-contrast edge between two independent images, it reads as the edge
-/// flickering: exactly the reported "the seam jitters when it enters the
-/// viewport", in both scroll axes, on every render path (the phase is applied
-/// after whatever drew the page), and at any display scale.
-///
-/// Snapping at rest only would leave the phase changing throughout the drag, so
-/// the correction is applied on every position update. It costs at most half a
-/// physical pixel (0.2 logical px on this device) — far below anything visible
-/// as movement, and the point is that it is constant instead of varying.
-class _PixelSnappedScrollController extends ScrollController {
-  _PixelSnappedScrollController(this._owner);
+/// Creates positions that keep the strip aligned with the display while
+/// adapting drag handling to the pointer type and the display refresh rate.
+class ReaderScrollController extends ScrollController {
+  ReaderScrollController({
+    required this.devicePixelRatio,
+    required this.refreshRate,
+    required this.enabled,
+    required this.redistribute,
+  });
 
-  final _ContinuousModeState _owner;
+  final double Function() devicePixelRatio;
+  final double Function() refreshRate;
+  final bool Function() enabled;
+  final bool Function() redistribute;
 
   @override
   ScrollPosition createScrollPosition(
@@ -4410,9 +4427,10 @@ class _PixelSnappedScrollController extends ScrollController {
       keepScrollOffset: keepScrollOffset,
       oldPosition: oldPosition,
       debugLabel: debugLabel,
-      devicePixelRatio: () => _owner._devicePixelRatio,
-      enabled: () => _owner._snapScrollToPixel,
-      redistribute: () => _owner._redistributeDeltas,
+      devicePixelRatio: devicePixelRatio,
+      refreshRate: refreshRate,
+      enabled: enabled,
+      redistribute: redistribute,
     );
   }
 }
@@ -4426,11 +4444,13 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     super.oldPosition,
     super.debugLabel,
     required this._devicePixelRatio,
+    required this._refreshRate,
     required this._enabled,
     required this._redistribute,
   });
 
   final double Function() _devicePixelRatio;
+  final double Function() _refreshRate;
   final bool Function() _enabled;
   final bool Function() _redistribute;
 
@@ -4448,7 +4468,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final oldMax = had ? this.maxScrollExtent : 0.0;
     final oldPixels = pixels;
     final ok = super.applyContentDimensions(minScrollExtent, maxScrollExtent);
-    if (had) {
+    if (had && ReaderJitterProbe.flag('extent', fallback: false)) {
       final dMin = this.minScrollExtent - oldMin;
       final dMax = this.maxScrollExtent - oldMax;
       if (dMin.abs() > 0.01 || dMax.abs() > 0.01) {
@@ -4475,6 +4495,10 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void beginActivity(ScrollActivity? newActivity) {
+    if (activity is DragScrollActivity && newActivity is! _OwnFlingScrollActivity) {
+      _cancelStep();
+      _motion.reset();
+    }
     _moving = newActivity != null && newActivity is! IdleScrollActivity;
     super.beginActivity(newActivity);
   }
@@ -4489,44 +4513,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   @override
   double setPixels(double newPixels) {
     if (!_enabled()) return super.setPixels(newPixels);
-    // In motion the offset is passed through untouched. Rounding it here is
-    // what every 4.31.x build did, and it is the one thing in this file that
-    // changes *when* the picture moves rather than *where* it ends up — which
-    // is exactly why every geometry probe read zero while the picture still
-    // looked like it was shivering.
-    //
-    // At 144 Hz a slow drag covers ~0.3 logical px per frame = 0.7 physical px.
-    // Rounding that to the grid turns it into 0 / 1 / 0 / 1 physical px: motion
-    // that is correct in total but arrives as a one-pixel buzz at the refresh
-    // rate. It is invisible on a soft gradient and glaring on the one edge the
-    // reader always has on screen — the full-width, high-contrast seam between
-    // two pages, which is precisely what is "entering and leaving the
-    // viewport" when the complaint is about the next/previous page.
-    //
-    // `snapMoving=on` in `jitter_flags.txt` restores the old behaviour for A/B.
-    //
-    // 4.37.0 — the paragraph above is wrong about the direction of the
-    // tradeoff, and this is the mistake that survived eight releases.
-    //
-    // Passing the offset through untouched does *not* buy continuous motion:
-    // the compositor can only sample the texture at whole-pixel destinations,
-    // so a fractional offset becomes a *bilinear resample of the entire page*
-    // whose interpolation weights are the fractional part. At 25 / auto-scroll
-    // the step is 5.6 logical = 13.02 physical px, so the phase advances by
-    // 0.02 per frame and completes one cycle every 50 frames — **2.9 Hz**.
-    // That is square in the band the eye is most sensitive to, and it reads as
-    // the whole picture breathing in sharpness. At 15 (7.81 physical px) the
-    // phase advances 0.81 per frame, i.e. ~29 Hz, above the flicker band, which
-    // is exactly why that speed looked fine. No geometry probe can see this:
-    // the offset is correct, only its sub-pixel phase moves.
-    //
-    // Snapping every frame to the physical grid pins the sampling phase to a
-    // constant, so the picture becomes a pure translation of whole pixels.
-    // The cost is at most half a device pixel of positional error per frame,
-    // and it is not cumulative: the value is rounded from the absolute offset,
-    // never accumulated.
-    //
-    // `pxsnap=off` restores 4.36.2 for A/B.
+    // Round only appreciable steps. The incremental callers carry their
+    // rounding remainder into the next frame.
     final snapping =
         ReaderJitterProbe.flag('pxsnap', fallback: true) ||
         ReaderJitterProbe.flag('snapMoving', fallback: false);
@@ -4578,48 +4566,18 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     correctPixels(target);
   }
 
-  // ----- Even-time redistribution of drag deltas -----
-  //
-  // Measured on the tablet with a real finger (2026-11-24, 391 frames over
-  // 2.86 s): 12 frames had `d == 0`, and every one of them was followed by a
-  // frame whose `dt` was 2-3 vsync periods and whose `d` was 2-3x the running
-  // average. The worst pair was `d = 0` then `d = -39.1` logical px in 20.8 ms
-  // — 91 physical px, about 6 mm, in a single frame.
-  //
-  // That was *not* a rendering stall: build p50 1 ms, raster p50 2 ms, janky 0,
-  // lateRaster 0, p99 6-10 ms against a 6.94 ms budget. It was also not tied to
-  // a page entering the viewport — only 2 of 11 such frames were within 50 ms
-  // of an `ENTER`. The offset was always *correct*: geometry probes, the
-  // in-row check, the content check and the pixel-band alignment all read zero.
-  // The movement simply *arrived in bursts*, because Android delivers pointer
-  // samples in batches that do not line up with a 144 Hz vsync, and a frame
-  // that happens to receive none sits still while the next one receives three.
-  //
-  // Since the total is right and only the distribution is wrong, the fix cannot
-  // live in the painting layer (translating the picture re-introduces the
-  // sub-pixel resampling that `setPixels` above exists to avoid, and rounding
-  // that translation to whole pixels flips it between 0 and 1 px every frame).
-  // It has to happen here: hold the received delta, walk towards it with a
-  // smoothed velocity, and let the remainder settle over the following frames.
-  // Nothing is ever skipped and nothing is ever added — the sum applied equals
-  // the sum received.
-  double _carry = 0;
-
-  /// Bumped whenever the drag that owns [_carry] ends.
-  ///
-  /// A frame callback scheduled by [_pump] cannot be cancelled, so it carries
-  /// the generation it was created in and turns itself into a no-op once the
-  /// finger is up. Without this, a delta held back on the last drag frame is
-  /// applied on top of the fling on the first ballistic frame.
-  int _stepGeneration = 0;
-
-  /// Test/diagnostic accessor for the held-back delta.
-  double get currentCarry => _carry;
-
-  /// Sum of the deltas [applyUserOffset] was handed since the last frame
-  /// sample. Diagnostics only: it separates "the finger stopped" from "the
-  /// frame arrived with nothing to move by" — see [ReaderMotionTrace].
+  final _motion = ReaderDragMotion();
+  int? _stepCallback;
+  bool _disposed = false;
+  double _hz = 60;
+  static final _traceMotion = ReaderMotionTrace.instance.enabled;
+  // Raw deltas and actual movement on drag frames only. Format after release.
+  final _samples = ReaderJitterProbe.flag('dragtrace', fallback: false)
+      ? <(int, double, double)>[]
+      : null;
   double _received = 0;
+  double _roundingError = 0;
+  Duration? _lastStep;
 
   double takeReceived() {
     final value = _received;
@@ -4627,300 +4585,94 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     return value;
   }
 
-  Duration? _lastStep;
-  bool _pumping = false;
-  bool _disposed = false;
-
-  /// Portion of the held-back displacement applied each frame.
-  ///
-  /// The steady state is `carry == d / _gain`, so each frame applies exactly
-  /// `d` — the distance the finger actually covered — no matter how many
-  /// samples arrived. That is the whole point: on a frame that received no
-  /// sample at all, `carry` still holds `d / _gain`, so `step` is `d` and the
-  /// picture keeps moving at the average speed instead of stopping. A burst
-  /// frame that received three samples raises `carry` to `d/_gain + 3d` and
-  /// only applies `d + 1.2d`, so the surplus lands over the next few frames.
-  ///
-  /// 0.4 costs about two and a half frames (~17 ms at 144 Hz) of following
-  /// distance. Smaller values smooth more but feel laggier; this is the point
-  /// where the measured 0 / 3x step is gone while the drag still reads as
-  /// direct.
-  static const double _gain = 0.4;
+  void _cancelStep() {
+    final id = _stepCallback;
+    if (id != null) SchedulerBinding.instance.cancelFrameCallbackWithId(id);
+    _stepCallback = null;
+  }
 
   @override
   void dispose() {
     _disposed = true;
-    _carry = 0;
+    _cancelStep();
     _stopOwnFling();
     super.dispose();
   }
 
   @override
   void applyUserOffset(double delta) {
-    // The finger owns the offset from here on; the own fling must stop before
-    // the drag's first delta lands, or the two would both write this frame.
-    _stopOwnFling();
-    _received += delta;
-    final redistribute = _redistribute();
-    if (!redistribute) {
-      // A frame callback may already be queued from while it was on; let it
-      // land before handing the raw delta through, so the sum stays exact.
-      if (_carry != 0) _flushCarry();
+    if (_traceMotion) _received += delta;
+    if (!_redistribute() || outOfRange) {
+      _cancelStep();
+      _motion.reset();
+      _roundingError = 0;
       super.applyUserOffset(delta);
       return;
     }
-    if (_carry == 0) {
-      // ⚠️ 4.40.8 — preload the steady state instead of ramping into it.
-      //
-      // With `_carry == 0` the first frame applies only `delta * _gain`
-      // (40 %), the second 64 %, … so a drag reaches full speed after about
-      // five frames. Measured on device as `d = 8.2, 13.3, 16.3, 18.1, 19.4`
-      // against a constant `r = -20.8`: 35 ms during which the picture trails
-      // the finger by up to 12 px, every time the finger goes down.
-      //
-      // Starting from the steady state (`delta / _gain`) makes the first frame
-      // apply exactly `delta` — the same distance the finger covered — while
-      // leaving the smoothing intact for every frame after it, because
-      // `_carry == 0` only happens on the first frame of a gesture.
-      _carry = delta / _gain;
-      // Reset here, not on every delta: pointer samples keep arriving until the
-      // finger lifts, so clearing per delta would hand the release a zero.
-      _contentSpeed = 0;
-      _recentSteps.clear();
-      _recentDts.clear();
-    } else {
-      _carry += delta;
-    }
+    _motion.add(delta);
     _pump();
   }
 
   void _pump() {
-    if (_pumping) return;
-    _pumping = true;
-    // ⚠️ 4.40.2: the callback has to be able to tell whether the drag it was
-    // scheduled for is still the live one. `goBallistic` bumps this counter,
-    // so a callback queued a frame before the finger lifted becomes a no-op
-    // instead of applying a leftover delta into the fling.
-    final generation = _stepGeneration;
-    SchedulerBinding.instance.scheduleFrameCallback((stamp) {
-      if (generation != _stepGeneration) {
-        _pumping = false;
-        return;
-      }
-      _onStep(stamp);
-    });
-    // The callback above runs on the next vsync, but only if one is scheduled.
-    // While a drag is in progress the scrollable schedules frames anyway; the
-    // explicit request is what keeps the last few remaining pixels from
-    // waiting for an unrelated repaint.
-    SchedulerBinding.instance.scheduleFrame();
+    _stepCallback ??= SchedulerBinding.instance.scheduleFrameCallback(_onStep);
   }
 
   void _onStep(Duration stamp) {
-    _pumping = false;
-    if (_disposed || !hasPixels) return;
-    // ⚠️ 4.40.1: the finger may lift while a callback is already queued.
-    // `_pump` stamps each callback with [_stepGeneration] and `goBallistic`
-    // bumps it, so the guard lives there; reaching this point means the drag
-    // is still the live one.
+    _stepCallback = null;
+    if (_disposed || !hasPixels || activity is! DragScrollActivity) return;
     final last = _lastStep;
     _lastStep = stamp;
-    final dt = last == null ? 0.0 : (stamp - last).inMicroseconds / 1000000.0;
-    if (dt > 0 && dt <= 0.05) _lastStepDt = dt;
-    if (dt <= 0 || dt > 0.05) {
-      // First frame of a drag, or a genuine stall: hand everything over at once
-      // rather than pretending to smooth a gap the finger did not make.
-      _flushCarry();
-      return;
+    final dt = last == null ? 1 / _hz : (stamp - last).inMicroseconds / 1e6;
+    if (dt > 0.05) {
+      _recentSteps.clear();
+      _recentDts.clear();
     }
-    // Converged: land the remainder exactly once, so the offset ends on the
-    // real total instead of approaching it asymptotically and leaving the strip
-    // on a fractional pixel.
-    if (_carry.abs() <= 0.01) {
-      _flushCarry();
-      return;
-    }
-    final step = _carry * _gain;
+    _lastStepDt = dt > 0 && dt <= 0.05 ? dt : 1 / _hz;
+    final input = _motion.input;
+    final step = _motion.advance(_hz, elapsedFrames: _lastStepDt * _hz);
     final before = pixels;
-    super.applyUserOffset(step);
-    // At an edge the physics clamps the offset, so the carry would never drain
-    // and this loop would spin forever. Drop it there.
-    if (pixels == before) {
-      _flushCarry(discard: true);
-      return;
+    if (step != 0) {
+      // Keep the subpixel remainder from rounding an incremental position.
+      final requested = step + _roundingError;
+      super.applyUserOffset(requested);
+      _roundingError = outOfRange ? 0 : requested - (before - pixels);
     }
-    _carry -= step;
-    // Speed the *picture* was moving at, as opposed to the speed the framework
-    // infers from the pointer samples. Diagnostics only: at release they can
-    // disagree, and a fling that starts slower than the drag was moving is the
-    // other half of "stops dead when I let go".
-    _contentSpeed = _contentSpeed * 0.6 + (-step / dt) * 0.4;
-    _lastAppliedStep = -step;
-    _recordStep(-step, dt);
-    _pump();
-  }
-
-  void _flushCarry({bool discard = false}) {
-    final rest = _carry;
-    _carry = 0;
-    // ⚠️ 4.40.5 — DO NOT clear `_lastStep` here. That single line was the
-    // whole bug: [_onStep] treats `last == null` as "first frame of a drag",
-    // forces `dt = 0`, and lands in the `dt <= 0` branch which calls *this*
-    // method again. So every frame cleared the stamp, every next frame saw
-    // `null` again, and the entire redistribution never smoothed anything —
-    // it just dumped the whole `_carry` in one frame, which is exactly the
-    // raw 0 / 3x delivery it exists to remove. Measured on device:
-    // `ReaderStep dt=0.00ms last=null` + `ReaderFlush rest=-20.84` on every
-    // single frame of a drag.
-    //
-    // Restarting the clock belongs to the *gesture*, not to a flush: see
-    // [goBallistic], which nulls it when the finger lifts.
-    if (discard || rest == 0) return;
-    _lastAppliedStep = -rest;
-    if (_lastStepDt > 0) _recordStep(-rest, _lastStepDt);
-    super.applyUserOffset(rest);
+    _lastAppliedStep = pixels - before;
+    _recordStep(_lastAppliedStep, _lastStepDt);
+    final samples = _samples;
+    if (samples != null && samples.length < 600) {
+      samples.add(((dt * 1e6).round(), -input, _lastAppliedStep));
+    }
+    if (_motion.pending) _pump();
   }
 
   @override
   void goBallistic(double velocity) {
-    // ⚠️ 4.40.17 measured: one swipe produced *four* goBallistic calls with a
-    // decaying velocity (2812 → 2347 → 1463 → 1221 px/s) and 200-580 px of
-    // travel between them, i.e. the framework re-creates the fling while one is
-    // already running. Shaping those too re-applies the lead from an offset
-    // that is already mid-fling, which produced `d = 0.0, 32.3, 15.5, …` — a
-    // dead frame followed by a double-length one, exactly the "顿一下再窜一下"
-    // this whole change set is meant to remove. Only the end of a *drag* is a
-    // release; anything else is passed straight through.
-    final fromDrag = activity is DragScrollActivity;
-    if (ReaderJitterProbe.flag('relprobe', fallback: false)) {
-      Log.info(
-        'ReaderRel',
-        'enter v=${velocity.toStringAsFixed(1)} act=${activity.runtimeType}',
-      );
-    }
-    if (!fromDrag) {
-      // `ScrollPosition.applyNewDimensions` re-activates the fling whenever the
-      // list measures a page and the scroll extent changes — several times per
-      // swipe here. When the own fling is in charge this never reaches
-      // `BallisticScrollActivity`: see [_OwnFlingScrollActivity], whose
-      // `applyNewDimensions` is deliberately a no-op, so an extent change
-      // cannot restart the motion mid-flight (and therefore cannot drop its
-      // first tick). Without the own fling, the framework gets the plain call.
+    if (activity is! DragScrollActivity) {
       super.goBallistic(velocity);
       return;
     }
-    // The finger is up. Anything still held back has to land before the fling
-    // is created from the current offset, or the picture would jump by exactly
-    // that remainder the moment the fling takes over.
-    //
-    // ⚠️ 这里**不能**复用 [_flushCarry]：framework 的
-    // ScrollDragController.end() 是**先** `_lastDetails = DragEndDetails`、
-    // **再**调本方法，而 activity 此刻仍是 DragScrollActivity。于是
-    // applyUserOffset → setPixels → dispatchScrollUpdateNotification 会执行
-    // `DragEndDetails as DragUpdateDetails` 强转而抛 TypeError，异常一路冒泡到
-    // ScrollableState._handleDragEnd，把紧随其后的 `super.goBallistic`（惯性）
-    // 和 `_drag.dispose()` 一起掐掉 —— 表现就是**松手即停**、拖拽控制器残留。
-    // 4.39.7 实测：连拖 6 次命中 2 次（约 1/3 的松手丢掉惯性）。
-    //
-    // 补偿位移纯属内部账、不需要对外广播，直接按物理规则落地，重绘与页码交给
-    // 紧接着创建出来的 fling / idle 活动接管。
-    // ⚠️ 4.40.5 — the remaining `_carry` is NOT applied here any more.
-    //
-    // Now that the redistribution actually runs (see [_flushCarry]), `_carry`
-    // reaches a steady state of `d / _gain` — about **-51 logical px** at the
-    // observed 20.4 px/frame. It used to be zero on every frame, so dumping it
-    // here was free; with the fix in place it is one extra 51 px jump on the
-    // exact frame the finger lifts, measured as `d=40.3` between frames of
-    // `d=21.1` (`ReaderMotion break`, 4.40.5 build). Three times a normal step
-    // on the frame the eye is most likely to notice.
-    //
-    // Dropping it costs one drag 51 px of travel — 2.8 % of the screen width,
-    // and only the last part of the *last* frame of the gesture, since the
-    // fling takes over from the current offset immediately after. It does not
-    // accumulate: `_carry` restarts at zero on every new drag.
-    //
-    // But dropping the *whole* thing also froze the release frame itself:
-    // `ReaderMotion break` then read `d=0.0` next to `r=-11.9`, i.e. the last
-    // delta the finger delivered was thrown away on the frame where the fling
-    // had not started yet. So exactly one frame's worth — `_carry * _gain`,
-    // the same amount [_onStep] would have applied — is landed here, and only
-    // the surplus is discarded. That keeps the release frame indistinguishable
-    // from the ones before it while still capping the correction at ~20 px.
-    //
-    // `correctPixels` is used rather than `applyUserOffset` for the reason in
-    // the original note below: framework's ScrollDragController.end() assigns
-    // `_lastDetails = DragEndDetails` *before* calling this, while the activity
-    // is still DragScrollActivity, so `applyUserOffset` → `setPixels` →
-    // `dispatchScrollUpdateNotification` throws `DragEndDetails as
-    // DragUpdateDetails`; the exception aborts `super.goBallistic` and the
-    // fling is lost (measured 2/6 drags on 4.39.7). `correctPixels` never goes
-    // through `setPixels`, so it cannot raise that cast.
-    //
-    // ⚠️ 4.40.1: the clear has to happen even when `_redistribute()` is off or
-    // `_carry` happens to be zero-but-`_lastStep`-set. Leaving either behind
-    // lets [_onStep] apply a leftover delta into the fling, and leaving
-    // `_lastStep` would make the next drag's first frame compute a `dt` from a
-    // stamp taken before the gesture started.
-    _stepGeneration++;
-    final carry = _carry;
-    _carry = 0;
-    // 4.40.24 — land exactly one frame of the drag's smoothing lag.
-    //
-    // `_onStep` holds `d / _gain` in `_carry` at steady state and applies
-    // `carry * _gain == d` every frame. 4.40.11 dropped the whole remainder on
-    // release because a `correctPixels` there used to stack with the fling's
-    // own first step; 4.40.12 replaced it with a primed simulation, and 4.40.21
-    // removed that simulation entirely (the own fling moves on frame one).
-    // Nothing landed the carry since. On a quick flick it is ~2.5 drag frames
-    // of travel, so the release loses one frame's step while the fling starts
-    // at full speed — the residual "stop, then lurch". Land one frame only and
-    // discard the rest; `correctPixels` keeps the DragEndDetails cast out of
-    // the picture (see the note above).
-    if (ReaderJitterProbe.flag('carryland', fallback: true) &&
-        carry != 0 &&
-        hasPixels) {
-      final lastStep = carry * _gain;
-      final target = pixels - lastStep;
-      correctPixels(target.clamp(minScrollExtent, maxScrollExtent).toDouble());
+    _cancelStep();
+    final samples = _samples;
+    if (samples != null && samples.isNotEmpty) {
+      final steps = samples.map((s) =>
+          '${s.$1},${s.$2.toStringAsFixed(2)},${s.$3.toStringAsFixed(2)}');
+      Log.info('ReaderDrag', 'steps ${steps.join(' ')}');
     }
-    _lastStep = null;
-    final picture = _pictureVelocity();
-    // `ScrollDragController.cancel` (the other half of the same
-    // applyNewDimensions path) ends the drag with velocity 0 while the picture
-    // is still moving at `picture` — six times in one recording. Handing 0 to
-    // the physics stops the strip dead on the frame the finger is still on the
-    // glass, which is reported as "顿住". A finger that genuinely stopped has
-    // `picture ≈ 0` and still gets 0.
-    final flingVelocity = velocity.abs() < 1 && picture.abs() >= 80
-        ? picture
-        : _matchFlingToPicture(velocity, picture);
-    _startReleaseProbe(carry, velocity, flingVelocity, picture);
-    // ⚠️ 4.40.21 — 松手后的运动交给 [_OwnFlingScrollActivity]，不再走
-    // `BallisticScrollActivity`。
-    //
-    // 那条路径上有两个无法从外面关掉的不连续，二者都只在松手后才显形：
-    //
-    //  1. 每次滚动范围变化（连续阅读边滚边测页高，一次滑动七八次）
-    //     `applyNewDimensions` 都会 `delegate.goBallistic(velocity)` 重建一条
-    //     fling。重建 = 新 `AnimationController` = 新 ticker，首帧
-    //     `simulation.x(0)` 恒等于当前 `pixels`，于是**冻结一帧**。上一版用
-    //     `_AdvanceSimulation` 把整条曲线前移一帧来补，但那个补丁本身又引入
-    //     了新的相位差：`x(0)` 不再是 `pixels`，而 `setPixels` 的边界判定、
-    //     `_SnapStopSimulation` 的 60 px/s 截止阈值全都按 `x` 走，于是
-    //     "提前一帧"会随重建次数累加，读起来就是松手后**猛地一窜**。
-    //
-    //  2. `BallisticScrollActivity._tick` 只要 `setPixels` 返回一次 overscroll
-    //     就 `goIdle()`，而 `x(t)` 是时间的函数，位置一旦被边缘吃掉，剩下的
-    //     时间仍在流逝——下一个 tick 的 `x` 已经跑到更远的地方。
-    //
-    // 自己驱动就没有这两个问题：每帧只有 `pixels += v * dt`，`v` 指数衰减，
-    // 起点永远是"此刻的 pixels"。范围变化不重建（activity 的
-    // `applyNewDimensions` 是空实现），撞边则把速度清零停在边上。
-    if (_ownFling && flingVelocity.abs() >= 1) {
-      _startOwnFling(flingVelocity);
+    if (outOfRange || !_redistribute() || !_ownFling) {
+      super.goBallistic(velocity);
       return;
     }
-    super.goBallistic(flingVelocity);
+    final picture = _pictureVelocity();
+    final speed = _matchFlingToPicture(velocity, picture);
+    _startReleaseProbe(_motion.remaining, velocity, speed, picture);
+    // Never apply a second drag step during DragEndDetails. The new activity
+    // consumes any last input together with the remaining filtered travel.
+    if (_motion.pending || speed.abs() >= 1) {
+      _startOwnFling(speed);
+    } else {
+      super.goBallistic(0);
+    }
   }
 
   // ----- Own fling -----
@@ -4947,7 +4699,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   //    independent time curve had got to.
   Ticker? _flingTicker;
   double _flingSpeed = 0;
-  int _flingLastMicros = 0;
+  int? _flingLastMicros;
+  double _releaseLead = 0;
   double _flingNominalDt = 0.008;
 
   /// Last fling frame displacements, oldest first, for anomaly detection.
@@ -5022,7 +4775,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   void correctPixels(double value) {
     // `ScrollPositionWithSingleContext`'s constructor calls this before
     // `initialPixels` is stored, so `pixels` is still null there.
-    if (hasPixels && _flingTicker != null) {
+    if (_traceFling && hasPixels && _flingTicker != null) {
       final delta = value - pixels;
       if (delta.abs() > 0.5 && _correctionLogs < 20) {
         _correctionLogs++;
@@ -5048,30 +4801,38 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   Drag drag(DragStartDetails details, VoidCallback dragCancelCallback) {
-    // A touch during the fling takes over: stop before the drag's first delta,
-    // otherwise the two write the same frame.
     _stopOwnFling();
+    _cancelStep();
+    _motion.reset();
+    final rate = _refreshRate();
+    _hz = rate.isFinite && rate >= 30 ? rate : 60;
+    _lastStep = null;
+    _samples?.clear();
+    _lastStepDt = 1 / _hz;
+    _roundingError = 0;
+    _recentSteps.clear();
+    _recentDts.clear();
     return super.drag(details, dragCancelCallback);
   }
 
   void _startOwnFling(double velocity) {
     _stopOwnFling();
-    if (!hasPixels || velocity.abs() < 1) {
+    if (!hasPixels) {
       goIdle();
       return;
     }
-    // Already at the edge the velocity points at: there is nothing to travel.
-    if (velocity > 0 ? pixels >= maxScrollExtent : pixels <= minScrollExtent) {
-      goIdle();
-      return;
+    _flingNominalDt = 1 / _hz;
+    // Convert the remaining drag distance into time at the release speed.
+    // The last pointer batch can be a fraction of a frame. Treating it as
+    // one whole frame used to brake the strip for 2-3 frames after lift-off.
+    _releaseLead = 0;
+    if (velocity.abs() >= _SnapStopScrollPhysics.snapStopVelocity &&
+        _motion.remaining * velocity <= 0) {
+      _releaseLead = -_motion.remaining / velocity;
+      _motion.reset();
     }
-    // Match the cadence the drag was running at, so the release frame and the
-    // first fling frame cover the same distance.
-    var nominal = _recentDts.isNotEmpty ? _recentDts.last : _lastStepDt;
-    if (!(nominal > 0)) nominal = 0.008;
-    _flingNominalDt = nominal.clamp(0.004, 0.020);
     _flingSpeed = velocity;
-    _flingLastMicros = 0;
+    _flingLastMicros = null;
     _flingFrameCount = 0;
     beginActivity(_OwnFlingScrollActivity(this));
     _flingTicker = context.vsync.createTicker(_onOwnFlingTick)..start();
@@ -5085,7 +4846,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final micros = stamp.inMicroseconds;
     final last = _flingLastMicros;
     _flingLastMicros = micros;
-    var dt = last == 0 ? _flingNominalDt : (micros - last) / 1000000.0;
+    var dt = last == null ? _flingNominalDt : (micros - last) / 1000000.0;
     if (dt <= 0 || dt > 0.05) dt = _flingNominalDt;
     final rawDt = dt;
     // 4.40.26 — a missed vsync doubles the ticker interval. Measured on device:
@@ -5108,31 +4869,32 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     }
     final speed = _flingSpeed;
     final before = pixels;
-    final target = before + speed * dt;
-    final lo = minScrollExtent;
-    final hi = maxScrollExtent;
-    final atEdge = target <= lo || target >= hi;
-    if (atEdge) {
-      // Land exactly on the edge and stop. Note what is *not* done here: the
-      // speed is not kept, so a strip that reaches the end of the loaded pages
-      // stays there even after the next chapter appends and moves the extent.
-      final edge = target.clamp(lo, hi);
-      if ((edge - before).abs() > 0.001) setPixels(edge);
-    } else {
-      setPixels(target);
+    // Only pointer input is batched. The analytic fling already has a
+    // continuous velocity. Integrate a partial tick across the hand-off.
+    final drainDrag = _motion.pending;
+    var step = drainDrag ? _motion.advance(_hz) : 0.0;
+    if (!drainDrag && speed != 0) {
+      final lead = math.min(dt, _releaseLead);
+      _releaseLead -= lead;
+      final decay = math.exp(-_flingFriction * (dt - lead));
+      step -= speed * (lead + (1 - decay) / _flingFriction);
+      _flingSpeed = speed * decay;
+      if (_flingSpeed.abs() < _SnapStopScrollPhysics.snapStopVelocity) {
+        _flingSpeed = 0;
+      }
     }
-    _recordOwnFlingFrame(pixels - before, rawDt, speed);
-    if (atEdge) {
-      _stopOwnFling();
-      goIdle();
-      return;
-    }
-    _flingSpeed *= math.exp(-_flingFriction * dt);
-    if (_flingSpeed.abs() < _SnapStopScrollPhysics.snapStopVelocity) {
+    final target = before - (step + _roundingError);
+    final bounded = target.clamp(minScrollExtent, maxScrollExtent);
+    if (bounded != before) setPixels(bounded);
+    _roundingError = pixels - bounded;
+    if (_traceFling) _recordOwnFlingFrame(pixels - before, rawDt, speed);
+    if (target != bounded || (_flingSpeed == 0 && !_motion.pending)) {
       _stopOwnFling();
       goIdle();
     }
   }
+
+  static final _traceFling = ReaderJitterProbe.flag('relprobe', fallback: false);
 
   int _flingSummaryLogs = 0;
 
@@ -5140,8 +4902,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final ticker = _flingTicker;
     _flingTicker = null;
     _flingSpeed = 0;
-    _flingLastMicros = 0;
+    _flingLastMicros = null;
     if (ticker == null) return;
+    _motion.reset();
     // Record every fling, not just detected anomalies: an A/B on a rare
     // stutter needs the complete frame sequence to know which layer moved.
     // One line per fling, capped, and only built once the motion is over.
@@ -5160,10 +4923,6 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   /// Frame interval of the last drag frame, in seconds. The fling is primed
   /// with `velocity * this`, so it matches the cadence the drag was running at.
   double _lastStepDt = 0;
-
-  /// Exponentially smoothed speed of the picture during the drag, for the
-  /// release diagnostic. See [_onStep].
-  double _contentSpeed = 0;
 
   /// Pixel displacement the last drag frame actually applied. Compared against
   /// `velocity * dt` at release: a fling that starts slower than the picture
@@ -5220,7 +4979,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   /// moves a constant amount per frame, and then one frame moves 80 % further
   /// and the next *slows down again* as the fling decays from that inflated
   /// start. Capping at 1.3x keeps the take-off continuous while still letting a
-  /// real flick carry (`_gain` smoothing means the picture always trails the
+  /// real flick carry (the filter means the picture trails the
   /// pointer slightly, so the tail of a *fast* flick reads a little low).
   ///
   /// Deliberately one-sided: a fling slower than the picture only decelerates,
@@ -5253,7 +5012,6 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       'carry=${carry.toStringAsFixed(2)} v=${velocity.toStringAsFixed(1)} '
           'vPic=${picture.toStringAsFixed(1)} '
           'vFling=${flingVelocity.toStringAsFixed(1)} '
-          'vContent=${_contentSpeed.toStringAsFixed(1)} '
           'lastStep=${_lastAppliedStep.toStringAsFixed(2)} '
           'dt=${(_lastStepDt * 1000).toStringAsFixed(2)}ms '
           'px=${pixels.toStringAsFixed(1)}',

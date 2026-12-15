@@ -123,6 +123,21 @@ class ReadingWidgetService with WidgetsBindingObserver {
   Timer? _timer;
   int _revision = 0;
   bool _started = false;
+  final Set<Object> _readers = {};
+  bool _foreground = true;
+
+  // Building the home-screen snapshots queries the library, writes the cover
+  // index and calls the platform for each provider. None of that is visible
+  // while reading. Invalidate in-flight cover work as well as the debounce.
+  void setReaderVisible(Object owner, bool visible) {
+    final changed = visible ? _readers.add(owner) : _readers.remove(owner);
+    if (!changed || !_started) return;
+    _schedule();
+  }
+
+  bool get _deferSnapshots =>
+      _foreground && _readers.isNotEmpty &&
+      appdata.settings['authorizationRequired'] != true;
 
   void start() {
     if (_started ||
@@ -131,6 +146,7 @@ class ReadingWidgetService with WidgetsBindingObserver {
       return;
     }
     _started = true;
+    _foreground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     HistoryManager().addListener(_schedule);
     App.local.addListener(_schedule);
     App.favorites.addListener(_schedule);
@@ -146,6 +162,7 @@ class ReadingWidgetService with WidgetsBindingObserver {
   void _schedule() {
     ++_revision;
     _timer?.cancel();
+    if (_deferSnapshots) return;
     if (appdata.settings['authorizationRequired'] == true) {
       unawaited(refresh());
     } else {
@@ -158,6 +175,7 @@ class ReadingWidgetService with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
     _timer?.cancel();
     if (state == AppLifecycleState.resumed ||
         state == AppLifecycleState.inactive) {
@@ -170,6 +188,7 @@ class ReadingWidgetService with WidgetsBindingObserver {
     bool loadCovers = true,
   }) async {
     final revision = ++_revision;
+    if (_deferSnapshots) return;
     try {
       final locked = appdata.settings['authorizationRequired'] == true;
       if (!locked) _restoreCovers();

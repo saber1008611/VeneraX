@@ -80,6 +80,26 @@ void main() {
         },
   );
 
+  test('foreground readers defer snapshots but never a privacy lock', () async {
+    final widget = service([history('1')]);
+    final a = Object();
+    final b = Object();
+    widget.setReaderVisible(a, true);
+    widget.setReaderVisible(b, true);
+    widget.setReaderVisible(a, false);
+    await widget.refresh();
+    expect(snapshots, isEmpty);
+    expect(reads, 0);
+    appdata.settings['authorizationRequired'] = true;
+    await widget.refresh();
+    expect(latest()['locked'], true);
+    expect(latest()['items'], isEmpty);
+    appdata.settings['authorizationRequired'] = false;
+    widget.setReaderVisible(b, false);
+    await widget.refresh();
+    expect(latest()['items'], isNotEmpty);
+  });
+
   test(
     'native snapshot excludes filtered records and private remote metadata',
     () async {

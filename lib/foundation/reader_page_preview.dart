@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -19,15 +18,11 @@ class ReaderPagePreviewCache {
 
   static final ReaderPagePreviewCache instance = ReaderPagePreviewCache._();
 
-  /// The preview is only visible for a few frames. Six entries is enough to
-  /// cover the pages the sliver builds around the viewport without reserving
-  /// tens of megabytes for pages the reader has already passed.
+  // One portrait tablet page fits at 1840 x 2944. Keep the six-entry
+  // limit for smaller scans, but bound retained RGBA pixels to 32 MiB.
   static const int maxEntries = 6;
-
-  /// Cap a single preview at 1.2 MP. A normal 1500x2340 page becomes roughly
-  /// 900x1404; a long strip gives up some width so it does not occupy several
-  /// megabytes per entry.
-  static const int maxPixels = 1200000;
+  static const int maxPixels = 6 * 1024 * 1024;
+  static const int _cachePixels = 8 * 1024 * 1024;
 
   final _entries = <String, ui.Image>{};
   final _pending = <String, Future<ui.Image?>>{};
@@ -77,15 +72,16 @@ class ReaderPagePreviewCache {
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     try {
-      buffer = await ui.ImmutableBuffer.fromUint8List(
-        await File(path).readAsBytes(),
-      );
+      buffer = await ui.ImmutableBuffer.fromFilePath(path);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
       if (descriptor.width <= 0 || descriptor.height <= 0) return null;
 
       final aspect = descriptor.height / descriptor.width;
       final maxByPixels = math.sqrt(maxPixels / aspect).floor();
-      final width = math.min(targetWidth, math.max(48, maxByPixels));
+      final width = math.min(
+        descriptor.width,
+        math.min(targetWidth, math.max(1, maxByPixels)),
+      );
       codec = await descriptor.instantiateCodec(targetWidth: width);
       final frame = await codec.getNextFrame();
       final image = frame.image;
@@ -110,10 +106,17 @@ class ReaderPagePreviewCache {
     final replaced = _entries.remove(key);
     if (replaced != null) _retire(replaced);
     _entries[key] = image;
-    while (_entries.length > maxEntries) {
+    var pixels = _entries.values.fold<int>(
+      0,
+      (sum, item) => sum + item.width * item.height,
+    );
+    while (_entries.length > maxEntries || pixels > _cachePixels) {
       final oldest = _entries.keys.first;
       final image = _entries.remove(oldest);
-      if (image != null) _retire(image);
+      if (image != null) {
+        pixels -= image.width * image.height;
+        _retire(image);
+      }
     }
   }
 

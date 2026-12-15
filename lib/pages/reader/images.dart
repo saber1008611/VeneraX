@@ -86,6 +86,8 @@ class _ReaderImagesState extends State<_ReaderImages> {
       unawaited(
         RemoteSizePrefetch.run(
           images,
+          startPage: reader.page,
+          isCurrent: () => mounted && identical(reader.images, images),
           sourceKey: sourceKey,
           cid: reader.cid,
           eid: eid,
@@ -581,14 +583,7 @@ void _preDownloadImage(
   var cid = reader.cid;
   var eid = reader.eid;
   var sourceKey = reader.type.comicSource?.key;
-  final stream = ImageDownloader.loadComicImage(
-    imageKey,
-    sourceKey,
-    cid,
-    eid,
-    priority: priority,
-  );
-  unawaited(_learnImageSize(imageKey, stream));
+  unawaited(_preloadReaderPage(imageKey, sourceKey, cid, eid, priority));
 }
 
 void _preDownloadImageEntry(
@@ -603,53 +598,49 @@ void _preDownloadImageEntry(
   final reader = context.reader;
   final eid =
       reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
-  // A page already on disk can be measured right now, without waiting for its
-  // download stream. That matters because continuous mode pins a page's height
-  // at its first layout: the earlier the real size is known, the less of the
-  // pin's tolerance budget is spent on an estimate.
-  unawaited(
-    ComicImage.measureFromCache(
-      imageKey,
-      ImageDownloader.imageCacheKey(
-        imageKey,
-        reader.type.comicSource?.key,
-        reader.cid,
-        eid,
-      ),
-    ),
-  );
-  final stream = ImageDownloader.loadComicImage(
+  unawaited(_preloadReaderPage(
     imageKey,
     reader.type.comicSource?.key,
     reader.cid,
     eid,
-    priority: priority,
-  );
-  unawaited(_learnImageSize(imageKey, stream));
+    priority,
+  ));
 }
 
-/// Reads the encoded header of a preloaded page and remembers its size.
-///
-/// Continuous mode lays an undecoded page out at 300 px until the codec
-/// reports the image. By the time the download lands the page has a known
-/// height, so it never grows under the viewport (the same reservation mihon
-/// gets from `knownAspectRatio`). Only the header is parsed; no pixels are
-/// decoded here.
-Future<void> _learnImageSize(
-  String pageKey,
-  Stream<ImageDownloadProgress> stream,
+/// On a cache hit the decoder owns the full file read. Prefetch only needs
+/// the header to reserve the row height, even on a multi-megabyte spread.
+Future<void> _preloadReaderPage(
+  String imageKey,
+  String? sourceKey,
+  String cid,
+  String eid,
+  int priority,
 ) async {
-  if (ComicImage.knownPageSize(pageKey) != null) return;
   try {
+    final diskKey = ImageDownloader.imageCacheKey(imageKey, sourceKey, cid, eid);
+    final file = await CacheManager().findCache(diskKey);
+    if (file != null) {
+      await ComicImage.measureFromCache(imageKey, diskKey, cachedFile: file);
+      return;
+    }
+    final stream = ImageDownloader.loadComicImage(
+      imageKey,
+      sourceKey,
+      cid,
+      eid,
+      priority: priority,
+    );
     await for (final event in stream) {
       final bytes = event.imageBytes;
       if (bytes == null) continue;
-      final size = ImageHeaderSize.parse(bytes);
-      if (size != null) ComicImage.rememberPageSize(pageKey, size);
+      if (ComicImage.knownPageSize(imageKey) == null) {
+        final size = ImageHeaderSize.parse(bytes);
+        if (size != null) ComicImage.rememberPageSize(imageKey, size);
+      }
       return;
     }
   } catch (_) {
-    // The normal image path reports failures; the size is only an optimisation.
+    // A visible page reports its own load failures and can retry.
   }
 }
 

@@ -184,10 +184,14 @@ class ComicImage extends StatefulWidget {
   ///
   /// Reads 4 KB, which covers the SOF marker of any JPEG a comic source
   /// serves and the IHDR chunk of a PNG.
-  static Future<void> measureFromCache(String pageKey, String diskKey) async {
+  static Future<void> measureFromCache(
+    String pageKey,
+    String diskKey, {
+    File? cachedFile,
+  }) async {
     if (_ComicImageState._pageSizes.containsKey(pageKey)) return;
     try {
-      final file = await CacheManager().findCache(diskKey);
+      final file = cachedFile ?? await CacheManager().findCache(diskKey);
       if (file == null) return;
       final builder = BytesBuilder(copy: false);
       await for (final chunk in file.openRead(0, 4096)) {

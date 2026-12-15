@@ -24,60 +24,52 @@ class RemoteSizePrefetch {
   /// At most this many pages per chapter. A remote chapter can hold hundreds
   /// of pages; prewarming all of them would compete with the pages the reader
   /// is actually about to show. The rest keep the existing measure-on-download
-  /// path via `_learnImageSize`.
-  static const _maxPages = 24;
+  /// path via [_preloadReaderPage].
+  static const _maxPages = 8;
 
-  static const _concurrency = 3;
+  static const _concurrency = 2;
 
   static bool get enabled => ReaderJitterProbe.flag('pagesize', fallback: true);
 
-  static bool isRemoteKey(String key) => key.startsWith(_prefix);
+  static bool isRemoteKey(String key) =>
+      key.startsWith(_prefix) || key.startsWith('remote-zip:');
 
   static Future<void> run(
     List<String> pageKeys, {
     required String? sourceKey,
     required String cid,
     required String eid,
+    required bool Function() isCurrent,
+    int startPage = 1,
   }) async {
     if (!enabled || pageKeys.isEmpty || !isRemoteKey(pageKeys.first)) return;
 
-    final targets = <String>[];
-    for (final key in pageKeys) {
-      if (ComicImage.knownPageSize(key) != null) continue;
-      targets.add(key);
-      if (targets.length >= _maxPages) break;
-    }
+    // Resume near the saved position. Skip the visible page so its own
+    // provider gets page priority, and never scan ahead to fill a quota.
+    final first = startPage.clamp(0, pageKeys.length);
+    final targets = pageKeys
+        .skip(first)
+        .take(_maxPages)
+        .where(
+          (key) => isRemoteKey(key) && ComicImage.knownPageSize(key) == null,
+        )
+        .toList();
     if (targets.isEmpty) return;
 
     var measured = 0;
     var next = 0;
     Future<void> worker() async {
-      while (true) {
-        final index = next++;
-        if (index >= targets.length) return;
-        final key = targets[index];
-        try {
-          final stream = ImageDownloader.loadComicImage(
-            key,
-            sourceKey,
-            cid,
-            eid,
-            priority: ImageLoadQueue.preload,
-          );
-          var noted = false;
-          await for (final event in stream) {
-            final bytes = event.imageBytes;
-            if (bytes == null || noted) continue;
-            noted = true;
-            final size = ImageHeaderSize.parse(bytes);
-            if (size != null && ComicImage.knownPageSize(key) == null) {
-              ComicImage.rememberPageSize(key, size);
-              measured++;
-            }
-          }
-        } catch (_) {
-          // Size is only an optimisation; the normal image path reports errors.
-        }
+      while (isCurrent() && next < targets.length) {
+        final key = targets[next++];
+        if (ComicImage.knownPageSize(key) != null) continue;
+        await _preloadReaderPage(
+          key,
+          sourceKey,
+          cid,
+          eid,
+          ImageLoadQueue.preload,
+        );
+        if (ComicImage.knownPageSize(key) != null) measured++;
       }
     }
 

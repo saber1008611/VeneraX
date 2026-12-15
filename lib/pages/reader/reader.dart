@@ -36,6 +36,7 @@ import 'package:venera/foundation/gallery_layout.dart';
 import 'package:venera/foundation/gallery_page_shifts.dart';
 import 'package:venera/foundation/global_state.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/reading_widget.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/foundation/image_header_size.dart';
 import 'package:venera/pages/reader/banded_page.dart';
@@ -68,6 +69,7 @@ import 'package:venera/network/images.dart';
 import 'package:venera/pages/reader/auto_page_turning_button.dart';
 import 'package:venera/pages/reader/auto_scroll_activity.dart';
 import 'package:venera/pages/reader/continuous_page_turn_coordinator.dart';
+import 'package:venera/pages/reader/reader_drag_motion.dart';
 import 'package:venera/pages/reader/night_mode_button.dart';
 import 'package:venera/pages/reader/shader_image.dart';
 import 'package:venera/pages/settings/settings_page.dart';
@@ -391,6 +393,46 @@ class _ReaderState extends State<Reader>
     }
   }
 
+  void _startTimingProbe() {
+    SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
+    _uiWatchLastUs = _uiWatch.elapsedMicroseconds;
+    _uiWatchTimer = Timer.periodic(const Duration(milliseconds: 4), (_) {
+      final now = _uiWatch.elapsedMicroseconds;
+      final gap = now - _uiWatchLastUs;
+      _uiWatchLastUs = now;
+      if (gap > 10000) {
+        _uiStalls.add((gap / 1000).round());
+        // 10 ms is the counting threshold, but it is also the noise floor: a
+        // 4 ms tick that lands either side of a 6.94 ms frame straddles ~11 ms
+        // without anything being blocked. The 4.38.2 log was 96 stalls of
+        // 11-16 ms, every one of them reporting the span that had just
+        // finished (since=0), which is the signature of that straddle rather
+        // than of a freeze. Only report well past it.
+        if (gap > 20000) {
+          // The frame log can only say "this frame started late"; it cannot
+          // say what held the isolate. This line is the other half: `mark`
+          // names the span that finished last and how long ago, so the
+          // blocking call sits between that checkpoint and now. `rss`
+          // separates a heap event from a blocked syscall, and `phase` tells a
+          // frame that was scheduled but not run (isolate blocked) from a
+          // window where nothing was scheduled at all (engine idle).
+          final binding = WidgetsBinding.instance;
+          final cache = PaintingBinding.instance.imageCache;
+          Log.info(
+            'ReaderStall',
+            'ms=${(gap / 1000).round()} ${PerfProbe.nowDoing()} rss=$_rssMb '
+                'peak=$_peakRssMb '
+                'img=${cache.currentSizeBytes ~/ (1024 * 1024)}MB/'
+                '${cache.currentSize} '
+                'phase=${binding.schedulerPhase.name} '
+                'scheduled=${binding.hasScheduledFrame} '
+                'transient=${binding.transientCallbackCount}',
+          );
+        }
+      }
+    });
+  }
+
   void _reportFrameTimings(List<FrameTiming> timings) {
     _frameTimings.addAll(timings);
     if (_frameTimings.length < 90) return;
@@ -508,6 +550,7 @@ class _ReaderState extends State<Reader>
       );
 
       void tick(Duration _) {
+        if (!mounted) return;
         PerfProbe.beginFrame();
         WidgetsBinding.instance.addPostFrameCallback((_) => PerfProbe.frameEnded());
         SchedulerBinding.instance.scheduleFrameCallback(tick);
@@ -550,43 +593,10 @@ class _ReaderState extends State<Reader>
         );
       });
     }
-    SchedulerBinding.instance.addTimingsCallback(_reportFrameTimings);
-    _uiWatchLastUs = _uiWatch.elapsedMicroseconds;
-    _uiWatchTimer = Timer.periodic(const Duration(milliseconds: 4), (_) {
-      final now = _uiWatch.elapsedMicroseconds;
-      final gap = now - _uiWatchLastUs;
-      _uiWatchLastUs = now;
-      if (gap > 10000) {
-        _uiStalls.add((gap / 1000).round());
-        // 10 ms is the counting threshold, but it is also the noise floor: a
-        // 4 ms tick that lands either side of a 6.94 ms frame straddles ~11 ms
-        // without anything being blocked. The 4.38.2 log was 96 stalls of
-        // 11-16 ms, every one of them reporting the span that had just
-        // finished (since=0), which is the signature of that straddle rather
-        // than of a freeze. Only report well past it.
-        if (gap > 20000) {
-          // The frame log can only say "this frame started late"; it cannot
-          // say what held the isolate. This line is the other half: `mark`
-          // names the span that finished last and how long ago, so the
-          // blocking call sits between that checkpoint and now. `rss`
-          // separates a heap event from a blocked syscall, and `phase` tells a
-          // frame that was scheduled but not run (isolate blocked) from a
-          // window where nothing was scheduled at all (engine idle).
-          final binding = WidgetsBinding.instance;
-          final cache = PaintingBinding.instance.imageCache;
-          Log.info(
-            'ReaderStall',
-            'ms=${(gap / 1000).round()} ${PerfProbe.nowDoing()} rss=$_rssMb '
-                'peak=$_peakRssMb '
-                'img=${cache.currentSizeBytes ~/ (1024 * 1024)}MB/'
-                '${cache.currentSize} '
-                'phase=${binding.schedulerPhase.name} '
-                'scheduled=${binding.hasScheduledFrame} '
-                'transient=${binding.transientCallbackCount}',
-          );
-        }
-      }
-    });
+    // The 4 ms watchdog must not compete with input in normal reading.
+    if (PerfProbe.enabled || ReaderJitterProbe.flag('timings', fallback: false)) {
+      _startTimingProbe();
+    }
     // The first native-GPU page costs a one-off device setup, so ask for it
     // while the chapter list is still arriving rather than letting it stall
     // whichever page happens to be on screen.
@@ -754,7 +764,10 @@ class _ReaderState extends State<Reader>
   @override
   void dispose() {
     HistoryManager.readerActive = false;
-    SchedulerBinding.instance.removeTimingsCallback(_reportFrameTimings);
+    ReadingWidgetService.instance.setReaderVisible(this, false);
+    if (_uiWatchTimer != null) {
+      SchedulerBinding.instance.removeTimingsCallback(_reportFrameTimings);
+    }
     _pageNotifier.dispose();
     _uiWatchTimer?.cancel();
     _uiWatchTimer = null;
@@ -762,11 +775,7 @@ class _ReaderState extends State<Reader>
     _stopReadingTimer();
     App.rootRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
-    if (_updateHistoryTimer != null && history != null) {
-      _updateHistoryTimer!.cancel();
-      _updateHistoryTimer = null;
-      unawaited(HistoryManager().addHistoryAsync(history!));
-    }
+    _flushHistory();
     _disposeAutoPageTurning();
     _einkRefresher.dispose();
     focusNode.dispose();
@@ -789,6 +798,7 @@ class _ReaderState extends State<Reader>
     if (_appIsForeground) {
       _syncReadingTimer();
     } else {
+      _flushHistory();
       _stopReadingTimer();
       _notifyReadingStatisticsChanged();
     }
@@ -817,6 +827,7 @@ class _ReaderState extends State<Reader>
   @override
   void didPushNext() {
     _readerRouteVisible = false;
+    ReadingWidgetService.instance.setReaderVisible(this, false);
     _stopReadingTimer();
     _syncAutoTurn();
   }
@@ -824,11 +835,13 @@ class _ReaderState extends State<Reader>
   @override
   void didPop() {
     _readerRouteVisible = false;
+    ReadingWidgetService.instance.setReaderVisible(this, false);
     _stopReadingTimer();
     _syncAutoTurn();
   }
 
   void _syncReadingTimer() {
+    ReadingWidgetService.instance.setReaderVisible(this, _readerRouteVisible);
     if (_readerRouteVisible && _appIsForeground) {
       if (_readingTimeTracker.isActive) return;
       _readingTimeTracker.start();
@@ -995,6 +1008,27 @@ class _ReaderState extends State<Reader>
   /// Prevent multiple history updates in a short time.
   /// `HistoryManager().addHistoryAsync` is a high-cost operation because it creates a new isolate.
   Timer? _updateHistoryTimer;
+  bool _manualScroll = false;
+
+  void _flushHistory() {
+    if (_updateHistoryTimer == null) return;
+    _updateHistoryTimer!.cancel();
+    _updateHistoryTimer = null;
+    if (history != null) unawaited(HistoryManager().addHistoryAsync(history!));
+  }
+
+  void _saveWhenSettled() {
+    // The history insert runs in an isolate, but its domain mirror and
+    // listener notifications still execute synchronously on the UI isolate.
+    if (_manualScroll && _readerRouteVisible && _appIsForeground) {
+      _updateHistoryTimer = Timer(
+        const Duration(milliseconds: 250),
+        _saveWhenSettled,
+      );
+    } else {
+      _flushHistory();
+    }
+  }
 
   void updateHistory() {
     if (history != null) {
@@ -1023,10 +1057,7 @@ class _ReaderState extends State<Reader>
       }
       history!.time = DateTime.now();
       _updateHistoryTimer?.cancel();
-      _updateHistoryTimer = Timer(const Duration(seconds: 1), () {
-        HistoryManager().addHistoryAsync(history!);
-        _updateHistoryTimer = null;
-      });
+      _updateHistoryTimer = Timer(const Duration(seconds: 1), _saveWhenSettled);
     }
   }
 
