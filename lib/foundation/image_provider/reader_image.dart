@@ -54,6 +54,8 @@ class ReaderImageProvider
     this.chapterTitle = '',
     this.enhanceStamp = 0,
     this.preferRaw = false,
+    this.queueEnhancement = false,
+    this.enhancementVariant = '',
     this.previewMaxPixels = 0,
   });
 
@@ -102,6 +104,8 @@ class ReaderImageProvider
   /// let [loadImage] materialise the enhanced RGBA pixels, or a fling would
   /// still pay the 17~36 ms UI-isolate copy the fallback is meant to avoid.
   final bool preferRaw;
+  final bool queueEnhancement;
+  final String enhancementVariant;
 
   /// Pixel budget for a screen preview decode; 0 keeps the normal budget.
   final int previewMaxPixels;
@@ -127,7 +131,7 @@ class ReaderImageProvider
       checkStop();
       // Deliberately the raw page: the header only needs the encoded size, so
       // asking for the upscaled version would run the model for nothing.
-      final bytes = await _loadRaw(chunks, checkStop);
+      final bytes = await loadOriginal(chunks, checkStop);
       checkStop();
       buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
@@ -197,9 +201,15 @@ class ReaderImageProvider
 
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
-    final bytes = await _loadRaw(chunkEvents, checkStop);
+    final bytes = await loadOriginal(chunkEvents, checkStop);
     final upscaler = AcnetUpscaler.instance;
-    if (!upscaler.isEnabled || preferRaw) {
+    if (!upscaler.isEnabled) return bytes;
+    if (preferRaw) {
+      // A continuous bitmap base is never replaced in place. It still has
+      // to submit its original bytes for the separate enhanced layer.
+      if (queueEnhancement && !upscaler.hasPendingOrResidentCopy(diskCacheKey)) {
+        unawaited(_submitOriginal(bytes));
+      }
       return bytes;
     }
     // Enhancement never gates display (mihon-webdav does the same): show the
@@ -217,9 +227,16 @@ class ReaderImageProvider
     return bytes;
   }
 
+  Future<void> _submitOriginal(Uint8List bytes) async {
+    final upscaler = AcnetUpscaler.instance;
+    if (await upscaler.ensureStamp(diskCacheKey) != 0) return;
+    upscaler.enqueue(cacheKey: diskCacheKey, page: page, bytes: bytes, chapterEid: eid);
+  }
+
   /// Fetches the page, applies translation and the user's custom processing,
   /// and returns the encoded bytes — everything except neural upscaling.
-  Future<Uint8List> _loadRaw(chunkEvents, checkStop) async {
+  @protected
+  Future<Uint8List> loadOriginal(chunkEvents, checkStop) async {
     Uint8List? imageBytes;
     if (imageKey.startsWith('file://')) {
       var file = File(imageKey);
@@ -390,6 +407,7 @@ class ReaderImageProvider
       "${previewMaxPixels == 0 ? '' : '@px$previewMaxPixels'}"
       "${translationKey == null ? '' : '@tr:$translated'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
+      "${enhancementVariant.isEmpty ? '' : '@ac:$enhancementVariant'}"
       "${preferRaw ? '~raw' : ''}";
 
   /// [key] carries resize/translation state that never reaches the disk entry,

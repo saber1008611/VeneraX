@@ -106,22 +106,26 @@ void main() {
         await tester.pumpAndSettle();
         await ReadLaterManager().addMultiple(readLater);
         await tester.pumpAndSettle();
-        expect(
-          find.byType(SimpleComicTile),
-          findsNWidgets(histories.length * 2),
+        final tiles = find.byWidgetPredicate(
+          (w) => w is ComicTile || w is SimpleComicTile,
         );
+        expect(tiles, findsNWidgets(histories.length * 2));
 
         for (final index in [0, histories.length]) {
-          final hero = tester.widget<Hero>(find.byType(Hero).at(index));
-          final tile = tester.widget<SimpleComicTile>(
-            find.byType(SimpleComicTile).at(index),
+          final tile = tiles.at(index);
+          final hero = tester.widget<Hero>(
+            find.descendant(of: tile, matching: find.byType(Hero)),
           );
+          final widget = tester.widget(tile);
+          final comic = widget is ComicTile
+              ? widget.comic
+              : (widget as SimpleComicTile).comic;
           navigatorKey.currentState!.push(
             MaterialPageRoute<void>(
               builder: (_) => Scaffold(
                 body: Hero(
                   tag: hero.tag,
-                  child: AnimatedImage(image: findImageProvider(tile.comic)!),
+                  child: AnimatedImage(image: findImageProvider(comic)!),
                 ),
               ),
             ),
@@ -133,7 +137,7 @@ void main() {
           expect(tester.takeException(), isNull);
           expect(
             find.descendant(
-              of: find.byType(SimpleComicTile),
+              of: tiles,
               matching: find.byType(RawImage),
             ),
             findsNWidgets(histories.length * 2),
@@ -142,7 +146,8 @@ void main() {
 
         await ReadLaterManager().clearAll();
         await tester.pumpAndSettle();
-        expect(find.byType(SimpleComicTile), findsNWidgets(histories.length));
+        expect(find.byType(ComicTile), findsNWidgets(histories.length));
+        expect(find.byType(SimpleComicTile), findsNothing);
         for (final history in histories) {
           final saved = HistoryManager().find(history.id, history.type)!;
           expect(saved.cover, history.cover);

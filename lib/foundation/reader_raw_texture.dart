@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
-import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/image_enhance/acnet_upscaler.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
@@ -54,11 +53,11 @@ Future<void> enqueueReaderRawEnhancement(
   final upscaler = AcnetUpscaler.instance;
   if (!upscaler.isEnabled) return;
   final diskKey = provider.diskCacheKey;
-  if (_rawEnhancementSubmissions.contains(diskKey)) return;
-  _rawEnhancementSubmissions.add(diskKey);
+  final variant = upscaler.cacheKeyOf(diskKey);
+  if (upscaler.hasPendingOrResidentCopy(diskKey) ||
+      !_rawEnhancementSubmissions.add(variant)) return;
   try {
-    final enhanced = await upscaler.cachedBytes(diskKey);
-    if (enhanced != null || !upscaler.isEnabled) return;
+    if (await upscaler.ensureStamp(diskKey) != 0 || !upscaler.isEnabled) return;
     final bytes = await File(path).readAsBytes();
     upscaler.enqueue(
       cacheKey: diskKey,
@@ -69,7 +68,8 @@ Future<void> enqueueReaderRawEnhancement(
   } catch (_) {
     // A transient file/cache failure can be retried by the next visible or
     // prefetch request. Enhancement must never break raw presentation.
-    _rawEnhancementSubmissions.remove(diskKey);
+  } finally {
+    _rawEnhancementSubmissions.remove(variant);
   }
 }
 
@@ -117,7 +117,7 @@ class ReaderRawTexturePool extends ChangeNotifier {
   var _protectedKeys = <String>{};
   var _generation = 0;
 
-  bool get isSupported => App.isAndroid;
+  bool get isSupported => Platform.isAndroid;
 
   bool isProtected(String key) => _protectedKeys.contains(key);
 

@@ -86,8 +86,21 @@ class _RawPageImageState extends State<RawPageImage> {
     _texture = _pool.textureFor(widget.provider.key);
     if (_texture != null) {
       _recordSize(_texture!);
+      if (AcnetUpscaler.instance.isEnabled) unawaited(_enhanceExisting());
     } else {
       _prepare();
+    }
+  }
+
+  Future<void> _enhanceExisting() async {
+    final provider = widget.provider;
+    try {
+      final path = await resolveReaderRawFile(provider, download: false);
+      if (mounted && widget.provider == provider && path != null) {
+        await enqueueReaderRawEnhancement(provider, path);
+      }
+    } catch (error) {
+      Log.warning('ReaderIO', 'Could not queue enhancement: $error');
     }
   }
 

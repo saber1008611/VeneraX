@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -20,13 +21,15 @@ class Appdata with Init, ChangeNotifier {
 
   var searchHistory = <String>[];
 
-  bool _isSavingData = false;
+  // Queue settings and task snapshots in call order. A save requested after
+  // a burst of updates also waits for all preceding writes to finish.
+  Future<void>? _lastWrite;
 
   Future<void> saveData([bool sync = true]) async {
-    while (_isSavingData) {
-      await Future.delayed(const Duration(milliseconds: 20));
-    }
-    _isSavingData = true;
+    final previous = _lastWrite;
+    final completion = Completer<void>();
+    _lastWrite = completion.future;
+    if (previous != null) await previous;
     try {
       var futures = <Future>[];
       var json = toJson();
@@ -70,7 +73,8 @@ class Appdata with Init, ChangeNotifier {
         await Future.wait(futures);
       }
     } finally {
-      _isSavingData = false;
+      if (identical(_lastWrite, completion.future)) _lastWrite = null;
+      completion.complete();
     }
     // Collection settings can change in place without invoking Settings.[]=.
     notifyListeners();
@@ -127,6 +131,7 @@ class Appdata with Init, ChangeNotifier {
 
   /// Following fields are related to device-specific data and should not be synced.
   static const _disableSync = [
+    "touchedSettings",
     "proxy",
     "authorizationRequired",
     // App-lock method and credential are device-local security state: an
@@ -233,6 +238,9 @@ class Appdata with Init, ChangeNotifier {
       for (var key in settings.keys) {
         if (!disabledFields.contains(key)) {
           this.settings[key] = settings[key];
+          if (const {'readerAcnetQuality', 'comicGridColumns', 'comicListDisplayMode'}.contains(key)) {
+            this.settings.markTouched(key);
+          }
         }
       }
 
@@ -316,10 +324,10 @@ class Appdata with Init, ChangeNotifier {
       );
       return;
     }
-    while (_isSavingData) {
-      await Future.delayed(const Duration(milliseconds: 20));
-    }
-    _isSavingData = true;
+    final previous = _lastWrite;
+    final completion = Completer<void>();
+    _lastWrite = completion.future;
+    if (previous != null) await previous;
     try {
       // Atomic replace — same rationale as [saveData]: implicitData.json
       // carries task histories/breakpoints and the completed-initial-sync
@@ -329,7 +337,8 @@ class Appdata with Init, ChangeNotifier {
         jsonEncode(implicitData),
       );
     } finally {
-      _isSavingData = false;
+      if (identical(_lastWrite, completion.future)) _lastWrite = null;
+      completion.complete();
     }
   }
 
@@ -582,6 +591,7 @@ class Settings with ChangeNotifier {
     'deviceId': '',
     'ignoreBadCertificate': false,
     'readerScrollSpeed': 1.0, // 0.5 - 3.0
+    'readerTouchSpeed': 1.0,
     // 连续模式翻页后让目标页垂直居中（默认贴顶）。仅上下连续滑动生效。
     'readerCenterPageOnTurn': false,
     // 长条漫原图（高宽比 >= 4，仅 Android 上下连续）用整张图解码，而不是按
@@ -724,6 +734,11 @@ class Settings with ChangeNotifier {
     }
     return _data['comicSpecificSettings']["$comicId@$sourceKey"]?["enabled"] ==
         true;
+  }
+
+  void markTouched(String key) {
+    final touched = (_data['touchedSettings'] as List?)?.whereType<String>().toSet() ?? <String>{};
+    if (touched.add(key)) this['touchedSettings'] = touched.toList();
   }
 
   dynamic getReaderSetting(String comicId, String sourceKey, String key) {

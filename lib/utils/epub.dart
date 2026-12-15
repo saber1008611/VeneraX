@@ -42,8 +42,10 @@ Future<File> createEpubComic(EpubData data, String outFilePath) async {
 
   void addImage(String path, File image) {
     // SAF bulk reads can silently return empty bytes after a native read error.
-    final input = InputFileStream.withFileHandle(_EpubImageHandle(image.path));
+    // FileBuffer performs its first read during construction and may throw.
+    final source = _EpubImageHandle(image.path);
     try {
+      final input = InputFileStream.withFileHandle(source);
       if (input.length == 0) {
         throw 'Failed to read image file';
       }
@@ -52,7 +54,7 @@ Future<File> createEpubComic(EpubData data, String outFilePath) async {
         ..compression = CompressionType.none;
       zip.add(entry, autoClose: false);
     } finally {
-      input.closeSync();
+      source.closeSync();
     }
   }
 

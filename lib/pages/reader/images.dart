@@ -52,8 +52,9 @@ class _ReaderImagesState extends State<_ReaderImages> {
   String? _modeWidgetKey;
 
   Widget _buildModeWidget(String key, Widget Function() build) {
-    if (_modeWidget != null && _modeWidgetKey == key) return _modeWidget!;
-    _modeWidgetKey = key;
+    final revision = '${reader._contentRevision}:$key';
+    if (_modeWidget != null && _modeWidgetKey == revision) return _modeWidget!;
+    _modeWidgetKey = revision;
     return _modeWidget = build();
   }
 
@@ -386,6 +387,7 @@ ReaderImageProvider _createImageProviderFromKey(
   int? chapter,
   bool preferRaw = false,
   bool screenPreview = false,
+  bool queueEnhancement = false,
 }) {
   var reader = context.reader;
   final chapterNumber = chapter ?? reader.chapter;
@@ -442,7 +444,7 @@ ReaderImageProvider _createImageProviderFromKey(
   final stableStamp = !screenPreview && reader.mode.isGallery
       ? AcnetUpscaler.instance.upgradeStamp(diskCacheKey)
       : 0;
-  final enhanceStamp = (preferRaw || screenPreview)
+  final enhanceStamp = (preferRaw || screenPreview || !AcnetUpscaler.instance.isEnabled)
       ? 0
       : (stableStamp != 0 ? stableStamp : admittedStamp);
   return ReaderImageProvider(
@@ -452,10 +454,17 @@ ReaderImageProvider _createImageProviderFromKey(
     eid,
     page,
     enhanceStamp: enhanceStamp,
+    queueEnhancement: queueEnhancement,
+    enhancementVariant: AcnetUpscaler.instance.isEnabled &&
+            (!preferRaw || queueEnhancement) && !screenPreview
+        ? AcnetUpscaler.instance.cacheKeyOf(diskCacheKey)
+        : '',
     preferRaw: preferRaw || screenPreview,
     // Continuous mode resizes for performance; a preview always does, because
     // its whole job is to decode faster than the full page.
-    enableResize: screenPreview || reader.mode.isContinuous,
+    // The model already enforces the output budget. Keep cached enhanced
+    // pages at the same resolution as a fresh in-memory result.
+    enableResize: screenPreview || (reader.mode.isContinuous && enhanceStamp == 0),
     decodeMaxWidth: screenPreview
         ? _previewWidthFor(context)
         : _decodeWidthFor(context),
@@ -660,7 +669,8 @@ Future<ImageProvider?> _precacheImageEntry(
     context,
     entry.page,
     chapter: entry.chapter,
-    preferRaw: _useRawPageTextures,
+    preferRaw: true,
+    queueEnhancement: !_useRawPageTextures && AcnetUpscaler.instance.isEnabled,
   );
   final started = DateTime.now();
   await precacheImage(provider, context);

@@ -81,7 +81,11 @@ double autoScrollWidthsPerSecond(int level) {
   }
   final total = distance + carry;
   final physical = total * devicePixelRatio;
-  if (physical < minSnapPhysical) return (distance, 0.0);
+  // Keep the previous rounding remainder when the speed crosses the
+  // threshold. A negative carry must never reverse a very slow step.
+  if (distance * devicePixelRatio < minSnapPhysical) {
+    return total > 0 ? (total, 0.0) : (distance, carry);
+  }
   final whole = physical.roundToDouble();
   if (whole <= 0) return (distance, 0.0);
   return (whole / devicePixelRatio, total - whole / devicePixelRatio);

@@ -54,7 +54,7 @@ class NaviPane extends StatefulWidget {
   static double floatingBarInset(BuildContext context) {
     final barWidth = maybeOf(context)?.floatingBarWidth;
     if (barWidth == null) return 16;
-    return 16 + barWidth + 8;
+    return math.max(16, MediaQuery.paddingOf(context).right) + barWidth + 8;
   }
 
   /// Bottom inset for a page-level control of [height] so it is vertically
@@ -292,9 +292,11 @@ class NaviPaneState extends State<NaviPane>
     _paneBackHandler = handler;
   }
 
+  final _heroController = MaterialApp.createMaterialHeroController();
+
   Widget buildMainView() {
     return HeroControllerScope(
-      controller: MaterialApp.createMaterialHeroController(),
+      controller: _heroController,
       child: PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, result) {
@@ -461,8 +463,8 @@ class NaviPaneState extends State<NaviPane>
         // so the bar never needs to survive over a pushed route.
         // Structure: refresh/secondary action buttons on top, nav bar below.
         Positioned(
-          right: 16,
-          bottom: math.max(context.padding.bottom, 16),
+          right: math.max(16, context.padding.right),
+          bottom: 16 + context.padding.bottom,
           child: Align(
             alignment: Alignment.bottomRight,
             child: AnimatedSwitcher(
@@ -647,11 +649,18 @@ class _NaviMainViewState extends State<_NaviMainView> {
   @override
   Widget build(BuildContext context) {
     var state = widget.state;
+    final media = MediaQuery.of(context);
+    final avoidGestures = App.isIOS ||
+        (App.isAndroid && media.orientation == Orientation.landscape);
+    final padding = media.padding;
     return SizedBox.expand(
-      child: MediaQuery.removePadding(
-        context: context,
-        removeTop: false,
-        removeBottom: false,
+      child: MediaQuery(
+        data: avoidGestures
+            ? media.copyWith(padding: padding.copyWith(
+                left: math.max(padding.left, media.systemGestureInsets.left),
+                right: math.max(padding.right, media.systemGestureInsets.right),
+              ))
+            : media,
         child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 250),
           reverseDuration: const Duration(milliseconds: 250),

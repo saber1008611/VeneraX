@@ -31,14 +31,23 @@ const int acnetTile = 384;
 /// Context kept around every tile and cropped away afterwards, in input pixels.
 const int acnetPad = 16;
 
-/// Longest input edge handed to the model.
-///
-/// mihon-webdav uses the same 1600 default before its 2x pass
-/// (`realCuganMaxSizeWidth/Height`). A 1200x1885 scan therefore runs as
-/// 1019x1600 and produces 2038x3200 instead of 2400x3770: about 28% fewer
-/// pixels to infer and upload, while still wider than the tablet's 1840px
-/// panel. The resize runs in the worker isolate, not on the UI isolate.
-const int acnetMaxSourceDimension = 1600;
+/// Keep both axes at 2x whenever the result fits the selected memory budget.
+/// Protect the external texture path from individual edges above 8192 px.
+/// Returning null keeps the original when a capped result would lose detail.
+(int, int)? acnetInputSize(int width, int height, int pixelBudget) {
+  if (width <= 0 || height <= 0) return null;
+  final pixels = width * height;
+  final maxSide = math.max(width, height);
+  final scale = math.min(
+    4096 / maxSide,
+    pixelBudget > 0 ? math.sqrt(pixelBudget / (4 * pixels)) : 1.0,
+  );
+  if (scale >= 1) return (width, height);
+  final w = (width * scale).floor();
+  final h = (height * scale).floor();
+  if (w * 2 <= width || h * 2 <= height) return null;
+  return (w, h);
+}
 
 class AcnetJob {
   const AcnetJob({
@@ -601,14 +610,15 @@ void _acnetWorkerMain(SendPort replyTo) {
         replyTo.send(_WorkReply.skipped(message.id, width, height));
         return;
       }
-      // Match mihon-webdav's input cap before the 2x pass. The model is fully
-      // convolutional, so resizing here changes only the amount of work, not
-      // the model or the cache format.
-      final longest = math.max(width, height);
-      if (longest > acnetMaxSourceDimension) {
-        final ratio = acnetMaxSourceDimension / longest;
-        final scaledWidth = (width * ratio).round().clamp(1, width);
-        final scaledHeight = (height * ratio).round().clamp(1, height);
+      // Encoded inputs submitted directly to the worker obey the same limit
+      // as the reader's native decoder. Bound memory before inference.
+      final size = acnetInputSize(width, height, job.pixelBudget);
+      if (size == null) {
+        replyTo.send(_WorkReply.skipped(message.id, width, height));
+        return;
+      }
+      final (scaledWidth, scaledHeight) = size;
+      if (scaledWidth != width || scaledHeight != height) {
         final sourceImage = img.Image.fromBytes(
           width: width,
           height: height,
@@ -628,14 +638,6 @@ void _acnetWorkerMain(SendPort replyTo) {
         rgba = resized.getBytes(order: img.ChannelOrder.rgba);
         width = scaledWidth;
         height = scaledHeight;
-      }
-      final doubleWidth = width * 2;
-      final doubleHeight = height * 2;
-      final doublePixels = doubleWidth * doubleHeight;
-      int? maxOutputWidth;
-      if (job.pixelBudget > 0 && doublePixels > job.pixelBudget) {
-        final ratio = math.sqrt(job.pixelBudget / doublePixels);
-        maxOutputWidth = (doubleWidth * ratio).round();
       }
       final scaledJob = job.withSource(rgba, width, height);
 
@@ -660,7 +662,6 @@ void _acnetWorkerMain(SendPort replyTo) {
             rgba,
             width,
             height,
-            maxOutputWidth: maxOutputWidth,
             token: job.token,
             onProgress: (done, total) {
               if (total > 0) {
@@ -696,29 +697,14 @@ void _acnetWorkerMain(SendPort replyTo) {
         },
       );
       if (result is AcnetResult) {
-        var outRgba = result.rgba;
-        var outWidth = result.width;
-        var outHeight = result.height;
-        if (maxOutputWidth != null && outWidth > maxOutputWidth) {
-          final outH = (outHeight * (maxOutputWidth / outWidth)).round();
-          outRgba = _downscaleRgba(
-            outRgba,
-            outWidth,
-            outHeight,
-            maxOutputWidth,
-            outH,
-          );
-          outWidth = maxOutputWidth;
-          outHeight = outH;
-        }
         replyTo.send(
           _WorkReply.done(
             message.id,
-            outRgba,
+            result.rgba,
             width,
             height,
-            outWidth,
-            outHeight,
+            result.width,
+            result.height,
           ),
         );
       } else if (result is AcnetFailure) {
@@ -787,39 +773,6 @@ Uint8List encodePngRgba(Uint8List rgba, int width, int height) {
   _writeChunk(out, 'IDAT', idat);
   _writeChunk(out, 'IEND', Uint8List(0));
   return out.takeBytes();
-}
-
-/// Bilinear downscale of straight RGBA pixels.
-///
-/// Used only for the memory guard on unusually large pages: normal pages keep
-/// the model output at full 2x, independent of the display width.
-Uint8List _downscaleRgba(Uint8List src, int w, int h, int outW, int outH) {
-  final out = Uint8List(outW * outH * 4);
-  final xRatio = w / outW;
-  final yRatio = h / outH;
-  for (var y = 0; y < outH; y++) {
-    final sy = (y + 0.5) * yRatio - 0.5;
-    final y0 = sy < 0 ? 0 : sy.floor();
-    final y1 = y0 + 1 < h ? y0 + 1 : h - 1;
-    final fy = sy - y0;
-    for (var x = 0; x < outW; x++) {
-      final sx = (x + 0.5) * xRatio - 0.5;
-      final x0 = sx < 0 ? 0 : sx.floor();
-      final x1 = x0 + 1 < w ? x0 + 1 : w - 1;
-      final fx = sx - x0;
-      final p00 = (y0 * w + x0) * 4;
-      final p01 = (y0 * w + x1) * 4;
-      final p10 = (y1 * w + x0) * 4;
-      final p11 = (y1 * w + x1) * 4;
-      final dst = (y * outW + x) * 4;
-      for (var c = 0; c < 4; c++) {
-        final top = src[p00 + c] * (1 - fx) + src[p01 + c] * fx;
-        final bottom = src[p10 + c] * (1 - fx) + src[p11 + c] * fx;
-        out[dst + c] = (top * (1 - fy) + bottom * fy).round().clamp(0, 255);
-      }
-    }
-  }
-  return out;
 }
 
 void _writeChunk(BytesBuilder out, String type, List<int> data) {

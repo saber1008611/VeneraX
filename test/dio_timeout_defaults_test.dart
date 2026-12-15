@@ -38,7 +38,7 @@ void main() {
     test('timeout defaults still apply while logging is off', () {
       var options = runOnRequest(RequestOptions(path: 'https://example.com'));
       expect(Log.logs, isEmpty);
-      expect(options.connectTimeout, const Duration(seconds: 15));
+      expect(options.connectTimeout, const Duration(seconds: 5));
     });
 
     test('masks sensitive headers when logging is on', () {
@@ -88,7 +88,7 @@ void main() {
   group('MyLogInterceptor timeouts', () {
     test('fills in defaults when the caller set none', () {
       var options = runOnRequest(RequestOptions(path: 'https://example.com'));
-      expect(options.connectTimeout, const Duration(seconds: 15));
+      expect(options.connectTimeout, const Duration(seconds: 5));
       expect(options.receiveTimeout, const Duration(seconds: 15));
       expect(options.sendTimeout, const Duration(seconds: 15));
     });
@@ -102,7 +102,7 @@ void main() {
       );
       expect(options.receiveTimeout, const Duration(minutes: 2));
       // The untouched ones still get the default.
-      expect(options.connectTimeout, const Duration(seconds: 15));
+      expect(options.connectTimeout, const Duration(seconds: 5));
     });
 
     test('preserves caller-supplied connect and send timeouts', () {

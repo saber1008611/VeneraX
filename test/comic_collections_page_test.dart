@@ -248,15 +248,9 @@ void main() {
             tester.getTopLeft(tile('gamma')).dy,
             tester.getTopLeft(tile('alpha')).dy,
           );
-          await tester.longPress(tile('alpha'));
-        } else {
-          await tester.tap(
-            find.descendant(
-              of: tile('alpha'),
-              matching: find.byTooltip('Actions'),
-            ),
-          );
         }
+        // Legacy detailed preferences also use the unified cover grid.
+        await tester.longPress(tile('alpha'));
         await tester.pumpAndSettle();
         expect(selectedIds(tester), isEmpty);
         expect(find.byType(BottomSheet), findsOneWidget);
@@ -322,7 +316,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Actions'));
+      await tester.longPress(find.byType(ComicTile).first);
       await tester.pumpAndSettle();
       expect(find.text('Add to favorites'), findsOneWidget);
       expect(find.text('In read later'), findsOneWidget);

@@ -53,7 +53,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
       targetWidth = (targetWidth * ratio).round();
       targetHeight = (targetHeight * ratio).round();
     }
-    return TargetImageSize(width: targetWidth, height: targetHeight);
+    return TargetImageSize(width: max(1, targetWidth), height: max(1, targetHeight));
   }
 
   static TargetImageSize _getTargetSize(int width, int height) {

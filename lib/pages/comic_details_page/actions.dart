@@ -753,16 +753,6 @@ abstract mixin class _ComicPageActions {
     );
   }
 
-  /// The on-disk [LocalComic] for this page's comic when its images are fully
-  /// downloaded, else null. Drives the WebDAV-migration menu entry's visibility.
-  LocalComic? _localDownloadedComic() {
-    var local = LocalManager().find(comic.id, comic.comicType);
-    if (local == null || local.status != LocalComicStatus.downloaded) {
-      return null;
-    }
-    return local;
-  }
-
   /// Long-press menu on the translate button: the fast path (tap) starts a
   /// pre-translation, while this exposes the less-common "re-translate" action
   /// for when cached translations came out wrong.

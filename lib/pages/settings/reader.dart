@@ -717,12 +717,12 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   ) ??
                   false)
                 SelectSetting(
-                  title: "拆分 / 合并双页".tl,
+                  title: "Split wide pages".tl,
                   settingKey: "splitWidePages",
                   optionTranslation: {
                     "off": "关闭".tl,
-                    "rightFirst": "拆分双页（右半在前）".tl,
-                    "leftFirst": "拆分双页（左半在前）".tl,
+                    "rightFirst": "Right half first".tl,
+                    "leftFirst": "Left half first".tl,
                     DoublePageMerge.leftFirstValue: "合并双页（左页在前）".tl,
                     DoublePageMerge.rightFirstValue: "合并双页（右页在前）".tl,
                   },
@@ -758,12 +758,12 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               if ((_effectiveSetting('readerMode') as String?) ==
                   'continuousTopToBottom')
                 SelectSetting(
-                  title: "拆分 / 合并双页".tl,
+                  title: "Split wide pages".tl,
                   settingKey: "splitWidePages",
                   optionTranslation: {
                     "off": "关闭".tl,
-                    "rightFirst": "拆分双页（右半在上）".tl,
-                    "leftFirst": "拆分双页（左半在上）".tl,
+                    "rightFirst": "Right half on top".tl,
+                    "leftFirst": "Left half on top".tl,
                     DoublePageMerge.leftFirstValue: "合并双页（左页在前）".tl,
                     DoublePageMerge.rightFirstValue: "合并双页（右页在前）".tl,
                   },
@@ -902,7 +902,19 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               if ((_effectiveSetting('readerMode') as String?)?.startsWith(
                     'continuous',
                   ) ??
-                  false)
+                  false) ...[
+                _SliderSetting(
+                  title: "Touch scroll speed".tl,
+                  description: "Finger drag and glide in continuous mode (1× follows your finger)".tl,
+                  settingsIndex: "readerTouchSpeed",
+                  interval: 0.1,
+                  min: 0.5,
+                  max: 3,
+                  onChanged: () => widget.onChanged?.call("readerTouchSpeed"),
+                  comicId: isEnabledSpecificSettings ? widget.comicId : null,
+                  comicSource: isEnabledSpecificSettings ? widget.comicSource : null,
+                  useDeviceSettings: useDeviceSpecificSettings,
+                ),
                 _SliderSetting(
                   title: "Mouse scroll speed".tl,
                   settingsIndex: "readerScrollSpeed",
@@ -918,9 +930,11 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                       : null,
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
+              ],
               _SliderSetting(
                 title: "Number of images preloaded".tl,
                 settingsIndex: "preloadImageCount",
+                onChanged: () => widget.onChanged?.call("preloadImageCount"),
                 interval: 1,
                 min: 1,
                 max: 16,
@@ -1261,7 +1275,7 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               _SwitchSetting(
                 title: "AI super-resolution (ACNet 2×)".tl,
                 subtitle:
-                    "Upscale every page with the Anime4K v4 ACNet neural network. The first view of a page takes a moment; results are cached"
+                    "ACNet doubles width and height within the selected output limit. Larger pages use a smaller scale or keep the original. Results are cached."
                         .tl,
                 settingKey: "enableReaderAcnetUpscale",
                 onChanged: () {

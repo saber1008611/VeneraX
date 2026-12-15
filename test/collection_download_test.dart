@@ -38,6 +38,16 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  test('awaiting a coalesced task save waits for its durable write', () async {
+    final first = LocalManager().saveCurrentDownloadingTasks();
+    await LocalManager().saveCurrentDownloadingTasks();
+    final file = File('${directory.path}/downloading_tasks.json');
+    expect(file.existsSync(), isTrue);
+    expect(file.readAsStringSync(), '[]');
+    expect(File('${file.path}.tmp').existsSync(), isFalse);
+    await first;
+  });
+
   tearDown(() {
     ComicSourceManager().remove(sourceKey);
     ComicSourceManager().remove('comic_collection_$collectionId');

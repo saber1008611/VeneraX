@@ -49,7 +49,7 @@ const bool _kUsePageTextures = true;
 bool? _cachedUseRawPageTextures;
 
 bool get _useRawPageTextures => _cachedUseRawPageTextures ??=
-    App.isAndroid && ReaderJitterProbe.flag('rawtex', fallback: true);
+    ReaderRawTexturePool.instance.isSupported && ReaderJitterProbe.flag('rawtex', fallback: true);
 
 class _ContinuousMode extends StatefulWidget {
   const _ContinuousMode({super.key});
@@ -122,6 +122,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
   late final _scrollController = ReaderScrollController(
     devicePixelRatio: () => _devicePixelRatio,
     refreshRate: () => View.of(context).display.refreshRate,
+    touchSpeed: () {
+      if (isImageZoomed) return 1.0;
+      final speed = reader.effectiveSetting('readerTouchSpeed');
+      return speed is num ? speed.toDouble() : 1.0;
+    },
     enabled: () => _snapScrollToPixel,
     redistribute: () => _redistributeDeltas,
   );
@@ -135,7 +140,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   var fingers = 0;
   bool disableScroll = false;
 
-  int get preCacheCount => appdata.settings["preloadImageCount"];
+  int get preCacheCount => reader.preloadCount;
 
   /// Only the vertical strip has a free axis to stack the halves along.
   WidePageSplit get _widePageSplit =>
@@ -1735,8 +1740,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
       context.reader.type.sourceKey,
       "readerScrollSpeed",
     );
-    if (customSpeed is num) {
-      k *= customSpeed;
+    if (customSpeed is num && customSpeed.isFinite) {
+      k *= customSpeed.clamp(0.5, 3.0);
     }
     _futurePosition = _futurePosition! + offset * k;
     var beforeOffset = (_futurePosition! - currentLocation).abs();
@@ -1757,8 +1762,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     scrollController
         .animateTo(_futurePosition!, duration: duration, curve: Curves.linear)
         .then((_) {
-          var current = scrollController.position.pixels;
-          if (current == target && current == _futurePosition) {
+          if (mounted && target == _futurePosition) {
             _futurePosition = null;
           }
         });
@@ -2598,6 +2602,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         }
         return _PageUpgradeWatcher(
           page: entry.page,
+          pairPage: entry.pairPage,
           stampOf: () => _entryUpgradeStamp(entry),
           builder: () => _buildImageEntryBody(entry),
         );
@@ -2612,27 +2617,23 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// second, 15.8% janky frames for the landing window. The stamp changes only
   /// for the page that actually landed, so the rest keep their built subtree.
   int _entryUpgradeStamp(_ContinuousReaderEntry entry) {
-    final key = entry.imageKey;
-    if (key == null) return 0;
     final eid =
         reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
-    final diskKey = ImageDownloader.imageCacheKey(
-      key,
-      reader.type.comicSource?.key,
-      reader.cid,
-      eid,
-    );
     final upscaler = AcnetUpscaler.instance;
-    // Lets a key-only status change (slot recycle, encoded fallback written)
-    // wake exactly the entry that shows this page.
-    upscaler.rememberPageForKey(upscaler.cacheKeyOf(diskKey), entry.page);
-    // Rebuild only when this page's enhanced copy (or the texture standing in
-    // for it) changes. The scroll state is deliberately *not* part of this
-    // value: rebuilding every page when a fling starts and again when it
-    // settles re-binds the visible image twice, which is what made the content
-    // pop and stutter instead of following the finger.
-    return upscaler.upgradeStampFor(diskKey, entry.page) * 2 +
-        (upscaler.textureFor(diskKey) != null ? 1 : 0);
+    int stamp(String? key, int page) {
+      if (key == null) return 0;
+      final diskKey = ImageDownloader.imageCacheKey(
+        key, reader.type.comicSource?.key, reader.cid, eid,
+      );
+      upscaler.rememberPageForKey(upscaler.cacheKeyOf(diskKey), page);
+      return Object.hash(
+        upscaler.upgradeStampFor(diskKey, page),
+        upscaler.textureFor(diskKey)?.textureId,
+      );
+    }
+    final first = stamp(entry.imageKey, entry.page);
+    if (entry.pairImageKey == null) return first;
+    return Object.hash(first, stamp(entry.pairImageKey, entry.pairPage));
   }
 
   /// Reserves the height an undecoded page will eventually occupy.
@@ -2722,7 +2723,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // ~26 MB w*h*4 buffer per *bound* page and OOM'd a 512 MB heap at 13 bound
     // pages; that is the same per-page cost this threshold is bounding.
     final pixels = size.width * size.height;
-    if (appdata.settings['readerTallRawPageSingle'] != false &&
+    if (reader.effectiveSetting('readerTallRawPageSingle') != false &&
         pixels <= BaseImageProvider.maxDecodePixels) {
       return null;
     }
@@ -2839,6 +2840,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           page,
           chapter: entry.chapter,
           preferRaw: preferRaw,
+          queueEnhancement: preferRaw && upscaler.isEnabled,
         ),
         width: width,
         height: height,
@@ -2885,8 +2887,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
         page,
         key,
       );
+      final variant = upscaler.isEnabled ? upscaler.cacheKeyOf(diskKey) : '';
       final rawCacheKey =
-          '$key|${_widePageSplit.name}|${placeholderRatio.toStringAsFixed(4)}';
+          '${entry.chapter}:$page|${reader._contentRevision}|${_decodeWidthFor(context)}|'
+          '$key|${_widePageSplit.name}|${placeholderRatio.toStringAsFixed(4)}|$variant';
       if (_rawLayerCache.length > 64) _rawLayerCache.clear();
       final rawAndProvider = _rawLayerCache.putIfAbsent(
         rawCacheKey,
@@ -2900,6 +2904,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           );
           final raw = _canUseRawPageTexture(provider, key)
               ? RawPageImage(
+                  key: ValueKey(variant),
                   provider: provider,
                   pageKey: key,
                   width: width,
@@ -2919,7 +2924,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
       final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
       PageTextureSlot? textureSlot;
-      if (_kUsePageTextures) {
+      if (_kUsePageTextures && _axis == Axis.vertical &&
+          _widePageSplit == WidePageSplit.off) {
         // Vertical scrolling only: the texture path needs a bounded width to
         // work out the page height from its aspect ratio.
         textureSlot = _textureSlotForKey(
@@ -2930,7 +2936,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           provider: rawAndProvider.provider,
         );
       }
-      final bands = textureSlot == null
+      final bands = textureSlot == null && _widePageSplit == WidePageSplit.off
           ? _enhancedBandsOf(key, page)
           : null;
       final _SharpLayerKind? kind = textureSlot != null
@@ -2945,6 +2951,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       // instead of being torn down and resolved again (which is a blank frame
       // whenever the image cache no longer holds it).
       return _PageLayers(
+        page: page,
         base: raw,
         sharpKind: kind,
         // A texture or band layer paints its pixels the moment it is built;
@@ -2952,7 +2959,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         initiallyReady: kind != null && kind != _SharpLayerKind.bitmap,
         // Changes only when the enhanced copy itself changes. Re-using the
         // same value across rebuilds is what keeps the raw layer faded out.
-        sharpIdentity: textureSlot?.textureId ?? sharpStamp,
+        sharpIdentity: (variant, textureSlot?.textureId ?? sharpStamp),
         // A page that finishes while the view is moving must not start a
         // full-screen 120 ms opacity animation: that is a saveLayer plus a
         // compositing pass on every frame of the fling. Snap instead; the
@@ -3325,6 +3332,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // circuit the subtree entirely.
     final media = MediaQuery.sizeOf(context);
     final viewKey =
+        '${reader._contentRevision}_${MediaQuery.devicePixelRatioOf(context)}_'
         '${_pivotGeneration}_${_entries.length}_${_anchorIndex}_'
         '${reader.mode.key}_${media.width}x${media.height}_'
         '${_effectiveBuildScreens(preCacheCount.clamp(2, 6).toDouble()).toStringAsFixed(2)}';
@@ -4405,12 +4413,14 @@ class ReaderScrollController extends ScrollController {
   ReaderScrollController({
     required this.devicePixelRatio,
     required this.refreshRate,
+    this.touchSpeed,
     required this.enabled,
     required this.redistribute,
   });
 
   final double Function() devicePixelRatio;
   final double Function() refreshRate;
+  final double Function()? touchSpeed;
   final bool Function() enabled;
   final bool Function() redistribute;
 
@@ -4429,6 +4439,7 @@ class ReaderScrollController extends ScrollController {
       debugLabel: debugLabel,
       devicePixelRatio: devicePixelRatio,
       refreshRate: refreshRate,
+      touchSpeed: touchSpeed,
       enabled: enabled,
       redistribute: redistribute,
     );
@@ -4445,12 +4456,15 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     super.debugLabel,
     required this._devicePixelRatio,
     required this._refreshRate,
+    required this._touchSpeed,
     required this._enabled,
     required this._redistribute,
   });
 
   final double Function() _devicePixelRatio;
   final double Function() _refreshRate;
+  final double Function()? _touchSpeed;
+  double _dragScale = 1;
   final bool Function() _enabled;
   final bool Function() _redistribute;
 
@@ -4601,6 +4615,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void applyUserOffset(double delta) {
+    delta *= _dragScale;
     if (_traceMotion) _received += delta;
     if (!_redistribute() || outOfRange) {
       _cancelStep();
@@ -4652,6 +4667,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       super.goBallistic(velocity);
       return;
     }
+    velocity *= _dragScale;
     _cancelStep();
     final samples = _samples;
     if (samples != null && samples.isNotEmpty) {
@@ -4802,6 +4818,10 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   @override
   Drag drag(DragStartDetails details, VoidCallback dragCancelCallback) {
     _stopOwnFling();
+    final speed = details.kind == PointerDeviceKind.touch
+        ? _touchSpeed?.call() ?? 1.0
+        : 1.0;
+    _dragScale = speed.isFinite ? speed.clamp(0.5, 3.0) : 1.0;
     _cancelStep();
     _motion.reset();
     final rate = _refreshRate();
@@ -5210,6 +5230,7 @@ class _SnapStopSimulation extends Simulation {
 /// fling never rebuilds or re-binds the visible image.
 class _PageLayers extends StatefulWidget {
   const _PageLayers({
+    required this.page,
     required this.base,
     required this.sharpKind,
     required this.initiallyReady,
@@ -5218,6 +5239,7 @@ class _PageLayers extends StatefulWidget {
     this.snapWhen,
   });
 
+  final int page;
   final Widget base;
   final _SharpLayerKind? sharpKind;
 
@@ -5360,6 +5382,11 @@ class _PageLayersState extends State<_PageLayers> {
   @override
   Widget build(BuildContext context) {
     final sharp = widget.hasSharp ? widget.sharpBuilder(_onSharpReady) : null;
+    if (!_baseVisible && sharp != null && ReaderJitterProbe.flag('sharpTrace', fallback: false)) {
+      final slot = sharp is PageTextureView ? sharp.slot : null;
+      Log.info('ReaderSharp', 'shown page=${widget.page} kind=${widget.sharpKind?.name} '
+          'texture=${slot?.width}x${slot?.height}');
+    }
     // Nothing to cross-fade yet: keep the raw page as a plain child instead of
     // wrapping every built (but not enhanced) page in an extra opacity layer.
     // The sliver keeps several screens alive, so this is one less compositing
@@ -5392,6 +5419,7 @@ class _PageLayersState extends State<_PageLayers> {
 class _PageUpgradeWatcher extends StatefulWidget {
   const _PageUpgradeWatcher({
     required this.page,
+    required this.pairPage,
     required this.stampOf,
     required this.builder,
   });
@@ -5400,6 +5428,7 @@ class _PageUpgradeWatcher extends StatefulWidget {
   /// from a landing somewhere else in the window.
   final int page;
 
+  final int pairPage;
   final int Function() stampOf;
 
   final Widget Function() builder;
@@ -5437,7 +5466,8 @@ class _PageUpgradeWatcherState extends State<_PageUpgradeWatcher> {
     // A landing for a different page is not this page's business: rebuilding
     // here would re-resolve a disk key and a texture slot that did not change.
     // The reader calls [rebuildOnOwnChange] when this page's own state moves.
-    if (AcnetUpscaler.instance.landedPage != _page) return;
+    final landed = AcnetUpscaler.instance.landedPage;
+    if (landed != _page && landed != widget.pairPage) return;
     final stamp = widget.stampOf();
     if (stamp == _stamp) return;
     setState(() => _stamp = stamp);
@@ -5528,10 +5558,9 @@ class _SmoothScrollShiftState extends State<_SmoothScrollShift>
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_onTick)..start();
-    // A ticker left running while the reader is still would keep the engine
-    // rendering at the display rate for the whole session.
-    _ticker.muted = true;
+    // SingleTickerProviderStateMixin resets muted when TickerMode changes.
+    // Start only on actual motion so a disabled smoother schedules no frames.
+    _ticker = createTicker(_onTick);
   }
 
   @override
@@ -5543,11 +5572,11 @@ class _SmoothScrollShiftState extends State<_SmoothScrollShift>
 
   void _wake() {
     _idleFrames = 0;
-    if (!_ticker.muted) return;
+    if (_ticker.isActive) return;
     _lastPixels = null;
     _lastStamp = Duration.zero;
     _velocity = 0;
-    _ticker.muted = false;
+    _ticker.start();
   }
 
   void _reset(double pixels) {
@@ -5559,7 +5588,10 @@ class _SmoothScrollShiftState extends State<_SmoothScrollShift>
   void _onTick(Duration stamp) {
     if (!mounted) return;
     final controller = widget.controller;
-    if (!controller.hasClients) return;
+    if (!controller.hasClients) {
+      _ticker.stop();
+      return;
+    }
     final actual = controller.position.pixels;
     final previous = _lastPixels;
     final dt = _lastStamp == Duration.zero
@@ -5569,6 +5601,7 @@ class _SmoothScrollShiftState extends State<_SmoothScrollShift>
     _lastPixels = actual;
     if (previous == null || dt <= 0 || dt > 0.05) {
       _reset(actual);
+      if (previous == actual && ++_idleFrames > 12) _ticker.stop();
       return;
     }
     final delta = actual - previous;
@@ -5603,7 +5636,7 @@ class _SmoothScrollShiftState extends State<_SmoothScrollShift>
     // scroll notification wakes it back up.
     if (shift == 0 && _velocity.abs() < 2) {
       if (++_idleFrames > 12) {
-        _ticker.muted = true;
+        _ticker.stop();
         _idleFrames = 0;
       }
     } else {

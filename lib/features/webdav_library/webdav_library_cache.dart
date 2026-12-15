@@ -112,9 +112,20 @@ class WebDavLibraryCache {
   Database get _database {
     final path = '${App.dataPath}/webdav_library.db';
     if (_db != null && _dbPath == path) return _db!;
-    _db?.dispose();
+    _close();
+    final db = DatabaseGateway.instance.openManaged(path);
+    try {
+      _initializeTables(db);
+    } catch (_) {
+      DatabaseGateway.instance.closeManaged(path);
+      rethrow;
+    }
     _dbPath = path;
-    final db = openSqliteDatabase(path);
+    _db = db;
+    return db;
+  }
+
+  void _initializeTables(Database db) {
     db.execute('''
       CREATE TABLE IF NOT EXISTS webdav_library_comics (
         config_key TEXT NOT NULL,
@@ -182,8 +193,6 @@ class WebDavLibraryCache {
         'ALTER TABLE webdav_library_state ADD COLUMN index_initialized INTEGER NOT NULL DEFAULT 0;',
       );
     }
-    _db = db;
-    return db;
   }
 
   /// 返回该漫画所属的配置根目录（用于给每次文件访问定位正确的挂载根）。
@@ -668,8 +677,11 @@ class WebDavLibraryCache {
     }
   }
 
-  void resetForTesting() {
-    _db?.dispose();
+  void resetForTesting() => _close();
+
+  void _close() {
+    final path = _dbPath;
+    if (path != null) DatabaseGateway.instance.closeManaged(path);
     _db = null;
     _dbPath = null;
   }

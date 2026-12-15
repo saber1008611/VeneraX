@@ -49,10 +49,14 @@ void main() {
     });
   }
 
-  Future<ReaderScrollController> mount(WidgetTester tester) async {
+  Future<ReaderScrollController> mount(
+    WidgetTester tester, {
+    double speed = 1,
+  }) async {
     final controller = ReaderScrollController(
       devicePixelRatio: () => 2.3,
       refreshRate: () => 144,
+      touchSpeed: () => speed,
       enabled: () => true,
       redistribute: () => true,
     );
@@ -76,6 +80,38 @@ void main() {
 
   const interval = Duration(microseconds: 6944);
 
+  for (final kind in [PointerDeviceKind.touch, PointerDeviceKind.mouse]) {
+    testWidgets('touch speed scales drag and release only for touch ($kind)', (
+      tester,
+    ) async {
+      final c = await mount(tester, speed: 2);
+      final drag = c.position.drag(DragStartDetails(kind: kind), () {});
+      final expected = kind == PointerDeviceKind.touch ? 20.0 : 10.0;
+      for (var i = 0; i < 15; i++) {
+        final before = c.offset;
+        drag.update(
+          DragUpdateDetails(
+            globalPosition: Offset.zero,
+            delta: const Offset(0, -10),
+            primaryDelta: -10,
+          ),
+        );
+        await tester.pump(interval);
+        if (i > 4) expect(c.offset - before, closeTo(expected, 0.5));
+      }
+      final before = c.offset;
+      drag.end(
+        DragEndDetails(
+          primaryVelocity: -1440,
+          velocity: const Velocity(pixelsPerSecond: Offset(0, -1440)),
+        ),
+      );
+      await tester.pump(interval);
+      expect(c.offset - before, closeTo(expected, 0.5));
+      await tester.pumpAndSettle(interval);
+    });
+  }
+
   testWidgets('partial final input does not brake and reaccelerate at lift', (
     tester,
   ) async {
@@ -86,18 +122,22 @@ void main() {
     );
     for (var i = 0; i <= 20; i++) {
       final delta = i == 20 ? -0.5 : -10.0;
-      drag.update(DragUpdateDetails(
-        globalPosition: Offset.zero,
-        delta: Offset(0, delta),
-        primaryDelta: delta,
-      ));
+      drag.update(
+        DragUpdateDetails(
+          globalPosition: Offset.zero,
+          delta: Offset(0, delta),
+          primaryDelta: delta,
+        ),
+      );
       if (i < 20) await tester.pump(interval);
     }
     var prior = c.offset;
-    drag.end(DragEndDetails(
-      primaryVelocity: -1440,
-      velocity: const Velocity(pixelsPerSecond: Offset(0, -1440)),
-    ));
+    drag.end(
+      DragEndDetails(
+        primaryVelocity: -1440,
+        velocity: const Velocity(pixelsPerSecond: Offset(0, -1440)),
+      ),
+    );
     for (var i = 0; i < 5; i++) {
       await tester.pump(interval);
       expect(c.offset - prior, inInclusiveRange(8.8, 10.5));

@@ -178,10 +178,9 @@ class _PageTurnModeSettingState extends State<_PageTurnModeSetting> {
           _write('reverseTapToTurnPages', true);
       }
       setState(() {});
-      appdata.saveData().then((_) {
-        widget.onChanged?.call('enableTapToTurnPages');
-        widget.onChanged?.call('reverseTapToTurnPages');
-      });
+      appdata.saveData();
+      widget.onChanged?.call('enableTapToTurnPages');
+      widget.onChanged?.call('reverseTapToTurnPages');
     }
 
     return ListTile(
@@ -197,11 +196,14 @@ class _PageTurnModeSettingState extends State<_PageTurnModeSetting> {
           widget.onChanged?.call('reverseTapToTurnPages');
         },
       ),
-      trailing: Select(
-        current: options[current],
-        values: options.values.toList(),
-        minWidth: 64,
-        onTap: (index) => apply(options.keys.elementAt(index)),
+      subtitle: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Select(
+          current: options[current],
+          values: options.values.toList(),
+          minWidth: 64,
+          onTap: (index) => apply(options.keys.elementAt(index)),
+        ),
       ),
     );
   }
@@ -264,8 +266,8 @@ class _TapZoneGridSettingState extends State<_TapZoneGridSetting> {
     if (result == null || !mounted) return;
     _write('tapZoneGrid', result);
     setState(() {});
-    await appdata.saveData();
     widget.onChanged();
+    await appdata.saveData();
   }
 
   @override
@@ -316,31 +318,39 @@ class _TapZoneGridDialogState extends State<_TapZoneGridDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Tap an area to cycle through page turns, chapter jumps and no '
-                    'action. The default center opens or closes the toolbar.'
+            'Tap an area to cycle through page turns, chapter jumps and the toolbar.'
                 .tl,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
               color: context.colorScheme.onSurfaceVariant,
             ),
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            height: 320,
-            child: GridView.builder(
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-              ),
-              itemCount: readerTapZoneCount,
-              itemBuilder: (context, index) => _TapZoneCell(
-                index: index,
-                action: _grid[index],
-                onTap: () => _cycle(index),
+          // Let the dialog scroll all three rows together on short screens.
+          // Square GridView tiles in a fixed-height viewport hid row three.
+          for (var row = 0; row < 3; row++) ...[
+            if (row > 0) const SizedBox(height: 8),
+            IntrinsicHeight(
+              child: Row(
+                textDirection: TextDirection.ltr,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = row * 3; i < row * 3 + 3; i++) ...[
+                    if (i % 3 != 0) const SizedBox(width: 8),
+                    Expanded(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 92),
+                        child: _TapZoneCell(
+                          index: i,
+                          action: _grid[i],
+                          onTap: () => _cycle(i),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
-          ),
+          ],
         ],
       ),
       actions: [
@@ -390,7 +400,7 @@ class _TapZoneCell extends StatelessWidget {
       ),
       _ => (
         icon: Icons.block,
-        label: 'No action'.tl,
+        label: 'Toggle toolbar'.tl,
         background: context.colorScheme.surfaceContainerHighest,
       ),
     };
@@ -412,7 +422,6 @@ class _TapZoneCell extends StatelessWidget {
               Text(
                 visual.label,
                 textAlign: TextAlign.center,
-                maxLines: 2,
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
@@ -662,7 +671,7 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
                 );
               } else {
                 appdata.settings[widget.settingKey] = value;
-                _markSettingTouched(widget.settingKey);
+                appdata.settings.markTouched(widget.settingKey);
               }
             });
             appdata.saveData();
@@ -673,16 +682,6 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
     );
   }
 
-  /// Records that the user explicitly chose this setting. Settings with a
-  /// touched marker keep their value across default changes (e.g. the mobile
-  /// comicDisplayMode default), while untouched installs adopt the new default.
-  void _markSettingTouched(String key) {
-    var touched = List<String>.from(appdata.settings['touchedSettings'] ?? []);
-    if (!touched.contains(key)) {
-      touched.add(key);
-      appdata.settings['touchedSettings'] = touched;
-    }
-  }
 }
 
 class _EndSelectorSelectSetting extends StatefulWidget {
@@ -792,6 +791,7 @@ class _EndSelectorSelectSettingState extends State<_EndSelectorSelectSetting> {
               appdata.settings.setDeviceReaderSetting(widget.settingKey, value);
             } else {
               appdata.settings[widget.settingKey] = value;
+              appdata.settings.markTouched(widget.settingKey);
             }
           });
           appdata.saveData();
@@ -939,19 +939,13 @@ class _SliderSettingState extends State<_SliderSetting> {
                   appdata.settings[widget.settingsIndex] = stored;
                   // Remember that the user chose this value: defaults that
                   // differ per platform (cards per row) must not overwrite it.
-                  final touched = List<String>.from(
-                    appdata.settings['touchedSettings'] ?? [],
-                  );
-                  if (!touched.contains(widget.settingsIndex)) {
-                    touched.add(widget.settingsIndex);
-                    appdata.settings['touchedSettings'] = touched;
-                  }
+                  appdata.settings.markTouched(widget.settingsIndex);
                 }
               });
               widget.onChanged?.call();
             },
             onChangeEnd: (_) => _save(),
-            divisions: ((widget.max - widget.min) / widget.interval).toInt(),
+            divisions: ((widget.max - widget.min) / widget.interval).round(),
             min: widget.min,
             max: widget.max,
           ),

@@ -19,20 +19,25 @@ void main() {
     expect(autoScrollWidthsPerSecond(99), autoScrollWidthsPerSecond(30));
   });
 
-  test('scroll steps land on whole device pixels without losing distance', () {
+  test('slow steps stay continuous, fast steps snap without losing distance', () {
     const dpr = 2.75;
     var carry = 0.0;
     var moved = 0.0;
-    // 30 logical px/s at 120 fps: well under one device pixel per frame.
+    var expected = 0.0;
     for (var frame = 0; frame < 1200; frame++) {
-      final (step, next) = autoScrollStep(30 / 120, carry, dpr);
+      final distance = frame % 3 == 0 ? 30 / 120 : 90 / 120;
+      expected += distance;
+      final (step, next) = autoScrollStep(distance, carry, dpr);
       final devicePixels = step * dpr;
-      expect(devicePixels, closeTo(devicePixels.roundToDouble(), 1e-6));
-      expect(next, inInclusiveRange(-1e-9, 1 / dpr));
+      expect(devicePixels, greaterThan(0));
+      if (distance * dpr >= minSnapPhysical) {
+        expect(devicePixels, closeTo(devicePixels.roundToDouble(), 1e-6));
+      }
+      expect(next.abs(), lessThanOrEqualTo(0.5 / dpr + 1e-9));
       carry = next;
       moved += step;
     }
-    expect(moved + carry, closeTo(300, 1e-6));
+    expect(moved + carry, closeTo(expected, 1e-6));
   });
 
   test('only continuous modes set to scroll scroll', () {

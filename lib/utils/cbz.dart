@@ -133,7 +133,6 @@ abstract class CBZ {
 
   /// `2.jpg` before `10.jpg`, and case-insensitive elsewhere. Archives written
   /// by other tools rarely zero-pad, so a plain string sort scrambles pages.
-  @visibleForTesting
   static int naturalCompare(String a, String b) {
     final ra = RegExp(r'\d+|\D+').allMatches(a).map((m) => m[0]!).toList();
     final rb = RegExp(r'\d+|\D+').allMatches(b).map((m) => m[0]!).toList();

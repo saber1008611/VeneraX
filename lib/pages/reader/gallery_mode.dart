@@ -11,7 +11,7 @@ class _GalleryModeState extends State<_GalleryMode>
     implements _ImageViewController {
   late PageController controller;
 
-  int get preCacheCount => appdata.settings["preloadImageCount"];
+  int get preCacheCount => reader.preloadCount;
 
   var photoViewControllers = <int, PhotoViewController>{};
 
@@ -293,7 +293,7 @@ class _GalleryModeState extends State<_GalleryMode>
     );
   }
 
-  final _probingSizes = <int>{};
+  final _probingSizes = <(int, String)>{};
 
   /// Reads just the encoded header of [page] and records its size, so a turn
   /// can lay the page out without waiting for the full decode (with
@@ -303,7 +303,8 @@ class _GalleryModeState extends State<_GalleryMode>
     if (images == null || page < 1 || page > images.length) return;
     final key = images[page - 1];
     if (ComicImage.knownPageSize(key) != null) return;
-    if (!_probingSizes.add(page)) return;
+    final probe = (page, key);
+    if (!_probingSizes.add(probe)) return;
     final provider = _createImageProviderFromKey(key, context, page);
     unawaited(
       provider
@@ -311,8 +312,8 @@ class _GalleryModeState extends State<_GalleryMode>
             if (!mounted) throw StateError('Reader closed');
           })
           .then((size) {
-            _probingSizes.remove(page);
-            if (!mounted) return;
+            _probingSizes.remove(probe);
+            if (!mounted || reader.images?.elementAtOrNull(page - 1) != key) return;
             ComicImage.rememberPageSize(key, size);
             if (reader.noteImageSize(page - 1, size)) {
               _regroupPending = true;
@@ -321,7 +322,7 @@ class _GalleryModeState extends State<_GalleryMode>
             if (page == reader.page || _awaitingDecode.contains(page - 1)) {
               setState(() {});
             }
-          }, onError: (Object _) => _probingSizes.remove(page)),
+          }, onError: (Object _) => _probingSizes.remove(probe)),
     );
   }
 
@@ -1025,6 +1026,7 @@ class _GalleryModeState extends State<_GalleryMode>
       _rawProviders[imageKey] = sharp;
       return RepaintBoundary(
         child: _PageLayers(
+          page: page,
           base: bitmap(sharp),
           sharpKind: null,
           initiallyReady: false,
@@ -1041,6 +1043,7 @@ class _GalleryModeState extends State<_GalleryMode>
     final base = cachedBase ?? _previewProvider(page - 1);
     return RepaintBoundary(
       child: _PageLayers(
+        page: page,
         base: bitmap(base, track: false, preview: cachedBase == null),
         sharpKind: _SharpLayerKind.bitmap,
         initiallyReady: false,

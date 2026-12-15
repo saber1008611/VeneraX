@@ -137,7 +137,7 @@ void main() {
     HistoryManager().close();
     LocalManager().close();
     JsEngine().dispose();
-    await CacheManager.instance?.close();
+    // This test uses an in-memory cache without a database.
     CacheManager.instance = null;
     Log.isMuted = false;
     debugDefaultTargetPlatformOverride = null;
@@ -251,6 +251,8 @@ void main() {
                   chapterId,
                   2,
                   enableResize: true,
+                  preferRaw: true,
+                  decodeMaxWidth: 430,
                 ),
               )
               .keepAlive,

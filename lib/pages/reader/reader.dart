@@ -223,9 +223,18 @@ class _ReaderState extends State<Reader>
   dynamic effectiveSetting(String key) =>
       appdata.settings.getReaderSetting(cid, type.sourceKey, key);
 
+  int get preloadCount {
+    final value = effectiveSetting('preloadImageCount');
+    return value is num && value.isFinite ? value.round().clamp(1, 16) : 4;
+  }
+
+  // Explicit settings and page-source changes invalidate memoized widgets.
+  // Scroll notifications only update the scaffold.
+  int _contentRevision = 0;
+
   @override
   void update() {
-    setState(() {});
+    setState(() => _contentRevision++);
   }
 
   /// The maximum page number for images only (excluding chapter comments page).
@@ -564,7 +573,7 @@ class _ReaderState extends State<Reader>
     ImageLoadQueue.noteVisible(null, 0);
     // An enhanced page lands asynchronously; rebuilding swaps in the sharp
     // copy through the provider key (see ReaderImageProvider.enhanceStamp).
-    AcnetUpscaler.instance.upgraded.addListener(_onPageEnhanced);
+    AcnetUpscaler.instance.landingTick.addListener(_onPageEnhanced);
     AcnetUpscaler.instance.resetSession();
     // Page-size memory is per reader session: a reused image key from an old
     // reader must not decide the new reader's grouping before it decodes.
@@ -671,15 +680,13 @@ class _ReaderState extends State<Reader>
     // immediately instead of a stale cached frame.
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
-    if (mounted) setState(() {});
+    if (mounted) update();
   }
 
   /// A background page translation finished: rebuild so the affected page's
   /// provider identity changes and the translated image swaps in.
   void _onPageTranslated() {
-    if (mounted) {
-      setState(() {});
-    }
+    if (mounted) update();
   }
 
   bool _isInitialized = false;
@@ -750,15 +757,31 @@ class _ReaderState extends State<Reader>
     PaintingBinding.instance.imageCache.maximumSizeBytes = maxImageCacheSize;
   }
 
+  @override
+  void deactivate() {
+    // Disposing the child scaffold resumes inference and can publish a
+    // landing before the parent is disposed. Its MediaQuery is gone then.
+    AcnetUpscaler.instance.landingTick.removeListener(_onPageEnhanced);
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    AcnetUpscaler.instance.landingTick.addListener(_onPageEnhanced);
+  }
+
   void _onPageEnhanced() {
     if (!mounted) return;
     // Continuous mode rebuilds just the page whose enhanced copy arrived: every
-    // entry listens to [AcnetUpscaler.upgraded] itself. Rebuilding the whole
+    // entry listens to [AcnetUpscaler.landingTick] itself. Rebuilding the whole
     // reader here made each arrival pay a full reader rebuild plus sliver
     // layout, which is what the frame after an upscale was spending its budget
     // on (measured build p90 of 8~13 ms right after each "Upscaled" line).
-    if (mode.isContinuous) return;
-    setState(() {});
+    if (mode.isContinuous || images == null || !AcnetUpscaler.instance.isEnabled) return;
+    final landed = AcnetUpscaler.instance.landedPage;
+    final (start, end) = _layout?.imagesOf(page) ?? (page - 1, page);
+    if (landed == 0 || (landed > start && landed <= end)) update();
   }
 
   @override
@@ -771,7 +794,7 @@ class _ReaderState extends State<Reader>
     _pageNotifier.dispose();
     _uiWatchTimer?.cancel();
     _uiWatchTimer = null;
-    AcnetUpscaler.instance.upgraded.removeListener(_onPageEnhanced);
+    AcnetUpscaler.instance.landingTick.removeListener(_onPageEnhanced);
     _stopReadingTimer();
     App.rootRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/favorites.dart';
@@ -70,6 +71,7 @@ void main() {
     App.cachePath = '${temp.path}/cache';
     await appdata.init();
     await AppTranslation.init();
+    await CacheManager().ready;
     await JsEngine().init();
     await ComicSourceManager().init();
     await LocalManager().init();
@@ -85,6 +87,8 @@ void main() {
     LocalManager().close();
     JsEngine().dispose();
     debugDefaultTargetPlatformOverride = null;
+    await CacheManager.instance?.close();
+    CacheManager.instance = null;
     temp.deleteSync(recursive: true);
   });
 
@@ -113,6 +117,8 @@ void main() {
         'ep1',
         page,
         enableResize: true,
+        preferRaw: true,
+        decodeMaxWidth: 430,
       );
       final pixels = await tester.runAsync(
         () => createTestImage(width: 430, height: 900),

@@ -27,7 +27,9 @@ class Select extends StatelessWidget {
       child: InkWell(
         onTap: () {
           var renderBox = context.findRenderObject() as RenderBox;
-          var offset = renderBox.localToGlobal(Offset.zero);
+          final overlay = Navigator.of(context, rootNavigator: true)
+              .overlay!.context.findRenderObject() as RenderBox;
+          var offset = renderBox.localToGlobal(Offset.zero, ancestor: overlay);
           var size = renderBox.size;
           showMenu(
             elevation: 3,
@@ -38,13 +40,11 @@ class Select extends StatelessWidget {
             useRootNavigator: true,
             constraints: BoxConstraints(
               minWidth: size.width,
-              maxWidth: size.width,
+              maxWidth: math.max(size.width, 280),
             ),
-            position: RelativeRect.fromLTRB(
-              offset.dx,
-              offset.dy + size.height + 2,
-              offset.dx + size.height + 2,
-              offset.dy,
+            position: RelativeRect.fromRect(
+              Rect.fromLTWH(offset.dx, offset.dy + size.height + 2, size.width, 0),
+              Offset.zero & overlay.size,
             ),
             items: values
                 .map((e) => PopupMenuItem(
@@ -62,11 +62,14 @@ class Select extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: minWidth != null ? (minWidth! - 32) : 0,
+            Flexible(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: math.max(0, (minWidth ?? 0) - 32),
+                ),
+                child: Text(current ?? ' ', style: ts.s14,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
               ),
-              child: Text(current ?? ' ', style: ts.s14),
             ),
             const SizedBox(width: 8),
             Icon(Icons.arrow_drop_down, color: context.colorScheme.primary),
@@ -110,8 +113,9 @@ class _FilterChipFixedWidthState extends State<FilterChipFixedWidth> {
   }
 
   void measureSize() {
-    final RenderBox renderBox =
-        key.currentContext!.findRenderObject() as RenderBox;
+    if (!mounted) return;
+    final renderBox = key.currentContext?.findRenderObject();
+    if (renderBox is! RenderBox || !renderBox.hasSize) return;
     labelWidth = renderBox.size.width;
     labelHeight = renderBox.size.height;
     setState(() {});

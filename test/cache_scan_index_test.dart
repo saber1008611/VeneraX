@@ -9,7 +9,11 @@ import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 
 class _PendingCacheFile implements File {
-  _PendingCacheFile(this.onWrite);
+  _PendingCacheFile(this.path, this.onWrite);
+  @override
+  final String path;
+  @override
+  Future<File> rename(String newPath) async => _PendingCacheFile(newPath, onWrite);
   final void Function() onWrite;
   @override
   Future<File> create({bool recursive = false, bool exclusive = false}) async => this;
@@ -44,7 +48,7 @@ void main() {
         writesDuringScan = writes;
         release.complete();
         await pending;
-      }, createFile: (_) => _PendingCacheFile(() => writes++));
+      }, createFile: (path) => _PendingCacheFile(path, () => writes++));
       await manager.ready;
       expect(writesDuringScan, 0);
       expect(writes, 1);
@@ -54,6 +58,28 @@ void main() {
       await gate;
       await manager.ready;
       DatabaseGateway.instance.closeManaged('${root.path}/cache.db');
+      await manager.close();
+      CacheManager.instance = null;
+      root.deleteSync(recursive: true);
+    }
+  });
+
+  test('overlapping writes to one key keep only the last complete file', () async {
+    final root = Directory.systemTemp.createTempSync('cache-overlap-');
+    App.dataPath = App.cachePath = root.path;
+    appdata.settings[CacheManager.directorySetting] = '';
+    await CacheManager.instance?.close();
+    CacheManager.instance = null;
+    final manager = CacheManager();
+    try {
+      await Future.wait([
+        for (var i = 1; i <= 20; i++) manager.writeCache('page', List.filled(i, i)),
+      ]);
+      final file = (await manager.findCache('page'))!;
+      expect(await file.readAsBytes(), List.filled(20, 20));
+      expect(await File('undefined.part').exists(), isFalse);
+      expect(manager.currentSize, 20);
+    } finally {
       await manager.close();
       CacheManager.instance = null;
       root.deleteSync(recursive: true);

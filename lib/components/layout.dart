@@ -119,7 +119,12 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
       constraints.crossAxisExtent - crossAxisSpacing * (crossAxisCount - 1),
     );
     final double childCrossAxisExtent = usableCrossAxisExtent / crossAxisCount;
-    final double childMainAxisExtent = childCrossAxisExtent / childAspectRatio;
+    // Reserve the title and padding separately on narrow grids. Otherwise
+    // reducing tile scale can turn a portrait cover into a landscape crop.
+    final childMainAxisExtent = math.max(
+      childCrossAxisExtent / childAspectRatio,
+      42.0 + math.max(0.0, childCrossAxisExtent - 12) * 1.32,
+    );
     return SliverGridRegularTileLayout(
       crossAxisCount: crossAxisCount,
       mainAxisStride: childMainAxisExtent,

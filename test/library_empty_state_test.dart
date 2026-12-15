@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/js_engine.dart';
@@ -21,8 +22,10 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     temp = Directory.systemTemp.createTempSync('library-empty-state-');
     App.dataPath = temp.path;
+    App.cachePath = '${temp.path}/cache';
     await appdata.init();
     await AppTranslation.init();
+    await CacheManager().ready;
     await JsEngine().init();
     await ComicSourceManager().init();
     await LocalManager().init();
@@ -33,6 +36,8 @@ void main() {
     LocalManager().close();
     JsEngine().dispose();
     debugDefaultTargetPlatformOverride = null;
+    await CacheManager.instance?.close();
+    CacheManager.instance = null;
     temp.deleteSync(recursive: true);
   });
   setUp(() => appdata.settings['language'] = 'en-US');
@@ -103,7 +108,7 @@ void main() {
 
   for (final language in ['en-US', 'zh-CN', 'zh-TW']) {
     testWidgets(
-      'network concurrency explanations fit narrow large text in $language',
+      'download concurrency explanations fit narrow large text in $language',
       (tester) async {
         appdata.settings['language'] = language;
         tester.view.physicalSize = const Size(320, 900);
@@ -117,7 +122,7 @@ void main() {
               ).copyWith(textScaler: const TextScaler.linear(1.5)),
               child: child!,
             ),
-            home: const Scaffold(body: NetworkSettings()),
+            home: const Scaffold(body: DataSyncSettings(storageOnly: true, section: 'Downloads')),
           ),
         );
         await tester.pumpAndSettle();

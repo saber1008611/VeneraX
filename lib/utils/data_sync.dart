@@ -1204,12 +1204,12 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // Empty server: this device's data is the fleet's only copy. Mark
         // initial sync complete so the first publish isn't gated, then upload.
         await _markInitialSyncCompleted();
-        return uploadData();
+        return await uploadData();
       }
       if (_versionOfFileName(file.name!) > _dataVersion()) {
-        return downloadData();
+        return await downloadData();
       }
-      return uploadData();
+      return await uploadData();
     } catch (e) {
       // Could not even LIST the server. Blindly falling back to an upload
       // here could push stale data whose staleness we failed to detect; the

@@ -68,11 +68,13 @@ class AcnetUpscaler {
   String cacheKeyOf(String diskCacheKey) => _keyOf(diskCacheKey);
 
   static String _keyOf(String diskCacheKey) {
-    final cached = _keyCache[diskCacheKey];
+    final quality = appdata.settings['readerAcnetQuality'] == 'balanced' ? 8 : 16;
+    final variant = 'acnet-v3-$quality:$diskCacheKey';
+    final cached = _keyCache[variant];
     if (cached != null) return cached;
-    final key = md5.convert(utf8.encode(diskCacheKey)).toString();
+    final key = md5.convert(utf8.encode(variant)).toString();
     if (_keyCache.length >= _keyCacheLimit) _keyCache.clear();
-    _keyCache[diskCacheKey] = key;
+    _keyCache[variant] = key;
     return key;
   }
 
@@ -104,8 +106,7 @@ class AcnetUpscaler {
     }
     try {
       if (await File('$_cacheDir/$key.png').exists()) {
-        _done.add(key);
-        _bump();
+        _publishCacheHit(key);
       }
     } catch (_) {
       // A missing/unreadable cache dir just means "not upscaled yet".
@@ -122,7 +123,7 @@ class AcnetUpscaler {
   static const String _fileName = 'anime4k_acnet.onnx';
 
   /// Pages above this many pixels are left untouched: a 2x pass would need
-  /// >48 MB of output pixels and several seconds of CPU for little gain.
+  /// >192 MB of output pixels and several seconds of CPU for little gain.
   static const int _maxPixels = 12000000;
 
   /// Memory guard for the 2x output. This is deliberately not a display-width
@@ -328,6 +329,7 @@ class AcnetUpscaler {
     // Page numbers restart with the chapter, so the pages admitted for the
     // enhanced copy do too.
     _enhancedPages.clear();
+    _currentPage = 0;
     _sessionProcessed = 0;
     _sessionBatch = 0;
     final active = _activeRequest;
@@ -384,15 +386,41 @@ class AcnetUpscaler {
     _queue.removeWhere((request) => request.page < from || request.page > to);
   }
 
-  /// The enhanced PNG for [diskCacheKey], or null when there is none yet.
-  /// Never waits for the worker.
+  // The progress indicator and the image layer must agree even if prime()
+  // wins the race with the image decoder.
+  void _publishCacheHit(String key) {
+    final changed = _done.add(key);
+    _cacheTextureMissing.remove(key);
+    if ((_stamps[key] ?? 0) == 0) {
+      _stamps[key] = 1;
+      if (_paused) {
+        _swapPending = true;
+      } else {
+        _bumpForKey(key);
+      }
+    }
+    if (changed) _bump();
+  }
+
+  bool hasPendingOrResidentCopy(String diskCacheKey) {
+    final key = _keyOf(diskCacheKey);
+    return _inflight.contains(key) || _pendingDiskKeys.contains(key) ||
+        _pixels.containsKey(key) ||
+        _pageTextures.containsKey(key) || _failed.contains(key) ||
+        _queue.any((request) => request.key == key);
+  }
+
+  /// Returns the enhanced file without waiting for inference.
   Future<Uint8List?> cachedBytes(String diskCacheKey) async {
     if (!isEnabled) return null;
     final key = _keyOf(diskCacheKey);
     try {
       final file = File('$_cacheDir/$key.png');
       if (!await file.exists()) {
-        _done.remove(key);
+        if (!hasPendingOrResidentCopy(diskCacheKey)) {
+          _done.remove(key);
+          _stamps.remove(key);
+        }
         return null;
       }
       final bytes = await file.readAsBytes();
@@ -401,13 +429,10 @@ class AcnetUpscaler {
         // regenerate the page instead of handing the decoder junk.
         await file.delete();
         _done.remove(key);
+        _stamps.remove(key);
         return null;
       }
-      if (!_done.contains(key)) {
-        _done.add(key);
-        _stamps[key] = (_stamps[key] ?? 0) + 1;
-        _cacheTextureMissing.remove(key);
-      }
+      _publishCacheHit(key);
       return bytes;
     } catch (_) {
       return null;
@@ -460,10 +485,7 @@ class AcnetUpscaler {
       return 0;
     }
     // Same bookkeeping as [cachedBytes], but without loading the image.
-    if (!_done.contains(key)) {
-      _done.add(key);
-      _stamps[key] = (_stamps[key] ?? 0) + 1;
-    }
+    _publishCacheHit(key);
     return _stamps[key] ?? 0;
   }
 
@@ -898,7 +920,8 @@ class AcnetUpscaler {
         }
         _queue.sort(_compareRequests);
         final request = _queue.removeAt(0);
-        if (_done.contains(request.key) || _failed.contains(request.key)) {
+        if (request.key != _keyOf(request.cacheKey) ||
+            _done.contains(request.key) || _failed.contains(request.key)) {
           continue;
         }
         // Keep the pages the reader can reach at full speed; pages further
@@ -1126,7 +1149,9 @@ class AcnetUpscaler {
     if (!value) {
       // The view has been still for a moment: admit the page the reader is on,
       // and only that one, so a single page swaps instead of every visible one.
-      instance._enhancedPages.add(instance._currentPage);
+      if (instance._enhancedPages.add(instance._currentPage)) {
+        instance._swapPending = true;
+      }
       instance._flushPendingSwaps();
       instance._kickCacheWrites();
     }
@@ -1659,10 +1684,7 @@ class AcnetUpscaler {
     final cacheFile = File('$_cacheDir/$key.png');
     try {
       if (await cacheFile.exists()) {
-        if (!_done.contains(key)) {
-          _done.add(key);
-          _bump();
-        }
+        _publishCacheHit(key);
         Log.info(
           'ReaderIO',
           'source=acnet-cache page=$page key=${key.substring(0, 12)}',
@@ -1682,7 +1704,8 @@ class AcnetUpscaler {
       // pure-Dart decoder in the worker measured 100 ms+ per page on desktop and
       // more on a tablet, and that CPU competed with the frames being drawn.
       // (The worker keeps an `encodedSource` path, but it is not used by default.)
-      final source = await _decode(bytes);
+      final budget = _outputPixelBudget;
+      final source = await _decode(bytes, budget);
       if (source == null) {
         _markFailed(key);
         return null;
@@ -1698,7 +1721,7 @@ class AcnetUpscaler {
         height: source.height,
         ncnnParamPath: ncnnParam,
         ncnnBinPath: ncnnBin,
-        pixelBudget: _outputPixelBudget,
+        pixelBudget: budget,
         maxSourcePixels: _maxPixels,
         token: token,
       );
@@ -1791,6 +1814,7 @@ class AcnetUpscaler {
       // encoding at once left the raster thread idle ~700 ms during the landing
       // window. Queue it and write once the reader is idle and no swap is
       // pending (a burst still forces writes, see _pumpCacheWrites).
+      _pendingDiskKeys.add(key);
       _pendingCacheWrites.add((file: cacheFile, pixels: pixels));
       _kickCacheWrites();
       _done.add(key);
@@ -1808,7 +1832,7 @@ class AcnetUpscaler {
       _bump();
       Log.info(
         'AcnetUpscaler',
-        'Upscaled page=$page ${result.sourceWidth}x${result.sourceHeight} -> '
+        'Upscaled page=$page ${source.originalWidth}x${source.originalHeight} -> '
             '${result.outputWidth}x${result.outputHeight} in '
             '${DateTime.now().difference(started).inMilliseconds} ms '
             '(${pixels.rgba.lengthInBytes ~/ 1024} KB)',
@@ -1872,6 +1896,8 @@ class AcnetUpscaler {
         ),
       );
       await _writeCache(file, encoded.full);
+      _bands.remove(key);
+      _cacheTextureMissing.remove(key);
       Log.info(
         'AcnetUpscaler',
         'cached page ${file.uri.pathSegments.last} in '
@@ -1883,6 +1909,8 @@ class AcnetUpscaler {
   }
 
   final List<({File file, AcnetPixels pixels})> _pendingCacheWrites = [];
+  final _pendingDiskKeys = <String>{};
+  Future<void>? _activeCacheWrite;
   bool _flushingCacheWrites = false;
 
   /// Writes queued cache pages without competing with the landing swap.
@@ -1906,7 +1934,13 @@ class AcnetUpscaler {
           continue;
         }
         final next = _pendingCacheWrites.removeAt(0);
-        await _writeCachePng(next.file, next.pixels);
+        final key = next.file.uri.pathSegments.last.split('.').first;
+        try {
+          await (_activeCacheWrite = _writeCachePng(next.file, next.pixels));
+        } finally {
+          _pendingDiskKeys.remove(key);
+          _activeCacheWrite = null;
+        }
         if (_pendingCacheWrites.isNotEmpty) {
           await Future<void>.delayed(const Duration(milliseconds: 150));
         }
@@ -2018,46 +2052,46 @@ class AcnetUpscaler {
     }
   }
 
-  Future<_Rgba?> _decode(Uint8List bytes) async {
+  Future<_Rgba?> _decode(Uint8List bytes, int budget) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     ui.Image? image;
     try {
-      codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      image = frame.image;
-      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-      if (data == null) return null;
-      final rgba = data.buffer.asUint8List(
-        data.offsetInBytes,
-        data.lengthInBytes,
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final width = descriptor.width;
+      final height = descriptor.height;
+      final size = width * height > _maxPixels
+          ? null
+          : acnetInputSize(width, height, budget);
+      if (size == null) {
+        if (!_warnedTooLarge) {
+          _warnedTooLarge = true;
+          Log.info('AcnetUpscaler',
+              'Keeping original ${width}x$height before decode (budget $budget)');
+        }
+        return null;
+      }
+      // Decode directly at the inference size. Avoid allocating and copying
+      // a full RGBA scan only to shrink or reject it in the worker.
+      codec = await descriptor.instantiateCodec(
+        targetWidth: size.$1,
+        targetHeight: size.$2,
       );
-      final w = image.width;
-      final h = image.height;
-      // `rawRgba` is premultiplied; undo it so the luma conversion is exact
-      // for the (rare) pages that carry transparency.
-      var needsUnpremultiply = false;
-      for (var i = 3; i < rgba.length; i += 4) {
-        if (rgba[i] != 255) {
-          needsUnpremultiply = true;
-          break;
-        }
-      }
-      if (needsUnpremultiply) {
-        for (var i = 0; i < rgba.length; i += 4) {
-          final a = rgba[i + 3];
-          if (a == 0 || a == 255) continue;
-          for (var c = 0; c < 3; c++) {
-            rgba[i + c] = (rgba[i + c] * 255 ~/ a).clamp(0, 255);
-          }
-        }
-      }
-      return _Rgba(rgba, w, h);
+      image = (await codec.getNextFrame()).image;
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+      if (data == null) return null;
+      final rgba = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      return _Rgba(rgba, image.width, image.height, width, height);
     } catch (e, s) {
       Log.error('AcnetUpscaler', 'Decode failed: $e', s);
       return null;
     } finally {
       image?.dispose();
       codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
     }
   }
 
@@ -2086,27 +2120,39 @@ class AcnetUpscaler {
     try {
       final dir = Directory(_cacheDir);
       if (!await dir.exists()) return;
-      final entries = <File>[];
+      // One asynchronous stat per file. Synchronous stats in the sort
+      // comparator used to block scrolling during cache maintenance.
+      final entries = <({File file, FileStat stat})>[];
       var total = 0;
       await for (final entity in dir.list()) {
-        if (entity is! File) continue;
-        try {
-          total += await entity.length();
-          entries.add(entity);
-        } catch (_) {}
+        if (entity is! File || entity.path.endsWith('.part')) continue;
+        final stat = await entity.stat();
+        if (stat.type != FileSystemEntityType.file) continue;
+        total += stat.size;
+        entries.add((file: entity, stat: stat));
       }
       if (total <= _cacheLimitBytes) return;
-      entries.sort(
-        (a, b) => a.statSync().modified.compareTo(b.statSync().modified),
-      );
-      for (final entity in entries) {
+      entries.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
+      for (final entry in entries) {
         if (total <= _cacheLimitBytes) break;
+        final name = entry.file.uri.pathSegments.last;
+        final key = name.split('.').first;
+        if (_pendingDiskKeys.contains(key)) continue;
         try {
-          total -= await entity.length();
-          await entity.delete();
+          await entry.file.delete();
+          total -= entry.stat.size;
+          _bands.remove(key);
+          if (name.endsWith('.png')) _forgetDiskEntry(key);
         } catch (_) {}
       }
     } catch (_) {}
+  }
+
+  void _forgetDiskEntry(String key) {
+    _done.remove(key);
+    _stamps.remove(key);
+    _cacheTextureMissing.remove(key);
+    _bands.remove(key);
   }
 
   /// Total size of the super-resolution cache, in bytes.
@@ -2131,10 +2177,19 @@ class AcnetUpscaler {
   /// Deletes every cached upscaled page.
   Future<void> clearCache() async {
     try {
+      _pendingCacheWrites.clear();
+      _pendingDiskKeys.clear();
+      await _activeCacheWrite;
       final dir = Directory(_cacheDir);
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }
+      _done.clear();
+      _stamps.clear();
+      _failed.clear();
+      _bands.clear();
+      _cacheTextureMissing.clear();
+      _bump();
       Log.info('AcnetUpscaler', 'Cache cleared');
     } catch (e) {
       Log.warning('AcnetUpscaler', 'Cache clear failed: $e');
@@ -2143,7 +2198,10 @@ class AcnetUpscaler {
 }
 
 class _Rgba {
-  _Rgba(this.rgba, this.width, this.height);
+  _Rgba(this.rgba, this.width, this.height, this.originalWidth, this.originalHeight);
+
+  final int originalWidth;
+  final int originalHeight;
 
   final Uint8List rgba;
   final int width;

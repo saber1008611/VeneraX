@@ -227,7 +227,7 @@ class _MemoryReaderImageProvider extends ReaderImageProvider {
   final Uint8List bytes;
 
   @override
-  Future<Uint8List> load(dynamic chunkEvents, dynamic checkStop) async {
+  Future<Uint8List> loadOriginal(dynamic chunkEvents, dynamic checkStop) async {
     checkStop();
     return bytes;
   }

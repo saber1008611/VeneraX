@@ -227,7 +227,9 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    if (_instant) {
+    // Android still needs the gesture observer even with a zero-duration push.
+    if (_instant && (!App.isAndroid || instantTransition ||
+        appdata.settings['enablePredictiveBack'] == false)) {
       return child;
     }
     PageTransitionsBuilder builder;

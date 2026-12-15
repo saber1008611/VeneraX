@@ -41,6 +41,7 @@ class _SettingsSearchEntry {
     'Night mode color' || 'Night mode intensity' => 'Night mode',
     'Long press zoom position' => 'Long press to zoom',
     'Tap zone grid' => 'Page turn mode',
+    '超分画质' || 'Super-resolution cache' => 'AI super-resolution (ACNet 2×)',
     'Show Comments at Chapter End' => 'Show Chapter Comments',
     'Sharpen strength' ||
     'Clarity' ||
@@ -54,6 +55,7 @@ class _SettingsSearchEntry {
     'Center page after turning' ||
     'Spacing between pages' ||
     'Mouse scroll speed' ||
+    'Touch scroll speed' ||
     'Auto page turning mode' => 'Reading mode',
     // Only one of the two shows at a time, by auto turning mode.
     'Auto scroll speed' => 'Auto page turning interval',
@@ -90,6 +92,7 @@ class _SettingsSearchEntry {
         'Auto page turning interval',
         'Auto scroll speed',
         'Mouse scroll speed',
+        'Touch scroll speed',
         'Number of images preloaded',
       ].contains(title)) {
         return 'Auto turning & preload';
@@ -113,6 +116,9 @@ class _SettingsSearchEntry {
       if (const [
         'Custom Image Processing',
         'Image enhancement',
+        'AI super-resolution (ACNet 2×)',
+        '超分画质',
+        'Super-resolution cache',
         'Sharpen strength',
         'Clarity',
         'Contrast',
@@ -340,7 +346,7 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   ),
   _SettingsSearchEntry("Show single image on first page", 1),
   _SettingsSearchEntry("Fill screen", 1),
-  _SettingsSearchEntry('Split wide pages', 1, keywords: ['split']),
+  _SettingsSearchEntry('Split wide pages', 1, keywords: ['split', 'merge', '合并双页', '合併雙頁']),
   _SettingsSearchEntry('Center page after turning', 1),
   _SettingsSearchEntry('Spacing between pages', 1),
   _SettingsSearchEntry(
@@ -362,6 +368,10 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   _SettingsSearchEntry("Auto page turning interval", 1, keywords: ["auto"]),
   _SettingsSearchEntry("Auto scroll speed", 1, keywords: ["auto", "scroll"]),
   _SettingsSearchEntry("Mouse scroll speed", 1, keywords: ["scroll"]),
+  _SettingsSearchEntry("Touch scroll speed", 1, keywords: ["touch", "drag", "fling", "滑动速度", "惯性"]),
+  _SettingsSearchEntry("AI super-resolution (ACNet 2×)", 1, keywords: ["acnet", "超分"]),
+  _SettingsSearchEntry("超分画质", 1, keywords: ["acnet", "quality"]),
+  _SettingsSearchEntry("Super-resolution cache", 1, keywords: ["acnet", "超分缓存"]),
   _SettingsSearchEntry("Number of images preloaded", 1, keywords: ["preload"]),
   _SettingsSearchEntry("Double tap to zoom", 1, keywords: ["gesture", "zoom"]),
   _SettingsSearchEntry("Long press to zoom", 1, keywords: ["gesture", "zoom"]),

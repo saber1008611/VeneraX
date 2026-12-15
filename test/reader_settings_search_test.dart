@@ -64,6 +64,72 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('touch speed is stored per comic separately from the wheel', (
+    tester,
+  ) async {
+    appdata.settings['readerMode'] = 'continuousTopToBottom';
+    appdata.settings['readerTouchSpeed'] = 1.0;
+    appdata.settings['readerScrollSpeed'] = 0.7;
+    appdata.settings.setEnabledComicSpecificSettings('comic', 'source', true);
+    final changed = <String>[];
+    await open(tester, onChanged: changed.add);
+    await search(tester, 'fling');
+    await select(tester, 'Touch scroll speed');
+    final row = find.ancestor(
+      of: find.text('Touch scroll speed'),
+      matching: find.byType(ListTile),
+    );
+    final slider = tester.widget<Slider>(
+      find.descendant(of: row, matching: find.byType(Slider)),
+    );
+    expect(slider.value, 1);
+    await tester.runAsync(() async {
+      slider.onChanged!(1.8);
+      slider.onChangeEnd!(1.8);
+      await appdata.saveData(false);
+    });
+    await tester.pumpAndSettle();
+    expect(
+      appdata.settings.getReaderSetting('comic', 'source', 'readerTouchSpeed'),
+      1.8,
+    );
+    expect(appdata.settings['readerTouchSpeed'], 1);
+    expect(appdata.settings['readerScrollSpeed'], 0.7);
+    expect(changed, contains('readerTouchSpeed'));
+  });
+
+  for (final size in [
+    const Size(800, 1200),
+    const Size(320, 640),
+    const Size(900, 400),
+  ]) {
+    testWidgets('all nine tap zones can be edited at $size', (tester) async {
+      appdata.settings['enableTapToTurnPages'] = true;
+      await open(tester);
+      tester.view.physicalSize = size;
+      await tester.pumpAndSettle();
+      await search(tester, 'Tap zone grid');
+      await select(tester, 'Tap zone grid');
+      await tester.tap(find.text('Tap zone grid').hitTestable().first);
+      await tester.pumpAndSettle();
+      for (var index = 0; index < 9; index++) {
+        final cell = find.byKey(ValueKey('tap-zone-cell-$index'));
+        expect(cell, findsOneWidget);
+        await tester.ensureVisible(cell);
+        await tester.pumpAndSettle();
+        expect(cell.hitTestable(), findsOneWidget);
+      }
+      final last = find.byKey(const ValueKey('tap-zone-cell-8'));
+      final label = find.descendant(of: last, matching: find.byType(Text));
+      final before = tester.widget<Text>(label).data;
+      await tester.tap(last);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(label).data, isNot(before));
+      await tester.tap(find.text('Cancel').last);
+      await tester.pumpAndSettle();
+    });
+  }
+
   testWidgets('search stays at the top, scopes results and clears', (
     tester,
   ) async {

@@ -1094,7 +1094,7 @@ class LocalManager with ChangeNotifier {
   }
 
   Timer? _saveDebounce;
-  bool _isSavingTasks = false;
+  Completer<void>? _savingTasks;
   bool _saveTasksAgain = false;
 
   /// Debounced, low-priority persistence for the high-frequency per-image
@@ -1121,35 +1121,25 @@ class LocalManager with ChangeNotifier {
   /// concurrent `writeAsString` calls can never interleave and corrupt
   /// downloading_tasks.json — see B4. Writes to a temp file then renames.
   Future<void> _flushDownloadingTasks() async {
-    if (_isSavingTasks) {
+    final pending = _savingTasks;
+    if (pending != null) {
       _saveTasksAgain = true;
-      return;
+      // A caller awaiting a durable transition needs the coalesced write too.
+      return pending.future;
     }
-    _isSavingTasks = true;
+    final completion = _savingTasks = Completer<void>();
     try {
       final path = FilePath.join(App.dataPath, 'downloading_tasks.json');
-      final tmp = '$path.tmp';
       do {
         _saveTasksAgain = false;
         final data = jsonEncode(downloadingTasks.map((e) => e.toJson()).toList());
-        final tmpFile = File(tmp);
-        await tmpFile.writeAsString(data, flush: true);
-        try {
-          // rename() does not overwrite an existing file on Windows, so remove
-          // the destination first. If the rename still fails (e.g. cross-device
-          // temp dir), fall back to a direct write.
-          final dest = File(path);
-          if (dest.existsSync()) dest.deleteSync();
-          tmpFile.renameSync(path);
-        } catch (_) {
-          await File(path).writeAsString(data, flush: true);
-          tmpFile.deleteIgnoreError();
-        }
+        await writeStringAtomic(path, data);
       } while (_saveTasksAgain);
     } catch (e) {
       Log.error("LocalManager", "Failed to save downloading tasks: $e");
     } finally {
-      _isSavingTasks = false;
+      _savingTasks = null;
+      completion.complete();
     }
   }
 

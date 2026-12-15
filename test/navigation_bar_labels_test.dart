@@ -34,7 +34,8 @@ void main() {
                   activeIcon: Icons.home,
                 ),
               ],
-              paneActions: const [],
+              initialPage: 0,
+              onPageChanged: (_) {},
               pageBuilder: (_) =>
                   const SafeArea(child: SizedBox.expand(key: contentKey)),
               observer: NaviObserver(),
@@ -78,7 +79,8 @@ void main() {
                 activeIcon: Icons.home,
               ),
             ],
-            paneActions: const [],
+            initialPage: 0,
+            onPageChanged: (_) {},
             pageBuilder: (_) => Builder(
               builder: (context) =>
                   Text('keyboard: ${MediaQuery.viewInsetsOf(context).bottom}'),
@@ -135,7 +137,8 @@ void main() {
       MaterialApp(
         home: NaviPane(
           paneItems: items,
-          paneActions: const [],
+          initialPage: 0,
+          onPageChanged: (_) {},
           pageBuilder: (index) => Center(child: Text('Page $index')),
           observer: observer,
           navigatorKey: navigatorKey,
@@ -144,9 +147,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // The top bar keeps the current page title; destinations in the bottom
-    // bar are represented by icons only, matching the desktop navigation.
-    expect(find.text('Home'), findsOneWidget);
+    // The floating bar exposes names through icon tooltips.
+    expect(find.byTooltip('Home'), findsOneWidget);
+    expect(find.byTooltip('Explore'), findsOneWidget);
     expect(find.text('Explore'), findsNothing);
     expect(find.byIcon(Icons.explore_outlined), findsAtLeastNWidgets(1));
     expect(find.text('Page 0'), findsOneWidget);
@@ -195,7 +198,8 @@ void main() {
       MaterialApp(
         home: NaviPane(
           paneItems: items,
-          paneActions: const [],
+          initialPage: 0,
+          onPageChanged: (_) {},
           pageBuilder: (index) => Center(child: Text('Page $index')),
           observer: observer,
           navigatorKey: navigatorKey,
@@ -204,9 +208,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // The current page title remains in the top bar, but bottom labels are
-    // omitted so all four destinations retain a comfortable icon target.
-    expect(find.text('Home'), findsOneWidget);
+    // The floating bar exposes names through icon tooltips.
+    expect(find.byTooltip('Home'), findsOneWidget);
+    expect(find.byTooltip('Explore'), findsOneWidget);
     expect(find.text('Explore'), findsNothing);
     expect(find.text('Library'), findsNothing);
     expect(find.text('Settings'), findsNothing);

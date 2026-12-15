@@ -196,12 +196,25 @@ class CacheManager {
     _limitSize = size * 1024 * 1024;
   }
 
-  /// Write cache to disk.
+  final Map<String, Future<void>> _writes = {};
+
+  /// Rewrites of one key share a destination and a temporary file. Serialize
+  /// just that key while independent pages continue downloading in parallel.
   Future<void> writeCache(
     String key,
     List<int> data, [
     int duration = 7 * 24 * 60 * 60 * 1000,
-  ]) async {
+  ]) {
+    final previous = _writes[key] ?? Future<void>.value();
+    final write = previous.then((_) => _writeCache(key, data, duration));
+    final settled = write.then<void>((_) {}, onError: (Object _) {});
+    _writes[key] = settled;
+    return write.whenComplete(() {
+      if (identical(_writes[key], settled)) _writes.remove(key);
+    });
+  }
+
+  Future<void> _writeCache(String key, List<int> data, int duration) async {
     // Startup cleanup must not classify a partially written file as an orphan.
     await ready;
     final name = md5.convert(key.codeUnits).toString();
@@ -215,6 +228,7 @@ class CacheManager {
       [key],
     );
     var oldSize = 0;
+    File? obsolete;
     if (previous.isNotEmpty) {
       final oldDir = previous.first['dir'] as String;
       final oldName = previous.first['name'] as String;
@@ -223,15 +237,12 @@ class CacheManager {
         final old = File(oldPath);
         if (await old.exists()) {
           oldSize = await old.length();
-          try {
-            await old.delete();
-          } catch (_) {}
+          obsolete = old;
         }
       } else if (await file.exists()) {
         oldSize = await file.length();
       }
     }
-    await file.create(recursive: true);
     // Write beside the destination, then rename over it.
     //
     // A reader resolves this key from the database and opens the path directly,
@@ -245,6 +256,7 @@ class CacheManager {
     // a reader either sees the previous complete file or the new complete one.
     final part = File('${file.path}.part');
     try {
+      await part.create(recursive: true);
       await part.writeAsBytes(data);
       await part.rename(file.path);
     } catch (_) {
@@ -268,6 +280,11 @@ class CacheManager {
     ''',
       [key, dir, name, expires, null],
     );
+    if (obsolete != null) {
+      try {
+        await obsolete.delete();
+      } catch (_) {}
+    }
     if (_currentSize != null) {
       _currentSize = _currentSize! - oldSize + data.length;
     }
