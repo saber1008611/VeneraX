@@ -60,6 +60,123 @@ class _AppSettingsState extends State<AppSettings> {
     );
   }
 
+  Widget _glassPicker() {
+    final colors = context.colorScheme;
+    final selected = GlassStyle.parse(appdata.settings['glassStyle']);
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Glass effect'.tl,
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final columns =
+                  constraints.maxWidth >=
+                      MediaQuery.textScalerOf(context).scale(78) * 5
+                  ? 5
+                  : constraints.maxWidth >=
+                        MediaQuery.textScalerOf(context).scale(78) * 3
+                  ? 3
+                  : 2;
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final style in GlassStyle.values)
+                    SizedBox(
+                      width:
+                          (constraints.maxWidth - 8 * (columns - 1)) / columns,
+                      child: Semantics(
+                        selected: style == selected,
+                        button: true,
+                        child: InkWell(
+                          key: ValueKey('glass-${style.name}'),
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () {
+                            if (style == selected) return;
+                            setState(
+                              () => appdata.settings['glassStyle'] = style.name,
+                            );
+                            appdata.settings.markTouched('glassStyle');
+                            appdata.saveData();
+                            App.forceRebuild();
+                          },
+                          child: Column(
+                            children: [
+                              Container(
+                                height: 54,
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      colors.primary,
+                                      const Color(0xff83cced),
+                                      const Color(0xffffbc96),
+                                    ],
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                  ),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                padding: const EdgeInsets.all(7),
+                                child: GlassSurface(
+                                  style: style,
+                                  blur: false,
+                                  radius: BorderRadius.circular(10),
+                                  child: Center(
+                                    child: Icon(
+                                      style == selected
+                                          ? Icons.check_circle
+                                          : Icons.layers_outlined,
+                                      color: style == selected
+                                          ? colors.primary
+                                          : colors.onSurfaceVariant,
+                                      size: 20,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                style.label.tl,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: style == selected
+                                      ? FontWeight.w600
+                                      : null,
+                                  color: style == selected
+                                      ? colors.primary
+                                      : colors.onSurface,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+          if (selected == GlassStyle.full)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text(
+                'Keep glass blur active while scrolling. Recommended for high-performance devices.'
+                    .tl,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _themeModes() {
     final colors = context.colorScheme;
     const modes = {'system': 'System', 'light': 'Light', 'dark': 'Dark'};
@@ -162,6 +279,17 @@ class _AppSettingsState extends State<AppSettings> {
                 common: true,
                 icon: Icons.color_lens,
                 children: [
+                  _glassPicker(),
+                  SelectSetting(
+                    title: 'Floating bar position'.tl,
+                    settingKey: 'floatingBarPosition',
+                    optionTranslation: {
+                      'left': 'Align left'.tl,
+                      'center': 'Align center'.tl,
+                      'right': 'Align right'.tl,
+                    },
+                    onChanged: () => App.forceRebuild(),
+                  ),
                   SelectSetting(
                     title: "Theme Color".tl,
                     settingKey: "color",
@@ -721,7 +849,8 @@ class _WebdavSettingState extends State<_WebdavSetting> {
     final previousConfig = appdata.settings['webdav'];
     final previousDisabledFields = appdata.settings['disableSyncFields'];
     final mode = syncMode;
-    final config = url.trim().isEmpty && user.trim().isEmpty && pass.trim().isEmpty
+    final config =
+        url.trim().isEmpty && user.trim().isEmpty && pass.trim().isEmpty
         ? <String>[]
         : [url.trim(), user.trim(), pass];
     appdata.settings['webdav'] = config;
@@ -1110,8 +1239,10 @@ class _WebdavSyncOptionsState extends State<_WebdavSyncOptions> {
     WebdavSyncMode.realtime => "Upload shortly after every change".tl,
     WebdavSyncMode.dataSaver =>
       App.isOhos
-          ? "Batch changes; upload on app resume or every 30 minutes while the app is active".tl
-          : "Batch changes; upload on app switch / resume, at most every 30 minutes".tl,
+          ? "Batch changes; upload on app resume or every 30 minutes while the app is active"
+                .tl
+          : "Batch changes; upload on app switch / resume, at most every 30 minutes"
+                .tl,
     WebdavSyncMode.manual => "Upload only when triggered manually".tl,
   };
 

@@ -8,6 +8,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/image_provider/history_image_provider.dart';
 import 'package:venera/pages/history_page.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -34,7 +35,7 @@ Future<void> _showHistory(WidgetTester tester) async {
       () => createTestImage(width: 20, height: 30),
     );
     PaintingBinding.instance.imageCache.putIfAbsent(
-      findImageProvider(history)!,
+      HistoryImageProvider(history).forCover(740, 1106),
       () => OneFrameImageStreamCompleter(
         SynchronousFuture(ImageInfo(image: pixels!)),
       ),

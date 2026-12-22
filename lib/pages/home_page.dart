@@ -29,6 +29,8 @@ import 'package:venera/pages/history_page.dart';
 import 'package:venera/pages/read_later_page.dart';
 import 'package:venera/pages/image_favorites_page/image_favorites_page.dart';
 import 'package:venera/pages/remote_libraries_page.dart';
+import 'package:venera/features/webdav_library/folder_covers.dart';
+import 'package:venera/features/webdav_library/remote_library_settings_page.dart';
 import 'package:venera/pages/remote_library_folder_page.dart';
 import 'package:venera/pages/reading_statistics_page.dart';
 import 'package:venera/pages/search_page.dart';
@@ -86,26 +88,39 @@ Comic _collectionAsComic(ComicCollection collection) => Comic(
 );
 
 class _HomeSectionSurface extends StatelessWidget {
-  const _HomeSectionSurface({required this.child});
+  const _HomeSectionSurface({required this.child, this.fullWidth = false});
+
+  final bool fullWidth;
 
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(8);
+    final padding = EdgeInsets.symmetric(
+      horizontal: fullWidth ? 0 : 8,
+      vertical: 6,
+    );
+    if (GlassStyle.of(context) == GlassStyle.full) {
+      return Padding(
+        padding: padding,
+        child: GlassSurface(radius: radius, blur: false, child: child),
+      );
+    }
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      child: Material(
-        color: context.colorScheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
+      padding: padding,
+      // A shaped Material creates a physical layer the size of the shelf.
+      // Draw its fill and outline directly and keep the ink host transparent.
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: GlassStyle.of(context).tint(context.colorScheme, card: true),
           borderRadius: radius,
-          side: BorderSide(
+          border: Border.all(
             color: context.colorScheme.outlineVariant.toOpacity(0.35),
             width: 0.6,
           ),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: child,
+        child: Material(type: MaterialType.transparency, child: child),
       ),
     );
   }
@@ -246,9 +261,7 @@ class _HomePageState extends State<HomePage> {
       ),
       'comicSource' => const _ComicSourceWidget(key: ValueKey('comicSource')),
       'imageFavorites' => const ImageFavorites(key: ValueKey('imageFavorites')),
-      'webdavLibrary' => const _RemoteLibraries(
-        key: ValueKey('webdavLibrary'),
-      ),
+      'webdavLibrary' => const _RemoteLibraries(key: ValueKey('webdavLibrary')),
       'collections' => const _Collections(key: ValueKey('collections')),
       _ => const SliverToBoxAdapter(child: SizedBox.shrink()),
     };
@@ -323,17 +336,23 @@ class _HomePageState extends State<HomePage> {
         slivers.add(_AllHiddenHint(onEdit: _enterEditMode));
       } else {
         for (var config in visible) {
-          slivers.add(_sectionWidget(config.id));
+          final section = _sectionWidget(config.id);
+          slivers.add(
+            config.id == 'history' || context.width <= changePoint
+                ? section
+                : SliverPadding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    sliver: section,
+                  ),
+          );
         }
       }
     }
-    slivers.add(
-      SliverPadding(padding: EdgeInsets.only(top: context.padding.bottom)),
-    );
 
     Widget widget = GestureDetector(
       onLongPress: editMode ? null : _enterEditMode,
       child: SmoothCustomScrollView(
+        preciseDrag: true,
         scrollbarTopPadding: context.padding.top,
         slivers: slivers,
       ),
@@ -347,7 +366,7 @@ class _HomePageState extends State<HomePage> {
       },
       child: Padding(
         padding: EdgeInsets.symmetric(
-          horizontal: context.width > changePoint ? 16 : 0,
+          horizontal: editMode && context.width > changePoint ? 16 : 0,
         ),
         // The main pane already supplies the correct width beside the sidebar.
         // Keep the feed fluid so wide desktop windows do not leave a centered
@@ -494,7 +513,7 @@ class _SearchBar extends StatelessWidget {
               child: SizedBox.square(
                 dimension: height,
                 child: Material(
-                  color: context.colorScheme.surfaceContainerHigh,
+                  color: GlassStyle.of(context).tint(context.colorScheme),
                   shape: const CircleBorder(),
                   clipBehavior: Clip.antiAlias,
                   child: IconButton(
@@ -610,7 +629,7 @@ class _SyncButtonState extends State<_SyncButton> with WidgetsBindingObserver {
     return Padding(
       padding: const EdgeInsets.only(left: 8),
       child: Material(
-        color: context.colorScheme.surfaceContainerHigh,
+        color: GlassStyle.of(context).tint(context.colorScheme),
         shape: const CircleBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -657,6 +676,49 @@ class _SyncButtonState extends State<_SyncButton> with WidgetsBindingObserver {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Home previews have at most four rows and scroll with the page. Keep a
+/// repaint boundary per row without a second viewport or gesture recognizer.
+class _HomeCoverGrid extends StatelessWidget {
+  const _HomeCoverGrid({required this.count, required this.itemBuilder});
+
+  final int count;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final layout = SliverGridDelegateWithComics().layoutForWidth(
+          constraints.maxWidth,
+        );
+        final columns = layout.crossAxisCount;
+        final limit = count.clamp(0, columns.clamp(1, 20) * 4);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var start = 0; start < limit; start += columns)
+              RepaintBoundary(
+                child: SizedBox(
+                  height: layout.childMainAxisExtent,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = start; i < start + columns && i < limit; i++)
+                        SizedBox(
+                          width: layout.childCrossAxisExtent,
+                          child: itemBuilder(context, i),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -708,6 +770,7 @@ class _HistoryState extends State<_History> {
   Widget build(BuildContext context) {
     return SliverToBoxAdapter(
       child: _HomeSectionSurface(
+        fullWidth: true,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -729,49 +792,20 @@ class _HistoryState extends State<_History> {
               ),
             ),
             if (history.isNotEmpty)
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final delegate = SliverGridDelegateWithComics();
-                  final scale = delegate.scale;
-                  var columns =
-                      delegate.columns ??
-                      (constraints.maxWidth / (192.0 * scale)).ceil();
-                  if (constraints.maxWidth > 0) {
-                    final maxColumns = constraints.maxWidth >= 24
-                        ? constraints.maxWidth ~/ 24
-                        : 1;
-                    columns = columns.clamp(1, maxColumns);
-                  }
-                  columns = columns.clamp(1, 20);
-                  // The home section used to be one horizontal strip. Show
-                  // three more rows now, capped at four rows in total.
-                  const maxRows = 4;
-                  final itemCount = history.length < columns * maxRows
-                      ? history.length
-                      : columns * maxRows;
-                  return GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 2,
+              _HomeCoverGrid(
+                count: history.length,
+                itemBuilder: (context, index) {
+                  final comic = history[index];
+                  return ComicTile(
+                    comic: comic,
+                    heroID: Object.hash(
+                      comic.type.value,
+                      comic.sourceKey,
+                      comic.id,
                     ),
-                    gridDelegate: delegate,
-                    itemCount: itemCount,
-                    itemBuilder: (context, index) {
-                      final comic = history[index];
-                      return ComicTile(
-                        comic: comic,
-                        heroID: Object.hash(
-                          comic.type.value,
-                          comic.sourceKey,
-                          comic.id,
-                        ),
-                      );
-                    },
                   );
                 },
-              ).paddingBottom(16),
+              ).paddingTop(2).paddingBottom(18),
             Divider(
               height: 1,
               color: Theme.of(context).colorScheme.outlineVariant,
@@ -1069,9 +1103,9 @@ class _LocalState extends State<_Local> {
 
   @override
   Widget build(BuildContext context) {
-    final tileSize = _homeComicTileSize(context);
     return SliverToBoxAdapter(
       child: _HomeSectionSurface(
+        fullWidth: true,
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: () {
@@ -1088,7 +1122,7 @@ class _LocalState extends State<_Local> {
                     const SizedBox(width: 12),
                     _HomeSectionTitle(title: 'Local'.tl, count: count),
                     _LocalImportButton(onPressed: import),
-                    if (LocalManager().hasComicsWithImages())
+                    if (local.isNotEmpty)
                       _LocalExportButton(
                         onPressed: () {
                           context.to(() => const LocalComicsPage());
@@ -1099,41 +1133,23 @@ class _LocalState extends State<_Local> {
                 ),
               ).paddingHorizontal(16),
               if (local.isNotEmpty)
-                SizedBox(
-                  height: tileSize.height + 4,
-                  child: ListView.builder(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: local.length,
-                    itemBuilder: (context, index) {
-                      final heroID =
-                          'home:local:${local[index].comicType.value}:${local[index].id}';
-                      return SimpleComicTile(
-                        comic: local[index],
-                        heroID: heroID,
-                        width: tileSize.width,
-                        height: tileSize.height,
-                        onTap: () {
-                          context.to(
-                            () => ComicPage(
-                              id: local[index].id,
-                              sourceKey: local[index].sourceKey,
-                              cover: local[index].cover,
-                              title: local[index].title,
-                              heroID: heroID,
-                            ),
-                          );
-                        },
-                      ).paddingHorizontal(8).paddingVertical(2);
-                    },
-                  ),
-                ).paddingHorizontal(8).paddingBottom(16),
+                _HomeCoverGrid(
+                  count: local.length,
+                  itemBuilder: (context, index) {
+                    final book = local[index];
+                    return ComicTile(
+                      comic: book,
+                      heroID: Object.hash('home:local', book.comicType.value, book.id),
+                    );
+                  },
+                ).paddingTop(2).paddingBottom(18),
               if (LocalManager().downloadingTasks.isNotEmpty)
                 Row(
                   children: [
                     Button.outlined(
                       child: Row(
                         children: [
-                          if (LocalManager().downloadingTasks.first.isPaused)
+                          if (!LocalManager().downloadingTasks.any((t) => !t.isPaused && !t.isError))
                             const Icon(Icons.pause_circle_outline, size: 18)
                           else
                             const _AnimatedDownloadingIcon(),
@@ -1457,10 +1473,7 @@ class _RemoteLibraries extends StatefulWidget {
 }
 
 class _RemoteLibrariesState extends State<_RemoteLibraries> {
-  final _covers = <String, String>{};
-  final _coverVersions = <String, int>{};
-  final _coverAttempted = <String>{};
-  final _coverLoading = <String>{};
+  final _covers = <String, (int, Future<Comic?>)>{};
 
   void _onSettingsChanged() {
     if (mounted) setState(() {});
@@ -1492,103 +1505,178 @@ class _RemoteLibrariesState extends State<_RemoteLibraries> {
   static String _rowKey(RemoteLibrary library, String root) =>
       '${library.id}\u0000$root';
 
-  void _ensureCover(RemoteLibrary library, String root) {
-    final key = _rowKey(library, root);
+  Future<Comic?>? _coverFor(RemoteLibrary library, String root) {
     final engine = WebDavLibraryEngines.find(library.sourceKey);
-    final version = engine?.contentVersion.value ?? 0;
-    if (_coverVersions[key] != version) {
-      _coverVersions[key] = version;
-      _coverAttempted.remove(key);
-      _covers.remove(key);
-    }
-    if (engine == null ||
-        _coverAttempted.contains(key) ||
-        _coverLoading.contains(key)) {
-      return;
-    }
-    _coverLoading.add(key);
-    unawaited(() async {
+    if (engine == null) return null;
+    final key = _rowKey(library, root);
+    final version = engine.contentVersion.value;
+    final cached = _covers[key];
+    if (cached != null && cached.$1 == version) return cached.$2;
+    Future<Comic?> load() async {
       try {
-        final res = await engine.loadComicsInRoot(root, 1);
-        if (!res.error && res.data.isNotEmpty) {
-          String cover = '';
-          for (final comic in res.data) {
-            if (comic.cover.trim().isNotEmpty) {
-              cover = comic.cover;
-              break;
-            }
-          }
-          if (cover.isNotEmpty && mounted) {
-            setState(() => _covers[key] = cover);
+        final result = await engine.loadComicsInRoot(root, 1);
+        if (result.success) {
+          for (final comic in result.data) {
+            if (comic.cover.trim().isNotEmpty) return comic;
           }
         }
       } catch (_) {
         // Cover loading is best-effort; the folder itself still opens.
-      } finally {
-        _coverLoading.remove(key);
-        _coverAttempted.add(key);
       }
-    }());
+      return null;
+    }
+
+    final future = load();
+    _covers[key] = (version, future);
+    return future;
+  }
+
+  void _fetch(RemoteLibrary library, String root) {
+    if (!mounted) return;
+    final engine = WebDavLibraryEngines.find(library.sourceKey);
+    if (engine == null) {
+      context.showMessage(message: 'Cloud comic library is not available'.tl);
+      return;
+    }
+    FolderCoverQueue.instance.fetch(_rowKey(library, root), engine, root);
+  }
+
+  Future<void> _remove(RemoteLibrary library, String root) async {
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => ContentDialog(
+        title: 'Delete'.tl,
+        content: Text(
+          [
+            root,
+            (library.directories.length == 1
+                    ? 'Remove the last folder and this library? Cloud files and the account will be kept.'
+                    : 'Remove this folder from the library? Cloud files will be kept.')
+                .tl,
+          ].join('\n\n'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Cancel'.tl),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('Delete'.tl),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await removeLibraryRoot(library, root);
+      FolderCoverQueue.instance.cancel(_rowKey(library, root));
+      if (mounted) setState(() => _covers.remove(_rowKey(library, root)));
+    } catch (_) {
+      if (mounted) context.showMessage(message: 'Failed'.tl);
+    }
+  }
+
+  void _menu(BuildContext tile, RemoteLibrary library, String root) {
+    final box = tile.findRenderObject() as RenderBox;
+    final key = _rowKey(library, root);
+    final queue = FolderCoverQueue.instance;
+    final job = queue[key];
+    showMenuX(tile, box.localToGlobal(box.size.center(Offset.zero)), [
+      if (job != null && !job.done)
+        MenuEntry(
+          text: 'Cancel cover fetching'.tl,
+          subtitle: 'Fetched @new · Skipped @skip · Failed @failed'.tlParams({
+            'new': job.fetched,
+            'skip': job.skipped,
+            'failed': job.failed,
+          }),
+          icon: Icons.stop_circle_outlined,
+          onClick: () {
+            if (queue[key] == job) queue.cancel(key);
+          },
+        )
+      else
+        MenuEntry(
+          text: 'Fetch covers slowly'.tl,
+          subtitle: 'One cover at a time'.tl,
+          icon: Icons.hourglass_empty,
+          onClick: () => _fetch(library, root),
+        ),
+      MenuEntry(
+        text: 'Delete'.tl,
+        icon: Icons.delete_outline,
+        destructive: true,
+        onClick: () => _remove(library, root),
+      ),
+    ], title: _folderName(root));
   }
 
   Widget _buildGrid(List<(RemoteLibrary, String)> rows) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final delegate = SliverGridDelegateWithComics();
-        final scale = delegate.scale;
-        var columns =
-            delegate.columns ??
-            (constraints.maxWidth / (192.0 * scale)).ceil();
-        if (constraints.maxWidth > 0) {
-          final maxColumns = constraints.maxWidth >= 24
-              ? constraints.maxWidth ~/ 24
-              : 1;
-          columns = columns.clamp(1, maxColumns);
-        }
-        columns = columns.clamp(1, 20);
-        const maxRows = 4;
-        final itemCount = rows.length < columns * maxRows
-            ? rows.length
-            : columns * maxRows;
-        return GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-          gridDelegate: delegate,
-          itemCount: itemCount,
-          itemBuilder: (context, index) {
-            final (library, root) = rows[index];
-            _ensureCover(library, root);
-            final title = _folderName(root);
-            final comic = Comic(
-              title,
-              _covers[_rowKey(library, root)] ?? '',
-              root,
-              null,
-              const [],
-              '',
-              library.sourceKey,
-              null,
-              null,
-            );
-            return ComicTile(
-              comic: comic,
-              heroID: Object.hash('remote-library', library.id, root),
-              enableLongPressed: false,
-              enableContextMenu: false,
-              onTap: () => context.to(
-                () => RemoteLibraryFolderPage(
-                  sourceKey: library.sourceKey,
-                  title: '${library.name} · $title',
-                  root: root,
+    return Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 18),
+      child: _HomeCoverGrid(
+        count: rows.length,
+        itemBuilder: (context, index) {
+          final (library, root) = rows[index];
+          final title = _folderName(root);
+          final wide = MediaQuery.sizeOf(context).width >= 840;
+          return FutureBuilder<Comic?>(
+            key: ValueKey(_rowKey(library, root)),
+            future: _coverFor(library, root),
+            builder: (context, snapshot) {
+              final comic = Comic(
+                title,
+                snapshot.data?.cover ?? '',
+                snapshot.data?.id ?? root,
+                null,
+                const [],
+                '',
+                library.sourceKey,
+                null,
+                null,
+              );
+              return ComicTile(
+                comic: comic,
+                heroID: Object.hash('remote-library', library.id, root),
+                coverOverlay: Stack(fit: StackFit.expand, children: [
+                  if (comic.cover.isEmpty)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: context.colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(Icons.folder_rounded, size: 48, color: context.colorScheme.onSecondaryContainer),
+                    ),
+                  PositionedDirectional(
+                    start: 6, top: 6,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(color: const Color(0xB0202633), borderRadius: BorderRadius.circular(8)),
+                      child: const Padding(padding: EdgeInsets.all(5), child: Icon(Icons.folder_rounded, color: Colors.white, size: 16)),
+                    ),
+                  ),
+                  FolderCoverOverlay(folderKey: _rowKey(library, root)),
+                ]),
+                enableContextMenu: false,
+                onLongPressed: () => _menu(context, library, root),
+                onSecondaryPressed: () => _menu(context, library, root),
+                onTap: () => context.to(
+                  () => wide
+                      ? RemoteLibrariesPage(initial: (library.sourceKey, root))
+                      : RemoteLibraryFolderPage(
+                    sourceKey: library.sourceKey,
+                    title: library.name,
+                    root: root,
+                  ),
+                  keepsShellBar: true,
                 ),
-                keepsShellBar: true,
-              ),
-            );
-          },
-        );
-      },
-    ).paddingBottom(16);
+              );
+            },
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -1600,6 +1688,7 @@ class _RemoteLibrariesState extends State<_RemoteLibraries> {
     ];
     return SliverToBoxAdapter(
       child: _HomeSectionSurface(
+        fullWidth: true,
         child: Column(
           children: [
             InkWell(
@@ -1621,11 +1710,7 @@ class _RemoteLibrariesState extends State<_RemoteLibraries> {
             ),
             if (rows.isEmpty)
               Padding(
-                padding: const EdgeInsets.only(
-                  left: 16,
-                  right: 16,
-                  bottom: 14,
-                ),
+                padding: const EdgeInsets.only(left: 16, right: 16, bottom: 14),
                 child: Align(
                   alignment: Alignment.centerLeft,
                   child: Text(
@@ -1763,10 +1848,7 @@ class _ComicSourceWidgetState extends State<_ComicSourceWidget> {
   /// hidden from the Comic Source management surface, so they must not inflate
   /// the count either.
   static List<String> _scriptSourceNames() => ComicSource.all()
-      .where(
-        (e) =>
-            !ComicCollectionStore.isCollectionSourceKey(e.key),
-      )
+      .where((e) => !ComicCollectionStore.isCollectionSourceKey(e.key))
       .map((e) => e.name)
       .toList();
 

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:venera/foundation/context.dart';
 import 'package:venera/components/pattern_lock.dart';
+import 'package:venera/components/glass.dart';
 import 'package:venera/utils/app_lock.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -50,7 +51,7 @@ class _AuthPageState extends State<AuthPage> {
           SystemNavigator.pop();
         }
       },
-      child: Material(
+      child: GlassBackground(
         child: Center(
           child: switch (AppLock.type) {
             AppLockType.biometric => _buildBiometric(),
@@ -125,9 +126,15 @@ class _AuthPageState extends State<AuthPage> {
     );
   }
 
+  void _finishAuth() {
+    if (_authenticated || !mounted || ModalRoute.of(context)?.isCurrent == false) return;
+    _authenticated = true;
+    widget.onSuccessfulAuth?.call();
+  }
+
   void _verifyCode() {
     if (AppLock.verify(_codeController.text)) {
-      widget.onSuccessfulAuth?.call();
+      _finishAuth();
     } else {
       setState(() => _codeError = "Incorrect".tl);
     }
@@ -155,7 +162,7 @@ class _AuthPageState extends State<AuthPage> {
           dimByDefault: _patternError,
           onComplete: (pattern) {
             if (AppLock.verify(patternToString(pattern))) {
-              widget.onSuccessfulAuth?.call();
+              _finishAuth();
             } else {
               setState(() => _patternError = true);
             }
@@ -191,8 +198,7 @@ class _AuthPageState extends State<AuthPage> {
         localizedReason: "Please authenticate to continue".tl,
       );
       if (mounted && authorized) {
-        _authenticated = true;
-        widget.onSuccessfulAuth?.call();
+        _finishAuth();
       }
     } catch (_) {
       _authError = "Authentication failed".tl;

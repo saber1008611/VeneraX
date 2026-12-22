@@ -82,7 +82,22 @@ class ImageLoadQueue {
       index++;
     }
     _waiters.insert(index, slot);
+    // A preload waiting on the reservation can leave a page slot free.
+    _pump();
     return slot;
+  }
+
+  /// Upgrade in place when a speculative read comes into view.
+  static void promote(Slot slot) {
+    if (slot._released || slot.priority == page) return;
+    slot._priority = page;
+    if (slot._granted) {
+      _runningPreload--;
+    } else {
+      _waiters.remove(slot);
+      _waiters.insert(0, slot);
+    }
+    _pump();
   }
 
   /// Gives the slot back, or drops the request when it is still queued.
@@ -173,9 +188,10 @@ class ImageLoadQueue {
 
 /// A request for a download slot.
 class Slot {
-  Slot._(this.priority);
+  Slot._(this._priority);
 
-  final int priority;
+  int _priority;
+  int get priority => _priority;
 
   final completer = Completer<void>();
 

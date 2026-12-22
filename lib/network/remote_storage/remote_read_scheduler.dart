@@ -3,7 +3,7 @@ import 'dart:io' show HttpDate, HttpException;
 
 import 'package:dio/dio.dart';
 
-enum RemoteReadPriority { foreground, cover, preload }
+enum RemoteReadPriority { foreground, cover, preload, backgroundCover }
 
 /// The mutable priority shared by requests for one image or archive operation.
 class RemoteReadContext {

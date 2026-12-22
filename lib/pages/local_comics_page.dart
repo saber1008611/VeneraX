@@ -1,4 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:venera/foundation/download_cbz.dart';
+import 'package:venera/foundation/download_uploads.dart';
+import 'package:venera/foundation/local_webdav_export.dart';
+import 'package:venera/network/download_webdav.dart';
+import 'package:venera/pages/download_upload_page.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
@@ -49,11 +54,11 @@ class _LocalComicsPageState extends State<LocalComicsPage>
       all = LocalManager().search(keyword);
     }
     // Merge active downloading tasks that aren't yet in the database
-    var existingIds = all.map((c) => '${c.id}_${c.comicType}').toSet();
+    final existingIds = all.map((c) => (c.id, c.comicType)).toSet();
     var downloadingComics = LocalManager()
         .downloadingTasks
         .where((task) =>
-            !existingIds.contains('${task.id}_${task.comicType}'))
+            !existingIds.contains((task.id, task.comicType)))
         .map((task) => task.toLocalComic())
         .toList();
     all = [...downloadingComics, ...all];
@@ -83,6 +88,7 @@ class _LocalComicsPageState extends State<LocalComicsPage>
 
   @override
   void dispose() {
+    _batch?.cancel();
     _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     LocalManager().removeListener(update);
@@ -765,6 +771,91 @@ class _LocalComicsPageState extends State<LocalComicsPage>
     return isDeleted;
   }
 
+  bool _moving = false;
+  LocalWebDavExport? _batch;
+
+  String _action(WebDavFormat format) =>
+      'Export as @format, upload to WebDAV and delete locally'.tlParams({
+        'format': format.name.toUpperCase(),
+      });
+
+  Future<void> _moveToWebDav(List<LocalComic> books, WebDavFormat format) async {
+    if (_moving || books.isEmpty || !mounted) return;
+    _moving = true;
+    LoadingDialogController? dialog;
+    try {
+      final queue = DownloadUploads.instance;
+      if (!queue.configured) await DownloadUploadPage.open(context);
+      final destination = queue.destinationKey;
+      final account = queue.selected;
+      final directory = queue.directory;
+      if (!mounted || destination == null || account == null) return;
+      if (queue.blocked || ExportTaskManager.instance.hasActiveTask) {
+        context.showMessage(message: queue.blocked ? 'Waiting for WiFi'.tl : 'An export task is already running'.tl);
+        return;
+      }
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(_action(format)),
+          content: SingleChildScrollView(child: Text(
+            '${account.name} · ${directory}\n\n'
+            "${'Each of the @count comics will be read back and verified before deleting its local files. Existing files will not be overwritten.'.tlParams({'count': books.length})}",
+          )),
+          actions: [
+            TextButton(onPressed: () => ctx.pop(), child: Text('Cancel'.tl)),
+            FilledButton(onPressed: () => ctx.pop(true), child: Text('Confirm'.tl)),
+          ],
+        ),
+      );
+      if (ok != true || !mounted || destination != queue.destinationKey) return;
+      final batch = _batch = LocalWebDavExport(queue, destination, format);
+      dialog = showLoadingDialog(context, barrierDismissible: false,
+        onCancel: batch.cancel, message: 'Export'.tl);
+      final controller = dialog;
+      var moved = 0;
+      final issues = <String>[];
+      for (final book in books.indexed) {
+        if (!batch.allowed || !mounted) break;
+        final label = '${book.$1 + 1}/${books.length} · ${book.$2.title}';
+        controller.setMessage("${'Export'.tl} · $label");
+        controller.setProgress(null);
+        var last = -1;
+        try {
+          await batch.move(book.$2, progress: (value, checking) {
+            final step = (value * 100).floor() + (checking ? 101 : 0);
+            if (step == last) return;
+            last = step;
+            controller.setMessage("${checking ? 'Verifying'.tl : 'Uploading'.tl} · $label");
+            controller.setProgress(value);
+          });
+          moved++;
+        } catch (e, stack) {
+          Log.error('WebDAV export', e.runtimeType, stack);
+          final reason = e is UploadError ? e.message.tl : 'Export failed'.tl;
+          issues.add('${book.$2.title} · $reason');
+        }
+      }
+      controller.close();
+      if (!mounted) return;
+      if (multiSelectMode && moved > 0) exitSelectMode();
+      final result = 'Verified and removed locally: @done/@total'.tlParams({'done': moved, 'total': books.length});
+      if (issues.isEmpty) {
+        context.showMessage(message: result);
+      } else {
+        await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+          title: Text(result),
+          content: SingleChildScrollView(child: Text(issues.join('\n'))),
+          actions: [TextButton(onPressed: () => ctx.pop(), child: Text('Done'.tl))],
+        ));
+      }
+    } finally {
+      dialog?.close();
+      _moving = false;
+      _batch = null;
+    }
+  }
+
   List<MenuEntry> exportActions(List<LocalComic> comics) {
     return [
       MenuEntry(
@@ -784,7 +875,14 @@ class _LocalComicsPageState extends State<LocalComicsPage>
         icon: Icons.import_contacts_outlined,
         text: "Export as epub".tl,
         onClick: () => _startExportTask(comics, ExportFormat.epub),
-      )
+      ),
+      for (final format in WebDavFormat.values)
+        MenuEntry(
+          group: MenuGroup.export,
+          icon: Icons.cloud_upload_outlined,
+          text: _action(format),
+          onClick: () => _moveToWebDav(comics, format),
+        ),
     ];
   }
 }
@@ -798,7 +896,7 @@ Future<void> openComicFolder(LocalComic comic) async {
     return;
   }
   try {
-    final folderPath = comic.baseDir;
+    final folderPath = comic.isSingleCbz ? File(comic.baseDir).parent.path : comic.baseDir;
 
     if (App.isWindows) {
       await Process.run('explorer', [folderPath]);

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -157,20 +158,50 @@ class RHttpAdapter implements HttpClientAdapter {
   /// the existing behavior for long streaming image reads.
   final Duration? timeout;
 
-  Future<rhttp.ClientSettings> get settings async {
+  // rhttp settings use identity equality. Keep one stable key per adapter
+  // (one RemoteRangeReader per archive), never a global account/session key.
+  (String?, bool, bool, String)? _rangeConfig;
+  rhttp.ClientSettings? _rangeSettings;
+
+  Future<rhttp.ClientSettings> get settings => _settingsFor(false);
+
+  Future<rhttp.ClientSettings> _settingsFor(bool range) async {
     final proxy = enableProxy ? await getProxy() : null;
-    return buildRhttpClientSettings(
+    final sni = appdata.settings['sni'] != false;
+    final verify = appdata.settings['ignoreBadCertificate'] != true;
+    final dns = appdata.settings['dnsOverrides'];
+    final enabled = appdata.settings['enableDnsOverrides'] == true;
+    if (range) {
+      final key = (
+        proxy,
+        sni,
+        verify,
+        enabled
+            ? jsonEncode(buildRhttpDnsOverrides(enabled: true, config: dns))
+            : '',
+      );
+      if (key == _rangeConfig) return _rangeSettings!;
+      _rangeConfig = key;
+    }
+    final result = buildRhttpClientSettings(
       proxy: proxy,
-      enableDnsOverrides: appdata.settings['enableDnsOverrides'] == true,
-      dnsOverrides: appdata.settings['dnsOverrides'],
-      sni: appdata.settings['sni'] != false,
-      verifyCertificates: appdata.settings['ignoreBadCertificate'] != true,
+      enableDnsOverrides: enabled,
+      dnsOverrides: dns,
+      sni: sni,
+      verifyCertificates: verify,
       timeout: timeout,
     );
+    if (range) _rangeSettings = result;
+    return result;
   }
 
   @override
-  void close({bool force = false}) {}
+  void close({bool force = false}) {
+    final settings = _rangeSettings;
+    if (settings != null) RhttpClientPool.discard(settings);
+    _rangeSettings = null;
+    _rangeConfig = null;
+  }
 
   @override
   Future<ResponseBody> fetch(
@@ -185,8 +216,6 @@ class RHttpAdapter implements HttpClientAdapter {
       options.headers['User-Agent'] = 'venera/v${App.version}';
     }
 
-    var configured = await settings;
-
     // A caller may override the Host header to reach a virtual host whose own
     // name is blocked (see e.g. the zerobyw image host). HTTP/2 replaces Host
     // with :authority, which silently sends the request to the wrong virtual
@@ -194,6 +223,11 @@ class RHttpAdapter implements HttpClientAdapter {
     final overridesHost = options.headers.keys.any(
       (key) => key.toLowerCase() == 'host',
     );
+    final range = options.extra['reuseArchiveConnection'] == true &&
+        options.method == 'GET' &&
+        requestStream == null &&
+        !overridesHost;
+    var configured = range ? await _settingsFor(true) : await settings;
     if (overridesHost &&
         configured.httpVersionPref != rhttp.HttpVersionPref.http1_1) {
       configured = configured.copyWith(
@@ -339,7 +373,11 @@ class RHttpAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     rhttp.CancelToken? cancelToken,
     rhttp.ClientSettings settings,
-  ) {
+  ) async {
+    if (identical(settings, _rangeSettings)) {
+      final client = await RhttpClientPool.acquire(settings);
+      return _requestWith(client, options, requestStream, cancelToken);
+    }
     return rhttp.Rhttp.request(
       method: rhttp.HttpMethod(options.method),
       url: options.uri.toString(),

@@ -45,6 +45,8 @@ const syncSkipCategories = <SyncSkipCategory>[
     [
       "color",
       "theme_mode",
+      "glassStyle",
+      "floatingBarPosition",
       "comicDisplayMode",
       "comicTileScale",
       "comicGridColumns",

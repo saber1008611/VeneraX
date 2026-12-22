@@ -9,7 +9,6 @@ import 'package:venera/foundation/log.dart';
 import 'package:venera/pages/auth_page.dart';
 import 'package:venera/pages/startup_page.dart';
 import 'package:venera/utils/io.dart';
-import 'package:venera/utils/translations.dart';
 import 'package:window_manager/window_manager.dart';
 import 'components/app_slider_theme.dart';
 import 'components/components.dart';
@@ -24,6 +23,7 @@ import 'foundation/tray.dart';
 import 'headless.dart';
 import 'init.dart';
 import 'pages/reader/native_tile_probe_page.dart';
+import 'pages/reader/reader.dart' show AppScrollBehavior;
 
 /// Opens the native tile renderer probe (`--dart-define=TILEPROBE=1`).
 const bool kTileProbe = bool.fromEnvironment('TILEPROBE');
@@ -42,18 +42,19 @@ void main(List<String> args) {
       WidgetsFlutterBinding.ensureInitialized();
       try {
         await init();
-      } on PlatformException catch (error) {
-        if (error.code != 'FOLLOW_SCHEDULE_UNAVAILABLE') rethrow;
-        await AppTranslation.init();
+      } catch (error, stack) {
+        Log.error('Startup', error, stack);
+        final chinese = WidgetsBinding.instance.platformDispatcher.locale.languageCode == 'zh';
         // This screen must not initialize or read shared application stores.
         runApp(MaterialApp(
+          debugShowCheckedModeBanner: false,
           theme: ThemeData.light(),
           darkTheme: ThemeData.dark(),
           home: Scaffold(body: SafeArea(child: Center(child: Padding(
             padding: const EdgeInsets.all(24),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Text('Unable to access app data. Close and reopen VeneraX to retry.'.tl),
-              TextButton(onPressed: SystemNavigator.pop, child: Text('Close'.tl)),
+              Text(chinese ? '启动失败，请关闭并重新打开 VeneraX。' : 'Unable to access app data. Close and reopen VeneraX to retry.'),
+              TextButton(onPressed: SystemNavigator.pop, child: Text(chinese ? '关闭' : 'Close')),
             ]),
           )))),
         ));
@@ -116,6 +117,20 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   OverlayEntry? hideContentOverlay;
   String? _ohosThemeMode;
 
+  void _clearPrivacyOverlay() {
+    final entry = hideContentOverlay;
+    hideContentOverlay = null;
+    entry?.remove();
+    entry?.dispose();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _clearPrivacyOverlay();
+    super.dispose();
+  }
+
   void syncOhosStartupTheme() {
     if (!App.isOhos) return;
     final mode = switch (appdata.settings['theme_mode']) {
@@ -135,6 +150,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Always remove an existing opaque overlay, including when app lock
+    // was disabled while an OS prompt had the app inactive.
+    if (state == AppLifecycleState.resumed) _clearPrivacyOverlay();
     if (state == AppLifecycleState.resumed && App.isMobile) {
       DownloadKeepAlive.instance.onResume();
     }
@@ -152,6 +170,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       return;
     }
     if (state == AppLifecycleState.inactive && hideContentOverlay == null) {
+      final overlay = App.rootNavigatorKey.currentState?.overlay;
+      if (overlay == null) return;
       hideContentOverlay = OverlayEntry(
         builder: (context) {
           return Positioned.fill(
@@ -163,11 +183,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           );
         },
       );
-      Overlay.of(App.rootContext).insert(hideContentOverlay!);
-    } else if (hideContentOverlay != null &&
-        state == AppLifecycleState.resumed) {
-      hideContentOverlay!.remove();
-      hideContentOverlay = null;
+      overlay.insert(hideContentOverlay!);
     }
     if (state == AppLifecycleState.hidden &&
         !AuthPage.isActive &&
@@ -266,8 +282,85 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       brightness: brightness,
       tones: FlexTones.vividBackground(brightness),
     );
+    final glass = GlassStyle.parse(appdata.settings['glassStyle']);
+    final enabled = glass != GlassStyle.off;
+    final overlay = Color.alphaBlend(
+      glass.tint(colors),
+      colors.surface.withValues(alpha: .74),
+    );
+    final panelShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(24),
+      side: BorderSide(
+        color: Colors.white.withValues(
+          alpha: brightness == Brightness.dark ? .16 : .72,
+        ),
+      ),
+    );
     return ThemeData(
+      extensions: [GlassTheme(glass)],
       colorScheme: colors,
+      appBarTheme: enabled
+          ? AppBarThemeData(
+              elevation: 0,
+              scrolledUnderElevation: 0,
+              backgroundColor: glass.tint(colors),
+              surfaceTintColor: Colors.transparent,
+            )
+          : null,
+      cardTheme: enabled
+          ? CardThemeData(
+              margin: const EdgeInsets.all(4),
+              color: glass.tint(colors, card: true),
+              shape: panelShape.copyWith(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              elevation: 0,
+              surfaceTintColor: Colors.transparent,
+            )
+          : null,
+      dialogTheme: enabled
+          ? DialogThemeData(
+              backgroundColor: overlay,
+              barrierColor: const Color(0x50071022),
+              shape: panelShape,
+              elevation: 3,
+              surfaceTintColor: Colors.transparent,
+            )
+          : null,
+      popupMenuTheme: enabled
+          ? PopupMenuThemeData(
+              color: overlay,
+              elevation: 3,
+              shape: panelShape.copyWith(
+                borderRadius: BorderRadius.circular(18),
+              ),
+            )
+          : null,
+      switchTheme: enabled
+          ? SwitchThemeData(
+              trackOutlineColor: const WidgetStatePropertyAll(
+                Colors.transparent,
+              ),
+              trackColor: WidgetStateProperty.resolveWith((states) {
+                if (states.contains(WidgetState.disabled)) return null;
+                return states.contains(WidgetState.selected)
+                    ? colors.primary
+                    : colors.onSurface.withValues(alpha: .19);
+              }),
+              thumbColor: WidgetStateProperty.resolveWith(
+                (states) =>
+                    states.contains(WidgetState.disabled) ? null : Colors.white,
+              ),
+            )
+          : null,
+      inputDecorationTheme: enabled
+          ? InputDecorationThemeData(
+              fillColor: glass.tint(colors),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+            )
+          : null,
       sliderTheme: appSliderTheme(colors),
       fontFamily: font,
       fontFamilyFallback: fallback,
@@ -307,6 +400,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       }
       return MaterialApp(
         title: "VeneraX",
+        scrollBehavior: const AppScrollBehavior(),
         home: const StartupPage(),
         debugShowCheckedModeBanner: false,
         theme: getTheme(primary, secondary, tertiary, Brightness.light),

@@ -21,6 +21,50 @@ void main() {
     return slot;
   }
 
+  test('foreground bypasses blocked preloads using reserved slot', () async {
+    for (
+      var i = 0;
+      i < ImageLoadQueue.maxConcurrent - ImageLoadQueue.pageReserved;
+      i++
+    ) {
+      await take(ImageLoadQueue.preload);
+    }
+    final waiting = ImageLoadQueue.request(ImageLoadQueue.preload);
+    held.add(waiting);
+    expect(ImageLoadQueue.pending, 1);
+    final visible = ImageLoadQueue.request();
+    held.add(visible);
+    expect(ImageLoadQueue.runningPage, 1);
+    expect(ImageLoadQueue.pendingPage, 0);
+    ImageLoadQueue.promote(held.first);
+    expect(ImageLoadQueue.runningPage, 2);
+    ImageLoadQueue.cancel(visible);
+    await waiting.ready;
+    expect(ImageLoadQueue.pending, 0);
+  });
+
+  test(
+    'promoting the page already in the queue does not need another slot',
+    () async {
+      for (
+        var i = 0;
+        i < ImageLoadQueue.maxConcurrent - ImageLoadQueue.pageReserved;
+        i++
+      ) {
+        await take(ImageLoadQueue.preload);
+      }
+      final slot = ImageLoadQueue.request(ImageLoadQueue.preload);
+      held.add(slot);
+      ImageLoadQueue.promote(slot);
+      ImageLoadQueue.promote(slot);
+      expect(ImageLoadQueue.pending, 0);
+      expect(ImageLoadQueue.runningPage, 1);
+      ImageLoadQueue.cancel(slot);
+      ImageLoadQueue.promote(slot);
+      expect(ImageLoadQueue.runningPage, 0);
+    },
+  );
+
   test('caps how many page downloads run at once', () async {
     for (var i = 0; i < ImageLoadQueue.maxConcurrent; i++) {
       await take();

@@ -335,7 +335,94 @@ class ComicImage extends StatefulWidget {
   State<ComicImage> createState() => _ComicImageState();
 }
 
-class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
+/// Display late pixels immediately, but keep the existing row extent while
+/// the viewport moves. Only rows that actually need a correction subscribe.
+mixin _StablePageExtent<T extends StatefulWidget> on State<T> {
+  ValueListenable<bool>? _waitingForRest;
+
+  bool _isOnScreen({double margin = 0}) {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+    // `getInheritedWidgetOfExactType` rather than `MediaQuery.maybeSizeOf`:
+    // this runs from an async callback, outside build, and registering an
+    // inherited dependency there is an error.
+    final screen = context.getInheritedWidgetOfExactType<MediaQuery>()?.data.size;
+    if (screen == null) return false;
+    final topLeft = box.localToGlobal(Offset.zero);
+    // [margin] is a fraction of the viewport height by which the screen rect
+    // is grown on both ends: `1.0` means "within one screen of being visible".
+    final lead = screen.height * margin;
+    return topLeft.dy < screen.height + lead &&
+        topLeft.dy + box.size.height > -lead &&
+        topLeft.dx < screen.width * (1 + margin) &&
+        topLeft.dx + box.size.width > -screen.width * margin;
+  }
+
+  // In either half of a centered viewport, resizing a row past the far
+  // paint edge affects only rows further away. Resolve those before they
+  // enter the viewport. A row behind the reading position is different:
+  // changing it can still move every visible page.
+  bool _beyondPaintEdge(BuildContext context) {
+    RenderObject? row = context.findAncestorRenderObjectOfType<RenderBox>();
+    while (row != null && row is! RenderSliver) {
+      final data = row.parentData;
+      if (data is SliverMultiBoxAdaptorParentData) {
+        final offset = data.layoutOffset;
+        final list = row.parent;
+        if (offset == null || list is! RenderSliverList || !list.attached) {
+          return false;
+        }
+        final constraints = list.constraints;
+        return offset > constraints.scrollOffset + constraints.remainingPaintExtent;
+      }
+      row = row.parent;
+    }
+    return false;
+  }
+
+  double _pageExtentRatio(
+    BuildContext layoutContext,
+    String key,
+    double ratio, {
+    required bool exact,
+  }) {
+    final locked = _ComicImageState._lockedLayouts[key];
+    if (exact && locked != null && locked != ratio &&
+        ((locked - ComicImage.unknownPageAspectRatio).abs() < 0.0001 ||
+            !ComicImage._lockTolerance(locked, ratio))) {
+      final position = Scrollable.maybeOf(layoutContext)?.position;
+      final moving = position == null ? null : _pageMotion(position);
+      if (moving != null && moving.value && !_beyondPaintEdge(layoutContext)) {
+        if (_waitingForRest != moving) {
+          _waitingForRest?.removeListener(_applyExtent);
+          _waitingForRest = moving;
+          moving.addListener(_applyExtent);
+        }
+        return locked;
+      }
+    }
+    return ComicImage.resolveLayout(key, ratio, exact: exact);
+  }
+
+  void _applyExtent() {
+    if (_waitingForRest?.value != false) return;
+    _waitingForRest?.removeListener(_applyExtent);
+    _waitingForRest = null;
+    // A position can become idle during layout. Recheck movement on build.
+    SchedulerBinding.instance.scheduleFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _waitingForRest?.removeListener(_applyExtent);
+    super.dispose();
+  }
+}
+
+class _ComicImageState extends State<ComicImage>
+    with WidgetsBindingObserver, _StablePageExtent<ComicImage> {
   ImageStream? _imageStream;
   ImageInfo? _imageInfo;
   bool _readyNotified = false;
@@ -800,7 +887,8 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
           // once that is known; every other path is the estimate or the decode.
           final known =
               _imageInfo != null || ComicImage.knownPageSize(pageKey) != null;
-          final pinned = ComicImage.resolveLayout(
+          final pinned = _pageExtentRatio(
+            context,
             pageKey,
             height / width,
             exact: known,

@@ -168,8 +168,12 @@ class FlyoutState extends State<Flyout> {
 }
 
 class FlyoutContent extends StatelessWidget {
-  const FlyoutContent(
-      {super.key, required this.title, required this.actions, this.content});
+  const FlyoutContent({
+    super.key,
+    required this.title,
+    required this.actions,
+    this.content,
+  });
 
   final String title;
 
@@ -180,44 +184,33 @@ class FlyoutContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return IntrinsicWidth(
-      child: BlurEffect(
-        borderRadius: BorderRadius.circular(8),
-        child: Material(
-          borderRadius: BorderRadius.circular(8),
-          type: MaterialType.card,
-          color: context.colorScheme.surface.toOpacity(0.82),
-          child: Container(
-            constraints: const BoxConstraints(
-              minWidth: minFlyoutWidth,
-            ),
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border: context.brightness == ui.Brightness.dark
-                  ? Border.all(color: context.colorScheme.outlineVariant)
-                  : null,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title,
-                    style: const TextStyle(
-                        fontWeight: FontWeight.bold, fontSize: 16)),
-                if (content != null) content!,
-                const SizedBox(
-                  height: 12,
+      child: GlassSurface(
+        elevated: true,
+        child: Container(
+          constraints: const BoxConstraints(minWidth: minFlyoutWidth),
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 16,
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [const Spacer(), ...actions],
-                ),
-              ],
-            ),
+              ),
+              if (content != null) content!,
+              const SizedBox(height: 12),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [const Spacer(), ...actions],
+              ),
+            ],
           ),
-        ).paddingAll(4),
-      ),
+        ),
+      ).paddingAll(4),
     );
   }
 }

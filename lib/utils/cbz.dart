@@ -115,7 +115,6 @@ abstract class CBZ {
 
   /// Whether [name] is a comic page by extension. Case-insensitive: archives
   /// from other tools often carry `.JPG`.
-  @visibleForTesting
   static bool isImageName(String name) {
     final dot = name.lastIndexOf('.');
     if (dot < 0) return false;
@@ -407,7 +406,7 @@ abstract class CBZ {
         }
         int i = 1;
         for (var image in allImages) {
-          var src = File(image);
+          var src = File(image.replaceFirst('file://', ''));
           var width = allImages.length.toString().length;
           var dstName =
               '${i.toString().padLeft(width, '0')}.${image.split('.').last}';
@@ -437,7 +436,7 @@ abstract class CBZ {
       ).writeAsString(jsonEncode(metaData));
       await File(
         FilePath.join(cache.path, 'ComicInfo.xml'),
-      ).writeAsString(_buildComicInfoXml(metaData));
+      ).writeAsString(buildComicInfoXml(metaData));
       var cbz = File(outFilePath);
       if (cbz.existsSync()) cbz.deleteSync();
       await _compress(cache.path, cbz.path);
@@ -447,7 +446,7 @@ abstract class CBZ {
     }
   }
 
-  static String _buildComicInfoXml(ComicMetaData data) {
+  static String buildComicInfoXml(ComicMetaData data) {
     final buffer = StringBuffer();
     buffer.writeln('<?xml version="1.0" encoding="utf-8"?>');
     buffer.writeln(

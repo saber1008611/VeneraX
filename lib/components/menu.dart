@@ -24,7 +24,7 @@ Future<void> showMenuX(
   if (resolved.isEmpty) return;
   final MenuEntry? selected;
   if (App.isMobile) {
-    selected = await showModalBottomSheet<MenuEntry>(
+    selected = await showGlassBottomSheet<MenuEntry>(
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,
@@ -191,12 +191,12 @@ class _DesktopMenuState extends State<_DesktopMenu> {
     final width = math.min(360.0, MediaQuery.sizeOf(context).width - 24);
     final style = MenuStyle(
       backgroundColor: WidgetStatePropertyAll(
-        context.colorScheme.surfaceContainer,
+        Theme.of(context).popupMenuTheme.color ?? context.colorScheme.surfaceContainer,
       ),
       minimumSize: WidgetStatePropertyAll(Size(math.min(272, width), 0)),
       maximumSize: WidgetStatePropertyAll(Size(width, double.infinity)),
       shape: WidgetStatePropertyAll(
-        RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
     );
     return MenuTheme(

@@ -26,6 +26,7 @@ class RemoteRangeCache {
     load,
     CancelToken? cancelToken,
     RemoteReadContext? context,
+    bool readOnly = false,
   }) async {
     _checkCancelled(cancelToken);
     final range = _Range(key, offset, length);
@@ -33,7 +34,7 @@ class RemoteRangeCache {
       if (!cached.contains(range)) continue;
       final bytes = _ranges.remove(cached)!;
       _ranges[cached] = bytes;
-      return _slice(bytes, offset - cached.offset, length);
+      return _slice(bytes, offset - cached.offset, length, readOnly);
     }
 
     final priority = context ?? RemoteReadContext.current;
@@ -79,7 +80,7 @@ class RemoteRangeCache {
               cancelToken.whenCancel.then<Uint8List>((error) => throw error),
             ]);
       _checkCancelled(cancelToken);
-      return _slice(bytes, offset - request.range.offset, length);
+      return _slice(bytes, offset - request.range.offset, length, readOnly);
     } finally {
       request.waiters--;
       if (request.waiters == 0 && !request.finished) {
@@ -100,8 +101,18 @@ class RemoteRangeCache {
     }
   }
 
-  static Uint8List _slice(Uint8List bytes, int offset, int length) =>
-      Uint8List.fromList(Uint8List.sublistView(bytes, offset, offset + length));
+  static Uint8List _slice(
+    Uint8List bytes,
+    int offset,
+    int length,
+    bool readOnly,
+  ) {
+    final view = Uint8List.sublistView(bytes, offset, offset + length);
+    // Archive parsers consume the range without modifying it. Avoid a second
+    // multi-megabyte allocation on the UI isolate for every completed page.
+    // Other consumers retain their independent writable copies.
+    return readOnly ? view.asUnmodifiableView() : Uint8List.fromList(view);
+  }
 
   static void _checkCancelled(CancelToken? token) {
     if (token?.isCancelled == true) throw token!.cancelError!;

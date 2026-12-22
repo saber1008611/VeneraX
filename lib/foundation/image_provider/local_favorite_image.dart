@@ -33,10 +33,9 @@ class LocalFavoriteImageProvider
     var sourceKey = ComicSource.fromIntKey(intKey)?.key;
     var fileName = key.hashCode.toString();
     var file = File(FilePath.join(App.dataPath, 'favorite_cover', fileName));
-    if (await file.exists()) {
+    // Keep legacy copies readable, but store new covers only once.
+    if (await file.exists() && await file.length() > 0) {
       return await file.readAsBytes();
-    } else {
-      await file.create(recursive: true);
     }
     checkStop();
     await for (var progress in ImageDownloader.loadThumbnail(url, sourceKey)) {
@@ -46,9 +45,7 @@ class LocalFavoriteImageProvider
         expectedTotalBytes: progress.totalBytes,
       ));
       if (progress.imageBytes != null) {
-        var data = progress.imageBytes!;
-        await file.writeAsBytes(data);
-        return data;
+        return progress.imageBytes!;
       }
     }
     throw "Error: Empty response body.";

@@ -389,6 +389,11 @@ class Appdata with Init, ChangeNotifier {
           !touchedForList.contains('comicListDisplayMode')) {
         settings['comicListDisplayMode'] = 'continuous';
       }
+      if (touchedForList is List &&
+          !touchedForList.contains('readerTouchSpeed') &&
+          settings['readerTouchSpeed'] == 1.0) {
+        settings['readerTouchSpeed'] = 1.5;
+      }
       // Sharp keeps the model's full 2x output; balanced only lowers the memory
       // guard for unusually large pages. An explicit choice survives.
       final touchedForQuality = settings['touchedSettings'];
@@ -445,6 +450,8 @@ class Settings with ChangeNotifier {
     'comicGridColumns': 3, // 2-10, cards per row (mobile only)
     'color': 'system', // red, pink, purple, green, orange, blue
     'theme_mode': 'system', // light, dark, system
+    'glassStyle': 'clear',
+    'floatingBarPosition': 'right',
     'newFavoriteAddTo': 'end', // start, end
     'moveFavoriteAfterRead': 'none', // none, end, start
     'proxy': 'system', // direct, system, proxy string
@@ -591,7 +598,7 @@ class Settings with ChangeNotifier {
     'deviceId': '',
     'ignoreBadCertificate': false,
     'readerScrollSpeed': 1.0, // 0.5 - 3.0
-    'readerTouchSpeed': 1.0,
+    'readerTouchSpeed': 1.5,
     // 连续模式翻页后让目标页垂直居中（默认贴顶）。仅上下连续滑动生效。
     'readerCenterPageOnTurn': false,
     // 长条漫原图（高宽比 >= 4，仅 Android 上下连续）用整张图解码，而不是按

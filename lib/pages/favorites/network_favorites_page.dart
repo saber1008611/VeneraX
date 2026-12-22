@@ -376,6 +376,7 @@ class _FolderTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
+      type: MaterialType.transparency,
       child: InkWell(
         onTap: onTap,
         child: Padding(

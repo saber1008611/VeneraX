@@ -71,6 +71,7 @@ class _ReaderGestureDetectorState
           return;
         }
         _increaseFingers();
+        _suppressNextTapUp = false;
         if (ignoreNextTag) {
           ignoreNextTag = false;
           return;

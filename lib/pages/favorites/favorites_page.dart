@@ -273,7 +273,8 @@ class _FavoritesPageState extends State<FavoritesPage> {
         pageBuilder: (context, animation, secondary) {
           return Align(
             alignment: Alignment.centerLeft,
-            child: Material(
+            child: GlassPanel(
+              radius: const BorderRadius.horizontal(right: Radius.circular(26)),
               child: SizedBox(
                 width: min(_kLeftBarWidth, context.width - 16),
                 child: _LeftBar(

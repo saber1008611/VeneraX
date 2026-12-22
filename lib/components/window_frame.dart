@@ -1,17 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
-import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/tray.dart';
 import 'package:venera/utils/io.dart';
 import 'package:window_manager/window_manager.dart';
 
-const _kTitleBarHeight = 36.0;
+import 'glass.dart';
+import 'package:venera/utils/translations.dart';
+
+const _kTitleBarHeight = 46.0;
 
 class WindowFrameController extends InheritedWidget {
   /// Whether the window frame is hidden.
@@ -66,7 +67,8 @@ abstract final class WindowFullscreen {
     await _apply(!await windowManager.isFullScreen());
   });
 
-  static Future<void> set(bool fullscreen) => _enqueue(() => _apply(fullscreen));
+  static Future<void> set(bool fullscreen) =>
+      _enqueue(() => _apply(fullscreen));
 
   static Future<void> _enqueue(Future<void> Function() task) {
     if (!App.isDesktop) return Future.value();
@@ -78,8 +80,11 @@ abstract final class WindowFullscreen {
   static Future<void> _apply(bool fullscreen) async {
     if (await windowManager.isFullScreen() != fullscreen) {
       await windowManager.hide();
-      await windowManager.setFullScreen(fullscreen);
-      await windowManager.show();
+      try {
+        await windowManager.setFullScreen(fullscreen);
+      } finally {
+        await windowManager.show();
+      }
     }
     // The title bar is drawn by the app; fullscreen hides it.
     final context = App.rootNavigatorKey.currentContext;
@@ -91,7 +96,7 @@ abstract final class WindowFullscreen {
 
 class _WindowFrameState extends State<WindowFrame> {
   bool isWindowFrameHidden = false;
-  bool useDarkTheme = false;
+  bool _closing = false;
   var closeListeners = <WindowCloseListener>[];
 
   /// Sets the visibility of the window frame.
@@ -113,6 +118,10 @@ class _WindowFrameState extends State<WindowFrame> {
   }
 
   void _onClose() {
+    if (_closing) return;
+    _closing = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _closing = false);
+    WidgetsBinding.instance.ensureVisualUpdate();
     // LIFO: later-registered listeners sit on top of the UI stack (e.g. the
     // reader) and must get the first chance to veto by popping their route.
     // Early-registered app-level listeners (e.g. DataSync's settle-on-exit)
@@ -152,59 +161,44 @@ class _WindowFrameState extends State<WindowFrame> {
             left: 0,
             right: 0,
             child: Material(
-              color: Colors.transparent,
-              child: Theme(
-                data: Theme.of(context).copyWith(
-                  brightness: useDarkTheme ? Brightness.dark : null,
-                ),
-                child: Builder(builder: (context) {
-                  return SizedBox(
-                    height: _kTitleBarHeight,
-                    child: Row(
-                      children: [
-                        if (App.isMacOS)
-                          const DragToMoveArea(
-                            child: SizedBox(
-                              height: double.infinity,
-                              width: 16,
+              color: workspaceColor(context),
+              child: SizedBox(
+                height: _kTitleBarHeight,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: SizedBox.expand(
+                        child: DragToMoveArea(
+                          child: Padding(
+                            padding: EdgeInsets.only(
+                              left: App.isMacOS ? 84 : 17,
                             ),
-                          ).paddingRight(52)
-                        else
-                          const SizedBox(width: 12),
-                        Expanded(
-                          child: DragToMoveArea(
-                            child: Text(
-                              'VeneraX',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: (useDarkTheme ||
-                                        context.brightness == Brightness.dark)
-                                    ? Colors.white
-                                    : Colors.black,
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                'VeneraX',
+                                style: Theme.of(context).textTheme.titleSmall,
                               ),
-                            )
-                                .toAlign(Alignment.centerLeft)
-                                .paddingLeft(4 + (App.isMacOS ? 25 : 0)),
+                            ),
                           ),
                         ),
-                        if (kDebugMode)
-                          const TextButton(
-                            onPressed: debug,
-                            child: Text('Debug'),
-                          ),
-                        if (!App.isMacOS)
-                          _WindowButtons(
-                            onClose: _onClose,
-                          )
-                      ],
+                      ),
                     ),
-                  );
-                }),
+                    if (!App.isMacOS)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: _WindowButtons(onClose: _onClose),
+                      ),
+                  ],
+                ),
               ),
             ),
-          )
+          ),
       ],
     );
+    if (App.isWindows) {
+      body = WorkspaceFrame(enabled: !isWindowFrameHidden, child: body);
+    }
 
     if (App.isLinux) {
       body = VirtualWindowFrame(child: body);
@@ -236,7 +230,7 @@ class _WindowButtonsState extends State<_WindowButtons> with WindowListener {
   void initState() {
     windowManager.addListener(this);
     windowManager.isMaximized().then((value) {
-      if (value) {
+      if (mounted && value) {
         setState(() {
           isMaximized = true;
         });
@@ -269,228 +263,62 @@ class _WindowButtonsState extends State<_WindowButtons> with WindowListener {
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final color = dark ? Colors.white : Colors.black;
-    final hoverColor = dark ? Colors.white30 : Colors.black12;
-
-    return SizedBox(
-      width: 138,
-      height: _kTitleBarHeight,
-      child: Row(
-        children: [
-          WindowButton(
-            icon: MinimizeIcon(color: color),
-            hoverColor: hoverColor,
-            onPressed: () async {
-              bool isMinimized = await windowManager.isMinimized();
-              if (isMinimized) {
-                windowManager.restore();
-              } else {
-                windowManager.minimize();
-              }
-            },
+    final colors = Theme.of(context).colorScheme;
+    Widget button(
+      String label,
+      IconData icon,
+      VoidCallback run, {
+      bool close = false,
+    }) {
+      return IconButton(
+        // The title bar sits above the Navigator and has no tooltip Overlay.
+        icon: Icon(icon, semanticLabel: label.tl, size: close ? 18 : 16),
+        style: ButtonStyle(
+          minimumSize: const WidgetStatePropertyAll(Size(40, 32)),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+          foregroundColor: WidgetStateProperty.resolveWith(
+            (states) => close && states.contains(WidgetState.hovered)
+                ? Colors.white
+                : colors.onSurface,
           ),
-          if (isMaximized)
-            WindowButton(
-              icon: RestoreIcon(
-                color: color,
+          overlayColor: WidgetStateProperty.resolveWith(
+            (states) => close && states.contains(WidgetState.hovered)
+                ? const Color(0xffe44748)
+                : null,
+          ),
+        ),
+        onPressed: run,
+      );
+    }
+
+    return ToolbarCapsule(
+      key: const ValueKey('window-controls'),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            button('Minimize', Icons.remove_rounded, windowManager.minimize),
+            if (isMaximized)
+              button(
+                'Restore window',
+                Icons.filter_none_rounded,
+                windowManager.unmaximize,
+              )
+            else
+              button(
+                'Maximize',
+                Icons.crop_square_rounded,
+                windowManager.maximize,
               ),
-              hoverColor: hoverColor,
-              onPressed: () {
-                windowManager.unmaximize();
-              },
-            )
-          else
-            WindowButton(
-              icon: MaximizeIcon(
-                color: color,
-              ),
-              hoverColor: hoverColor,
-              onPressed: () {
-                windowManager.maximize();
-              },
-            ),
-          WindowButton(
-            icon: CloseIcon(
-              color: color,
-            ),
-            hoverIcon: CloseIcon(
-              color: !dark ? Colors.white : Colors.black,
-            ),
-            hoverColor: Colors.red,
-            onPressed: widget.onClose,
-          )
-        ],
-      ),
-    );
-  }
-}
-
-class WindowButton extends StatefulWidget {
-  const WindowButton(
-      {required this.icon,
-      required this.onPressed,
-      required this.hoverColor,
-      this.hoverIcon,
-      super.key});
-
-  final Widget icon;
-
-  final void Function() onPressed;
-
-  final Color hoverColor;
-
-  final Widget? hoverIcon;
-
-  @override
-  State<WindowButton> createState() => _WindowButtonState();
-}
-
-class _WindowButtonState extends State<WindowButton> {
-  bool isHovering = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      onEnter: (event) => setState(() {
-        isHovering = true;
-      }),
-      onExit: (event) => setState(() {
-        isHovering = false;
-      }),
-      child: GestureDetector(
-        onTap: widget.onPressed,
-        child: Container(
-          width: 46,
-          height: double.infinity,
-          decoration:
-              BoxDecoration(color: isHovering ? widget.hoverColor : null),
-          child: isHovering ? widget.hoverIcon ?? widget.icon : widget.icon,
+            button('Close', Icons.close_rounded, widget.onClose, close: true),
+          ],
         ),
       ),
     );
   }
 }
-
-/// Close
-class CloseIcon extends StatelessWidget {
-  final Color color;
-
-  const CloseIcon({super.key, required this.color});
-
-  @override
-  Widget build(BuildContext context) => _AlignedPaint(_ClosePainter(color));
-}
-
-class _ClosePainter extends _IconPainter {
-  _ClosePainter(super.color);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    Paint p = getPaint(color, true);
-    canvas.drawLine(const Offset(0, 0), Offset(size.width, size.height), p);
-    canvas.drawLine(Offset(0, size.height), Offset(size.width, 0), p);
-  }
-}
-
-/// Maximize
-class MaximizeIcon extends StatelessWidget {
-  final Color color;
-
-  const MaximizeIcon({super.key, required this.color});
-
-  @override
-  Widget build(BuildContext context) => _AlignedPaint(_MaximizePainter(color));
-}
-
-class _MaximizePainter extends _IconPainter {
-  _MaximizePainter(super.color);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    Paint p = getPaint(color);
-    canvas.drawRect(Rect.fromLTRB(0, 0, size.width - 1, size.height - 1), p);
-  }
-}
-
-/// Restore
-class RestoreIcon extends StatelessWidget {
-  final Color color;
-
-  const RestoreIcon({
-    super.key,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) => _AlignedPaint(_RestorePainter(color));
-}
-
-class _RestorePainter extends _IconPainter {
-  _RestorePainter(super.color);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    Paint p = getPaint(color);
-    canvas.drawRect(Rect.fromLTRB(0, 2, size.width - 2, size.height), p);
-    canvas.drawLine(const Offset(2, 2), const Offset(2, 0), p);
-    canvas.drawLine(const Offset(2, 0), Offset(size.width, 0), p);
-    canvas.drawLine(
-        Offset(size.width, 0), Offset(size.width, size.height - 2), p);
-    canvas.drawLine(Offset(size.width, size.height - 2),
-        Offset(size.width - 2, size.height - 2), p);
-  }
-}
-
-/// Minimize
-class MinimizeIcon extends StatelessWidget {
-  final Color color;
-
-  const MinimizeIcon({super.key, required this.color});
-
-  @override
-  Widget build(BuildContext context) => _AlignedPaint(_MinimizePainter(color));
-}
-
-class _MinimizePainter extends _IconPainter {
-  _MinimizePainter(super.color);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    Paint p = getPaint(color);
-    canvas.drawLine(
-        Offset(0, size.height / 2), Offset(size.width, size.height / 2), p);
-  }
-}
-
-/// Helpers
-abstract class _IconPainter extends CustomPainter {
-  _IconPainter(this.color);
-
-  final Color color;
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
-class _AlignedPaint extends StatelessWidget {
-  const _AlignedPaint(this.painter);
-
-  final CustomPainter painter;
-
-  @override
-  Widget build(BuildContext context) {
-    return Align(
-        alignment: Alignment.center,
-        child: CustomPaint(size: const Size(10, 10), painter: painter));
-  }
-}
-
-Paint getPaint(Color color, [bool isAntiAlias = false]) => Paint()
-  ..color = color
-  ..style = PaintingStyle.stroke
-  ..isAntiAlias = isAntiAlias
-  ..strokeWidth = 1;
 
 class WindowPlacement {
   final Rect rect;
@@ -522,7 +350,7 @@ class WindowPlacement {
         'height': rect.height,
         'x': rect.topLeft.dx,
         'y': rect.topLeft.dy,
-        'isMaximized': isMaximized
+        'isMaximized': isMaximized,
       }),
     );
   }
@@ -534,8 +362,12 @@ class WindowPlacement {
         return defaultPlacement;
       }
       var json = jsonDecode(await file.readAsString());
-      var rect =
-          Rect.fromLTWH(json['x'], json['y'], json['width'], json['height']);
+      var rect = Rect.fromLTWH(
+        json['x'],
+        json['y'],
+        json['width'],
+        json['height'],
+      );
       return WindowPlacement(rect, json['isMaximized']);
     } catch (e) {
       return defaultPlacement;
@@ -555,8 +387,10 @@ class WindowPlacement {
     return WindowPlacement(rect, isMaximized);
   }
 
-  static const defaultPlacement =
-      WindowPlacement(Rect.fromLTWH(10, 10, 900, 600), false);
+  static const defaultPlacement = WindowPlacement(
+    Rect.fromLTWH(10, 10, 900, 600),
+    false,
+  );
 
   static WindowPlacement cache = defaultPlacement;
 
@@ -579,10 +413,7 @@ class WindowPlacement {
 }
 
 class VirtualWindowFrame extends StatefulWidget {
-  const VirtualWindowFrame({
-    super.key,
-    required this.child,
-  });
+  const VirtualWindowFrame({super.key, required this.child});
 
   /// The [child] contained by the VirtualWindowFrame.
   final Widget child;
@@ -618,7 +449,7 @@ class _VirtualWindowFrameState extends State<VirtualWindowFrame>
           BoxShadow(
             color: Colors.black.toOpacity(_isFocused ? 0.4 : 0.2),
             blurRadius: 4,
-          )
+          ),
         ],
       ),
       clipBehavior: Clip.antiAlias,
@@ -683,12 +514,6 @@ class _VirtualWindowFrameState extends State<VirtualWindowFrame>
 // ignore: non_constant_identifier_names
 TransitionBuilder VirtualWindowFrameInit() {
   return (_, Widget? child) {
-    return VirtualWindowFrame(
-      child: child!,
-    );
+    return VirtualWindowFrame(child: child!);
   };
-}
-
-void debug() {
-  ComicSourceManager().reload();
 }

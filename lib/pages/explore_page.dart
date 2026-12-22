@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
@@ -204,10 +205,10 @@ class _ExplorePageState extends State<ExplorePage>
             isLabelVisible: summary.isNotEmpty,
             smallSize: 8,
             backgroundColor: colorScheme.error,
-            child: Material(
-              color: colorScheme.surfaceContainerHigh.toOpacity(0.9),
-              shape: const CircleBorder(),
-              clipBehavior: Clip.antiAlias,
+            child: GlassSurface(
+              elevated: true,
+              floating: true,
+              radius: BorderRadius.circular(28),
               child: InkWell(
                 onTap: () => state.showFilterPanel(),
                 child: SizedBox(
@@ -297,6 +298,7 @@ class _ExplorePageState extends State<ExplorePage>
   }
 
   Widget buildBody(String i) => Material(
+    type: MaterialType.transparency,
     child: _SingleExplorePage(
       i,
       key: _keyOf(i),
@@ -335,6 +337,7 @@ class _ExplorePageState extends State<ExplorePage>
 
     final selectorItems = pages.map(buildSelectorItem).toList();
     Widget tabBar = Material(
+      color: GlassStyle.of(context).tint(context.colorScheme),
       child: AppTabBar(
         key: PageStorageKey(pages.toString()),
         tabs: pages.map(buildTab).toList(),
@@ -397,6 +400,7 @@ class SingleExplorePageView extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: Text(_label())),
       body: Material(
+        type: MaterialType.transparency,
         child: _SingleExplorePage(title, key: PageStorageKey(title)),
       ),
     );
@@ -432,7 +436,12 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
 
   bool _wantKeepAlive = true;
 
-  var scrollController = ScrollController();
+  late final scrollController = ReaderScrollController(
+    devicePixelRatio: () => View.of(context).devicePixelRatio,
+    refreshRate: () => View.of(context).display.refreshRate,
+    enabled: () => true,
+    redistribute: () => true,
+  );
 
   VoidCallback? refreshHandler;
 
@@ -523,7 +532,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final content = _buildContent();
+    final content = ScrollConfiguration(behavior: readerScrollBehavior, child: _buildContent());
     // The page chip lives on the same row as the shell's floating bar, parked
     // just left of it. It is stacked here (not inside ComicList) so every list
     // variant — plain, multi-part and mixed — gets one.
@@ -532,11 +541,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
     return Stack(
       children: [
         Positioned.fill(child: content),
-        Positioned(
-          right: NaviPane.floatingBarInset(context),
-          bottom: NaviPane.floatingBarBottom(context, 40),
-          child: ComicPageChip(pagination: pagination),
-        ),
+        NaviPane.pageChip(context, ComicPageChip(pagination: pagination)),
       ],
     );
   }
@@ -615,8 +620,9 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       return;
     }
     final temp = List<String>.from(_filterValues);
-    final applied = await showModalBottomSheet<bool>(
+    final applied = await showGlassBottomSheet<bool>(
       context: context,
+      useRootNavigator: true,
       builder: (context) {
         return StatefulBuilder(
           builder: (context, setSheetState) {
@@ -774,9 +780,9 @@ class _MixedExplorePageState
     for (var part in data) {
       if (part is ExplorePagePart) {
         if (cache.isNotEmpty) {
-          yield SliverGridComics(comics: (cache));
+          yield SliverGridComics(comics: cache);
           yield const SliverToBoxAdapter(child: Divider());
-          cache.clear();
+          cache = [];
         }
         yield* _buildExplorePagePart(context, part, widget.sourceKey);
         yield const SliverToBoxAdapter(child: Divider());
@@ -785,7 +791,7 @@ class _MixedExplorePageState
       }
     }
     if (cache.isNotEmpty) {
-      yield SliverGridComics(comics: (cache));
+      yield SliverGridComics(comics: cache);
     }
   }
 
@@ -951,18 +957,26 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
     widget.refreshHandlerCallback(refresh);
   }
 
-  void load() async {
-    var res = await data.loadMultiPart!();
-    loading = false;
-    if (mounted) {
-      setState(() {
-        if (res.error) {
-          message = res.errorMessage;
-        } else {
-          parts = res.data;
-        }
-      });
-      storeState();
+  bool _fetching = false;
+  Future<void> load() async {
+    if (_fetching) return;
+    _fetching = true;
+    try {
+      final res = await Future.sync(() => data.loadMultiPart!());
+      if (!mounted) return;
+      message = res.errorMessage;
+      if (res.success) {
+        parts = res.data;
+        if (parts!.isEmpty) message = 'No comics'.tl;
+      }
+    } catch (error) {
+      message = error.toString();
+    } finally {
+      _fetching = false;
+      if (mounted) {
+        setState(() => loading = false);
+        storeState();
+      }
     }
   }
 

@@ -593,8 +593,10 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
         var size = renderBox.size;
         var rect = offset & size;
         final selection = App.isMobile
-            ? showModalBottomSheet<String>(
+            ? showGlassBottomSheet<String>(
                 context: context,
+                // The shell bar paints above the settings pane's navigator.
+                useRootNavigator: true,
                 useSafeArea: true,
                 showDragHandle: true,
                 isScrollControlled: true,
@@ -635,10 +637,9 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
                 ),
               )
             : showMenu<String>(
+                useRootNavigator: true,
                 elevation: 3,
-                color: context.brightness == Brightness.light
-                    ? const Color(0xFFF6F6F6)
-                    : const Color(0xFF1E1E1E),
+                color: Theme.of(context).popupMenuTheme.color,
                 context: context,
                 position: RelativeRect.fromRect(
                   rect,

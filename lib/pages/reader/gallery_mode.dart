@@ -735,7 +735,7 @@ class _GalleryModeState extends State<_GalleryMode>
 
   Widget _buildChapterCommentsPage() {
     var source = ComicSource.find(reader.type.sourceKey);
-    var chapters = reader.widget.chapters;
+    var chapters = reader.book.chapters;
     if (source == null || chapters == null) return const SizedBox();
     var chapterIndex = reader.chapter - 1;
     final gestures = context.readerScaffold._gestureDetectorState;
@@ -743,7 +743,7 @@ class _GalleryModeState extends State<_GalleryMode>
       comicId: reader.cid,
       epId: chapters.ids.elementAt(chapterIndex),
       source: source,
-      comicTitle: reader.widget.name,
+      comicTitle: reader.book.name,
       chapterTitle: chapters.titles.elementAt(chapterIndex),
       onPageTap: gestures?.onChapterCommentsTap,
     );
@@ -903,7 +903,10 @@ class _GalleryModeState extends State<_GalleryMode>
               controller.jumpToPage(1);
             }
           } else if (i == totalPages + 1) {
-            if (reader.isLastChapterOfGroup || !reader.toNextChapter()) {
+            if (reader._canContinueCloud) {
+              controller.jumpToPage(totalPages);
+              reader._advanceCloud();
+            } else if (reader.isLastChapterOfGroup || !reader.toNextChapter()) {
               controller.jumpToPage(totalPages);
             }
           } else {
@@ -1025,7 +1028,7 @@ class _GalleryModeState extends State<_GalleryMode>
     if (_isDecoded(sharp)) {
       _rawProviders[imageKey] = sharp;
       return RepaintBoundary(
-        child: _PageLayers(
+        child: ReaderPageLayers(
           page: page,
           base: bitmap(sharp),
           sharpKind: null,
@@ -1042,10 +1045,10 @@ class _GalleryModeState extends State<_GalleryMode>
     final cachedBase = _rawProviders[imageKey];
     final base = cachedBase ?? _previewProvider(page - 1);
     return RepaintBoundary(
-      child: _PageLayers(
+      child: ReaderPageLayers(
         page: page,
         base: bitmap(base, track: false, preview: cachedBase == null),
-        sharpKind: _SharpLayerKind.bitmap,
+        sharpKind: ReaderSharpLayerKind.bitmap,
         initiallyReady: false,
         sharpIdentity: sharp,
         sharpBuilder: (onReady) => bitmap(
@@ -1404,6 +1407,7 @@ class _GalleryModeState extends State<_GalleryMode>
       }
     }
     if (provider == null) return null;
+    if(provider.imageKey.startsWith(DownloadCbz.prefix)) return DownloadCbz.read(provider.imageKey);
     if (provider.imageKey.startsWith("file://")) {
       return await File(provider.imageKey.substring(7)).readAsBytes();
     } else {

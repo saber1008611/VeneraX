@@ -5,18 +5,56 @@ part of 'components.dart';
 /// a route is pushed over the main view (reader etc). Search and settings
 /// are pane pages too, so the bar never needs to survive over a route.
 const _kFloatingBarHeight = 55.0;
-const _kFloatingBarIconSize = 35.0;
+const _kFloatingBarIconSize = 28.0;
+const _barWidthPerItem = 53.0;
+const _barHeight = _kFloatingBarHeight + 4;
+const _barMargin = 16.0;
+const _actionGap = 8.0;
+const _actionSize = 55.0;
+
+class _BarGeometry extends InheritedWidget {
+  const _BarGeometry({
+    required this.width,
+    required this.position,
+    required this.action,
+    required this.chip,
+    required this.safeBottom,
+    required super.child,
+  });
+  final double? width;
+  final String position;
+  final bool action, chip;
+  final double safeBottom;
+
+  bool stackChip(BuildContext context) =>
+      width != null &&
+      MediaQuery.sizeOf(context).width -
+              MediaQuery.paddingOf(context).horizontal <
+          width! +
+              2 * _barMargin +
+              (position == 'center' ? 2 : 1) * (_actionGap + 116);
+
+  @override
+  bool updateShouldNotify(_BarGeometry oldWidget) =>
+      width != oldWidget.width ||
+      position != oldWidget.position ||
+      action != oldWidget.action ||
+      safeBottom != oldWidget.safeBottom ||
+      chip != oldWidget.chip;
+}
 
 class PaneItemEntry {
   const PaneItemEntry({
     required this.label,
     required this.icon,
     required this.activeIcon,
+    this.hasPageChip = false,
   });
 
   final String label;
   final IconData icon;
   final IconData activeIcon;
+  final bool hasPageChip;
 }
 
 class NaviPane extends StatefulWidget {
@@ -48,22 +86,73 @@ class NaviPane extends StatefulWidget {
     return context.findAncestorStateOfType<NaviPaneState>();
   }
 
-  /// Right inset a page-level control (the page chip) should use so it sits
+  static _BarGeometry? _geometry(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_BarGeometry>();
+
+  /// Use as scrollable tail padding, never as a fixed viewport reduction.
+  static double scrollBottom(BuildContext context) {
+    final bar = _geometry(context);
+    final safe = MediaQuery.paddingOf(context).bottom;
+    if (bar?.width == null || GlassPanel.inside(context)) return safe;
+    final extra = bar!.action
+        ? _actionSize + _actionGap
+        : bar.chip && bar.stackChip(context)
+        ? 40 + _actionGap
+        : 0.0;
+    return math.max(safe, bar.safeBottom) +
+        _barMargin +
+        _barHeight +
+        extra +
+        12;
+  }
+
+  static Widget pageChip(BuildContext context, Widget child) {
+    final left = _geometry(context)?.position == 'left';
+    final inset = floatingBarInset(context);
+    return Positioned(
+      left: left ? inset : null,
+      right: left ? null : inset,
+      bottom: floatingBarBottom(context, 40),
+      child: child,
+    );
+  }
+
+  /// Inset a page-level control (the page chip) should use so it sits
   /// right next to the floating bar instead of the screen edge. Falls back to
   /// the plain margin when the shell bar is not shown.
   static double floatingBarInset(BuildContext context) {
-    final barWidth = maybeOf(context)?.floatingBarWidth;
-    if (barWidth == null) return 16;
-    return math.max(16, MediaQuery.paddingOf(context).right) + barWidth + 8;
+    final bar = _geometry(context);
+    final padding = MediaQuery.paddingOf(context);
+    final left = math.max(_barMargin, padding.left);
+    final edge = math.max(_barMargin, padding.right);
+    if (bar?.width == null) return edge;
+    final right = switch (bar!.position) {
+      'left' => left,
+      'center' =>
+        edge +
+            math.max(
+              0.0,
+              (MediaQuery.sizeOf(context).width - left - edge - bar.width!) / 2,
+            ),
+      _ => edge,
+    };
+    if (bar.stackChip(context)) {
+      return right + (bar.action ? _actionSize + _actionGap : 0);
+    }
+    return right + bar.width! + _actionGap;
   }
 
   /// Bottom inset for a page-level control of [height] so it is vertically
   /// centered on the floating bar.
   static double floatingBarBottom(BuildContext context, double height) {
     final padding = MediaQuery.paddingOf(context).bottom;
-    final barWidth = maybeOf(context)?.floatingBarWidth;
-    if (barWidth == null) return 16 + padding;
-    return 16 + padding + (_kFloatingBarHeight - height) / 2;
+    final bar = _geometry(context);
+    if (bar?.width == null) return _barMargin + padding;
+    return _barMargin +
+        bar!.safeBottom +
+        (bar.stackChip(context)
+            ? _barHeight + _actionGap
+            : (_barHeight - height) / 2);
   }
 
   @override
@@ -199,7 +288,7 @@ class NaviPaneState extends State<NaviPane>
     // The bar can be visible over a pushed page (category list). A pane tap has
     // to return to the shell first: otherwise the pane switches underneath an
     // opaque route and the tap looks like it did nothing.
-    if (_navigatorStackLength > 1) {
+    if (widget.navigatorKey.currentState?.canPop() == true) {
       widget.navigatorKey.currentState?.popUntil((route) => route.isFirst);
     }
     if (index == _currentPage) {
@@ -219,8 +308,9 @@ class NaviPaneState extends State<NaviPane>
   /// Finds the pane whose label is [label], for jumping between panes.
   /// Returns null when no such pane exists.
   int? indexOfPane(String label) {
-    final index =
-        widget.paneItems.indexWhere((element) => element.label == label);
+    final index = widget.paneItems.indexWhere(
+      (element) => element.label == label,
+    );
     return index == -1 ? null : index;
   }
 
@@ -238,6 +328,7 @@ class NaviPaneState extends State<NaviPane>
 
   @override
   void initState() {
+    widget.observer.addListener(_routesChanged);
     _currentPage = widget.initialPage;
     controller = AnimationController(
       vsync: this,
@@ -246,8 +337,29 @@ class NaviPaneState extends State<NaviPane>
     super.initState();
   }
 
+  bool _routeRebuildPending=false;
+  void _routesChanged(){
+    if(_routeRebuildPending) return;
+    _routeRebuildPending=true;
+    WidgetsBinding.instance.addPostFrameCallback((_){
+      _routeRebuildPending=false;
+      if(mounted) setState((){});
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  @override
+  void didUpdateWidget(NaviPane oldWidget){
+    super.didUpdateWidget(oldWidget);
+    if(oldWidget.observer!=widget.observer){
+      oldWidget.observer.removeListener(_routesChanged);
+      widget.observer.addListener(_routesChanged);
+    }
+  }
+
   @override
   void dispose() {
+    widget.observer.removeListener(_routesChanged);
     controller.dispose();
     super.dispose();
   }
@@ -259,10 +371,9 @@ class NaviPaneState extends State<NaviPane>
   late double sideInsets = 0;
 
   bool get canPop =>
-      _navigatorStackLength > 1 ||
-      (!App.isDesktop && _currentPage != 0);
+      _navigatorStackLength > 1 || (!App.isDesktop && _currentPage != 0);
 
-  var _navigatorStackLength = 1;
+  int get _navigatorStackLength => widget.observer.routes.length;
 
   /// The bar belongs to the main view: it hides while a route is stacked
   /// above (reader, comic page, ...), except for the few list pages pushed with
@@ -280,8 +391,9 @@ class NaviPaneState extends State<NaviPane>
 
   /// Width of the floating bar, or null while the bar is hidden. Pages use it
   /// to park their page chip right next to the bar.
-  double? get floatingBarWidth =>
-      _shouldShowFloatingBar ? widget.paneItems.length * 53.0 + 4 : null;
+  double? get floatingBarWidth => _shouldShowFloatingBar
+      ? widget.paneItems.length * _barWidthPerItem + 4
+      : null;
 
   /// Lets the active pane consume the system back gesture before the shell
   /// decides to switch panes or leave the app. Home's edit mode registers
@@ -302,7 +414,7 @@ class NaviPaneState extends State<NaviPane>
         onPopInvokedWithResult: (didPop, result) {
           if (didPop) return;
           if (_navigatorStackLength > 1) {
-            widget.navigatorKey.currentState?.pop();
+            widget.navigatorKey.currentState?.maybePop();
           } else if (!App.isDesktop && _currentPage != 0) {
             // Reuse the pane switch: it also rebuilds the route content, so
             // the bar and the page change together. Setting the index alone
@@ -319,17 +431,7 @@ class NaviPaneState extends State<NaviPane>
             }
           }
         },
-        child: NotificationListener<NavigationNotification>(
-          onNotification: (notification) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted) return;
-              setState(() {
-                _navigatorStackLength = widget.observer.routes.length;
-              });
-            });
-            return false;
-          },
-          child: Navigator(
+        child: Navigator(
             key: widget.navigatorKey,
             observers: [widget.observer],
             onGenerateRoute: (settings) {
@@ -340,7 +442,6 @@ class NaviPaneState extends State<NaviPane>
               );
             },
           ),
-        ),
       ),
     );
   }
@@ -363,33 +464,27 @@ class NaviPaneState extends State<NaviPane>
     return Tooltip(
       message: tooltip,
       child: _PressableItem(
-        width: _kFloatingBarIconSize + 18,
+        width: _barWidthPerItem,
         height: _kFloatingBarHeight,
         onTap: onTap,
         builder: (context, pressed) {
           final highlighted = active || pressed;
           return AnimatedContainer(
             duration: const Duration(milliseconds: 180),
-            width: _kFloatingBarIconSize + 18,
-            height: _kFloatingBarIconSize + 14,
+            width: _barWidthPerItem - 4,
+            height: 47,
             decoration: BoxDecoration(
               color: active
-                  ? colorScheme.secondaryContainer
+                  ? colorScheme.primary.withValues(alpha: .16)
                   : pressed
                   ? colorScheme.secondaryContainer.toOpacity(0.45)
                   : Colors.transparent,
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(24),
             ),
             child: Icon(
               icon,
               size: _kFloatingBarIconSize,
-              // `secondary` is a muted tone; thin outlined glyphs (search,
-              // settings) become near-invisible on it. onSurfaceVariant is
-              // dark enough to read at rest while staying below the active
-              // color in emphasis.
-              color: highlighted
-                  ? colorScheme.onSecondaryContainer
-                  : colorScheme.onSurfaceVariant,
+              color: highlighted ? colorScheme.primary : colorScheme.onSurface,
             ),
           );
         },
@@ -410,15 +505,13 @@ class NaviPaneState extends State<NaviPane>
         ),
       );
     }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-      decoration: BoxDecoration(
-        color: context.colorScheme.surfaceContainerHigh.toOpacity(0.9),
-        borderRadius: BorderRadius.circular(_kFloatingBarHeight / 2),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: items,
+    return GlassSurface(
+      radius: BorderRadius.circular(_barHeight / 2),
+      elevated: true,
+      floating: true,
+      child: Padding(
+        padding: const EdgeInsets.all(2),
+        child: Row(mainAxisSize: MainAxisSize.min, children: items),
       ),
     );
   }
@@ -436,7 +529,9 @@ class NaviPaneState extends State<NaviPane>
     rowChildren.add(buildFloatingBar());
     return Column(
       mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
+      crossAxisAlignment: appdata.settings['floatingBarPosition'] == 'left'
+          ? CrossAxisAlignment.start
+          : CrossAxisAlignment.end,
       children: [
         if (floatingTrailing != null) ...[
           floatingTrailing!,
@@ -453,20 +548,38 @@ class NaviPaneState extends State<NaviPane>
 
   @override
   Widget build(BuildContext context) {
+    final position =
+        appdata.settings['floatingBarPosition'] as String? ?? 'right';
+    final alignment = switch (position) {
+      'left' => Alignment.bottomLeft,
+      'center' => Alignment.bottomCenter,
+      _ => Alignment.bottomRight,
+    };
     Widget content = Stack(
       children: [
         Positioned.fill(
-          child: buildMainView(),
+          child: _BarGeometry(
+            position: position,
+            width: floatingBarWidth,
+            action: floatingTrailing != null,
+            chip:
+                _topRouteKeepsShellBar ||
+                widget.paneItems.elementAtOrNull(_currentPage)?.hasPageChip ==
+                    true,
+            safeBottom: context.padding.bottom,
+            child: buildMainView(),
+          ),
         ),
         // The bar belongs to the main view and hides while a route is stacked
         // above (reader, comic page, ...). Search and settings are pane pages,
         // so the bar never needs to survive over a pushed route.
         // Structure: refresh/secondary action buttons on top, nav bar below.
         Positioned(
-          right: math.max(16, context.padding.right),
-          bottom: 16 + context.padding.bottom,
+          left: math.max(_barMargin, context.padding.left),
+          right: math.max(_barMargin, context.padding.right),
+          bottom: _barMargin + context.padding.bottom,
           child: Align(
-            alignment: Alignment.bottomRight,
+            alignment: alignment,
             child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 150),
               transitionBuilder: (widget, animation) {
@@ -490,6 +603,7 @@ class NaviPaneState extends State<NaviPane>
         ),
       ],
     );
+    content = GlassMotion(child: content);
     if (App.isIOS) {
       return PhysicalModel(
         color: context.colorScheme.surface,
@@ -546,9 +660,7 @@ class _PressableItemState extends State<_PressableItem> {
         child: SizedBox(
           width: widget.width,
           height: widget.height,
-          child: Center(
-            child: widget.builder(context, _pressed),
-          ),
+          child: Center(child: widget.builder(context, _pressed)),
         ),
       ),
     );
@@ -573,7 +685,7 @@ class NaviObserver extends NavigatorObserver implements Listenable {
 
   @override
   void didPop(Route route, Route? previousRoute) {
-    routes.removeLast();
+    routes.remove(route);
     notifyListeners();
   }
 
@@ -591,10 +703,13 @@ class NaviObserver extends NavigatorObserver implements Listenable {
 
   @override
   void didReplace({Route? newRoute, Route? oldRoute}) {
-    routes.remove(oldRoute);
+    final ordered = routes.toList();
+    final index = ordered.indexWhere((entry) => identical(entry, oldRoute));
+    if (index >= 0) ordered.removeAt(index);
     if (newRoute != null) {
-      routes.add(newRoute);
+      ordered.insert(index < 0 ? ordered.length : index, newRoute);
     }
+    routes = Queue.of(ordered);
     notifyListeners();
   }
 
@@ -650,16 +765,22 @@ class _NaviMainViewState extends State<_NaviMainView> {
   Widget build(BuildContext context) {
     var state = widget.state;
     final media = MediaQuery.of(context);
-    final avoidGestures = App.isIOS ||
+    final avoidGestures =
+        App.isIOS ||
         (App.isAndroid && media.orientation == Orientation.landscape);
     final padding = media.padding;
     return SizedBox.expand(
       child: MediaQuery(
         data: avoidGestures
-            ? media.copyWith(padding: padding.copyWith(
-                left: math.max(padding.left, media.systemGestureInsets.left),
-                right: math.max(padding.right, media.systemGestureInsets.right),
-              ))
+            ? media.copyWith(
+                padding: padding.copyWith(
+                  left: math.max(padding.left, media.systemGestureInsets.left),
+                  right: math.max(
+                    padding.right,
+                    media.systemGestureInsets.right,
+                  ),
+                ),
+              )
             : media,
         child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 250),

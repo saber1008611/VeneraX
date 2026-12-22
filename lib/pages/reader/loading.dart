@@ -12,6 +12,8 @@ class ReaderWithLoading extends StatefulWidget {
     super.key,
     required this.id,
     required this.sourceKey,
+    this.detailsIfMultiple = false,
+    this.listCover,
     this.initialEp,
     this.initialPage,
   });
@@ -20,6 +22,8 @@ class ReaderWithLoading extends StatefulWidget {
 
   final String sourceKey;
 
+  final bool detailsIfMultiple;
+  final String? listCover;
   final int? initialEp;
 
   final int? initialPage;
@@ -30,20 +34,36 @@ class ReaderWithLoading extends StatefulWidget {
 
 class _ReaderWithLoadingState
     extends LoadingState<ReaderWithLoading, ReaderProps> {
+  ComicDetails? _details;
+
   final ComicStateRepository _comicStateRepository =
       const ComicStateRepository();
 
   @override
   Widget buildContent(BuildContext context, ReaderProps data) {
+    final details = _details;
+    if (details != null && widget.detailsIfMultiple &&
+        (details.chapters?.length ?? 1) != 1) {
+      return GlassBackground(
+        child: ComicPage(
+          id: widget.id,
+          sourceKey: widget.sourceKey,
+          cover: widget.listCover ?? details.cover,
+          title: details.title,
+          initialDetails: details,
+        ),
+      );
+    }
+    final single = widget.detailsIfMultiple && details != null;
     return Reader(
       type: data.type,
       cid: data.cid,
       name: data.name,
       chapters: data.chapters,
       history: data.history,
-      initialChapter: widget.initialEp ?? data.history.ep,
+      initialChapter: single ? 1 : widget.initialEp ?? data.history.ep,
       initialPage: widget.initialPage ?? data.history.page,
-      initialChapterGroup: resolveReaderInitialChapterGroup(
+      initialChapterGroup: single ? null : resolveReaderInitialChapterGroup(
         initialChapter: widget.initialEp,
         historyGroup: data.history.group,
       ),
@@ -80,6 +100,7 @@ class _ReaderWithLoadingState
       if (comic.error) {
         return Res.fromErrorRes(comic);
       }
+      _details = comic.data;
       _comicStateRepository.mirrorComicDetails(comic.data);
       return Res(
         ReaderProps(

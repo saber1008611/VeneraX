@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:uuid/uuid.dart';
@@ -125,6 +126,13 @@ class ReadingWidgetService with WidgetsBindingObserver {
   bool _started = false;
   final Set<Object> _readers = {};
   bool _foreground = true;
+
+  void invalidateCovers() {
+    _timer?.cancel();
+    _revision++;
+    _covers.clear();
+    _coversRestored = true;
+  }
 
   // Building the home-screen snapshots queries the library, writes the cover
   // index and calls the platform for each provider. None of that is visible
@@ -326,8 +334,8 @@ class ReadingWidgetService with WidgetsBindingObserver {
         );
         if (revision != _revision) return;
       }
-      if (ReadingWidgetKind.values.every(kinds.contains)) {
-        _pruneCovers(collections.values.expand((items) => items));
+      if (!locked && loadCovers && ReadingWidgetKind.values.every(kinds.contains)) {
+        _saveCovers();
       }
     } on MissingPluginException {
       // Desktop and older platform hosts have no home-screen widget bridge.
@@ -375,8 +383,12 @@ class ReadingWidgetService with WidgetsBindingObserver {
     return (history.page / total * 100).round().clamp(0, 100);
   }
 
-  String _coverKey(Comic comic) =>
-      jsonEncode([readingWidgetComicType(comic).value, comic.id, comic.cover]);
+  // Retaining previews must not leave a permanent history of raw URLs and IDs.
+  String _coverKey(Comic comic) => _digest(
+    jsonEncode([readingWidgetComicType(comic).value, comic.id, comic.cover]),
+  );
+
+  String _digest(String key) => sha256.convert(utf8.encode(key)).toString();
 
   Directory get _directory =>
       Directory(FilePath.join(App.dataPath, 'reading_widget_covers'));
@@ -400,7 +412,8 @@ class ReadingWidgetService with WidgetsBindingObserver {
               r'^[a-zA-Z0-9-]+\.png$',
             ).hasMatch(path.substring(prefix.length)) &&
             File(path).existsSync()) {
-          _covers[entry.key] = path;
+          final key = entry.key.startsWith('[') ? _digest(entry.key) : entry.key;
+          _covers[key] = path;
         }
       }
     } catch (_) {
@@ -409,13 +422,6 @@ class ReadingWidgetService with WidgetsBindingObserver {
   }
 
   void _saveCovers() => writeStringAtomicSync(_coverIndex, jsonEncode(_covers));
-
-  void _pruneCovers(Iterable<Comic> histories) {
-    final retained = histories.map(_coverKey).toSet();
-    _covers.removeWhere((key, _) => !retained.contains(key));
-    _saveCovers();
-    _removeUnusedCovers();
-  }
 
   Future<String> _thumbnail(Comic comic, int revision) async {
     final chunks = StreamController<ImageChunkEvent>();
@@ -469,18 +475,6 @@ class ReadingWidgetService with WidgetsBindingObserver {
       return '';
     } finally {
       unawaited(chunks.close());
-    }
-  }
-
-  void _removeUnusedCovers() {
-    try {
-      if (!_directory.existsSync()) return;
-      final retained = _covers.values.toSet();
-      for (final file in _directory.listSync().whereType<File>()) {
-        if (!retained.contains(file.path)) file.deleteSync();
-      }
-    } catch (_) {
-      // Thumbnail cleanup must not interrupt reading or navigation.
     }
   }
 }

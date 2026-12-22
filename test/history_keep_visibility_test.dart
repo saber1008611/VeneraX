@@ -49,6 +49,27 @@ void main() {
     directory.deleteSync(recursive: true);
   });
 
+  test('cover resolution notifies once and never rolls back progress', () {
+    manager.addHistory(_history('a')..page = 85);
+    manager.hide('a', _type);
+    var changes = 0;
+    void listener() => changes++;
+    manager.addListener(listener);
+    addTearDown(() => manager.removeListener(listener));
+
+    manager.resolveMissingCover('a', _type, 'c.jpg', 'c.jpg');
+    manager.resolveMissingCover('a', _type, 'c.jpg', '');
+    manager.resolveMissingCover('missing', _type, 'c.jpg', 'new.jpg');
+    expect(changes, 0);
+    manager.resolveMissingCover('a', _type, 'c.jpg', 'remote-zip:new');
+    manager.resolveMissingCover('a', _type, 'c.jpg', 'remote-zip:stale');
+    expect(changes, 1);
+    expect(manager.find('a', _type)!.cover, 'remote-zip:new');
+    expect(manager.find('a', _type)!.page, 85);
+    expect(manager.find('missing', _type), isNull);
+    expect(manager.getAll(), isEmpty);
+  });
+
   test('maintenance write on a hidden row leaves it hidden', () {
     manager.addHistory(_history('a'));
     manager.hide('a', _type);

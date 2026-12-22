@@ -338,6 +338,64 @@ void main() {
     });
   }
 
+  testWidgets('position choices appear above the shell navigation bar', (
+    tester,
+  ) async {
+    const bar = ValueKey('test-shell-bar');
+    const title = 'Floating bar position';
+    final saved = appdata.settings['floatingBarPosition'];
+    appdata.settings['floatingBarPosition'] = 'right';
+    addTearDown(() => appdata.settings['floatingBarPosition'] = saved);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Stack(
+          fit: StackFit.expand,
+          children: [
+            Navigator(
+              onGenerateRoute: (_) => MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(
+                  body: SizedBox(
+                    width: 360,
+                    child: SelectSetting(
+                      title: title,
+                      settingKey: 'floatingBarPosition',
+                      optionTranslation: {
+                        'left': 'Align left',
+                        'center': 'Align center',
+                        'right': 'Align right',
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const Positioned(
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: 56,
+              child: ColoredBox(key: bar, color: Colors.grey),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(bar).hitTestable(), findsOneWidget);
+    await tester.runAsync(() => tester.tap(find.text(title)));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
+    expect(find.byKey(bar).hitTestable(), findsNothing);
+    expect(find.byIcon(Icons.check).hitTestable(), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Align center'));
+      await appdata.saveData(false);
+    });
+    await tester.pumpAndSettle();
+    expect(appdata.settings['floatingBarPosition'], 'center');
+    expect(find.byKey(bar).hitTestable(), findsOneWidget);
+  });
+
   testWidgets('short mobile choices open a bottom sheet at 320 pixels', (
     tester,
   ) async {

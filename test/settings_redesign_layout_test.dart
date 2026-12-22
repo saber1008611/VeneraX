@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:venera/components/glass.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/cache_manager.dart';
@@ -249,6 +250,115 @@ void main() {
     expect(tester.takeException(), isNull, reason: 'Scroll category $category');
   }
 
+  if (_screenshots.isNotEmpty) {
+    for (final dark in [false, true]) {
+      testWidgets('glass comparison $dark', (tester) async {
+        tester.view.physicalSize = const Size(1128, 740);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final dynamic factory = const MyApp().createState();
+        final ThemeData theme = factory.getTheme(
+          Colors.blue,
+          null,
+          null,
+          dark ? Brightness.dark : Brightness.light,
+        );
+        final artwork = await tester.runAsync(() async {
+          final file = await rootBundle.load('assets/new_logo.png');
+          final codec = await ui.instantiateImageCodec(
+            file.buffer.asUint8List(),
+          );
+          final frame = await codec.getNextFrame();
+          codec.dispose();
+          return frame.image;
+        });
+        addTearDown(artwork!.dispose);
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: captureKey,
+            child: MaterialApp(
+              theme: theme,
+              locale: const Locale('zh', 'CN'),
+              supportedLocales: const [Locale('zh', 'CN')],
+              localizationsDelegates: GlobalMaterialLocalizations.delegates,
+              debugShowCheckedModeBanner: false,
+              home: Material(
+                child: Row(
+                  children: [
+                    for (final style in [
+                      GlassStyle.clear,
+                      GlassStyle.mist,
+                      GlassStyle.frost,
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Column(
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
+                                child: Text(
+                                  style.label.tl,
+                                  style: theme.textTheme.titleMedium,
+                                ),
+                              ),
+                              Expanded(
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(24),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      RawImage(
+                                        image: artwork,
+                                        fit: BoxFit.cover,
+                                      ),
+                                      const ColoredBox(
+                                        color: Color(0x40071022),
+                                      ),
+                                      Theme(
+                                        data: theme.copyWith(
+                                          extensions: [GlassTheme(style)],
+                                          appBarTheme: theme.appBarTheme
+                                              .copyWith(
+                                                backgroundColor: style.tint(
+                                                  theme.colorScheme,
+                                                ),
+                                              ),
+                                        ),
+                                        child: const GlassPanel(
+                                          radius: BorderRadius.zero,
+                                          child: ReaderSettingsPanel(
+                                            child: ReaderSettings(
+                                              showSearch: true,
+                                              comicId: 'sample',
+                                              comicSource: 'sample',
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await capture(tester, dark ? 'glass-dark' : 'glass-light');
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+  }
+
   for (final size in [
     const Size(1100, 900),
     const Size(626, 900),
@@ -288,6 +398,28 @@ void main() {
         ),
       );
     }
+  }
+
+  for (final width in [320.0, 880.0]) {
+    testWidgets('cover cleanup is separate and can be cancelled at $width', (
+      tester,
+    ) async {
+      await open(tester, 9, Size(width, 1040), textScale: width < 600 ? 1.3 : 1);
+      // Cache is an inline section. Its header is not a navigation button.
+      expect(find.text('缓存管理'), findsOneWidget);
+      expect(find.text('清除缓存'), findsOneWidget);
+      expect(find.text('封面缓存大小'), findsOneWidget);
+      final clear = find.text('清除封面缓存');
+      await tester.ensureVisible(clear);
+      await tester.pumpAndSettle();
+      await tester.tap(clear);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('保留本地漫画'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(clear, findsOneWidget);
+      expect(find.textContaining('保留本地漫画'), findsNothing);
+    });
   }
 
   for (final category in _sections.entries) {

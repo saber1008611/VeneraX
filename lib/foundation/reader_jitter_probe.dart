@@ -54,6 +54,7 @@ class ReaderJitterProbe {
   static final Set<String> _flags = _loadFlags();
 
   static bool flag(String name, {bool fallback = true}) {
+    if (_flags.isEmpty) return fallback;
     final value = _flags.firstWhere(
       (line) => line.startsWith('$name='),
       orElse: () => '',

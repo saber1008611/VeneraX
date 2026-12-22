@@ -2,6 +2,19 @@ part of 'comic_page.dart';
 
 abstract mixin class _ComicPageActions {
   void update();
+  bool get mounted;
+
+  final _pendingActions = <String>{};
+
+  // Hold until the request or the pushed route completes, even on slow sources.
+  Future<void> _once(String key, Future<void> Function() action) async {
+    if (!mounted || !_pendingActions.add(key)) return;
+    try {
+      await action();
+    } finally {
+      _pendingActions.remove(key);
+    }
+  }
 
   /// Re-runs the detail fetch. Needed after an edit that changes what the
   /// source will return (currently: editing the collection this comic is), where
@@ -88,8 +101,10 @@ abstract mixin class _ComicPageActions {
     );
   }
 
-  void openFavPanel() {
-    showSideBar(
+  Future<void> openFavPanel() => _once('openFavPanel', _openFavPanel);
+
+  Future<void> _openFavPanel() async {
+    await showSideBar(
       App.rootContext,
       _FavoritePanel(
         cid: comic.id,
@@ -133,7 +148,9 @@ abstract mixin class _ComicPageActions {
   bool get isInReadLater =>
       ReadLaterManager().isExist(comic.id, comic.comicType);
 
-  void toggleReadLater() async {
+  Future<void> toggleReadLater() => _once('toggleReadLater', _toggleReadLater);
+
+  Future<void> _toggleReadLater() async {
     if (isInReadLater) {
       await ReadLaterManager().remove(comic.id, comic.comicType);
       update();
@@ -155,12 +172,14 @@ abstract mixin class _ComicPageActions {
     }
   }
 
-  void share() {
+  Future<void> share() => _once('share', _share);
+
+  Future<void> _share() async {
     var text = comic.title;
     if (comic.url != null) {
       text += '\n${comic.url}';
     }
-    Share.shareText(text);
+    await Share.shareText(text);
   }
 
   /// Translation needs two things that never travel with a backup: the OCR
@@ -201,7 +220,9 @@ abstract mixin class _ComicPageActions {
 
   /// Queues selected chapters for background pre-translation so their pages are
   /// rendered and cached before the user opens the reader (no in-reader wait).
-  void preTranslate() {
+  Future<void> preTranslate() => _once('preTranslate', _preTranslate);
+
+  Future<void> _preTranslate() async {
     if (!ImageTranslationService.isEnabledForComic(comic.id, comic.sourceKey)) {
       App.rootContext.showMessage(
         message: "Enable AI translation in the reader for this comic first".tl,
@@ -277,7 +298,7 @@ abstract mixin class _ComicPageActions {
     // runs in the background and may spend paid requests, so confirm before
     // starting instead of kicking it off the moment the button is tapped.
     if (chapters == null) {
-      showConfirmDialog(
+      await showConfirmDialog(
         context: App.rootContext,
         title: "Start pre-translation?".tl,
         content:
@@ -287,7 +308,7 @@ abstract mixin class _ComicPageActions {
       );
       return;
     }
-    App.rootContext.to(
+    await App.rootContext.to(
       () => _SelectPreTranslateChapter(
         cid: comic.id,
         sourceKey: comic.sourceKey,
@@ -342,7 +363,10 @@ abstract mixin class _ComicPageActions {
   /// [page] the page number, start from 1
   ///
   /// [group] the chapter group number, start from 1
-  void read([int? ep, int? page, int? group]) {
+  Future<void> read([int? ep, int? page, int? group]) =>
+      _once('read', () => _openReader(ep, page, group));
+
+  Future<void> _openReader(int? ep, int? page, int? group) async {
     // Heal a stale history row (e.g. a reused local id whose old record kept
     // the previous comic's title/cover, issue #135) before the reader
     // persists it again.
@@ -351,7 +375,7 @@ abstract mixin class _ComicPageActions {
       history!.subtitle = comic.subTitle ?? '';
       history!.cover = comic.cover;
     }
-    App.rootContext
+    await App.rootContext
         .toReader(
           () => Reader(
             type: comic.comicType,
@@ -367,7 +391,7 @@ abstract mixin class _ComicPageActions {
           ),
         )
         .then((_) {
-          onReadEnd();
+          if (mounted) onReadEnd();
         });
   }
 
@@ -380,7 +404,9 @@ abstract mixin class _ComicPageActions {
 
   void onReadEnd();
 
-  void download() async {
+  Future<void> download() => _once('download', _download);
+
+  Future<void> _download() async {
     final source = comicSource;
     if (source == null) {
       App.rootContext.showMessage(message: "Comic source not found".tl);
@@ -395,7 +421,7 @@ abstract mixin class _ComicPageActions {
       App.rootContext.showMessage(message: "The comic is downloaded".tl);
       return;
     }
-    if (!await ensureDownloadStorageWritable()) return;
+    if (!await ensureDownloadStorageWritable() || !mounted) return;
 
     if (source.archiveDownloader != null) {
       bool useNormalDownload = false;
@@ -435,6 +461,7 @@ abstract mixin class _ComicPageActions {
                             source.archiveDownloader!
                                 .getArchives(comic.id)
                                 .then((value) {
+                                  if (!context.mounted) return;
                                   if (value.success) {
                                     archives = value.data;
                                   } else {
@@ -467,6 +494,10 @@ abstract mixin class _ComicPageActions {
                   Button.filled(
                     isLoading: isGettingLink,
                     onPressed: () async {
+                      if (isGettingLink ||
+                          ModalRoute.of(context)?.isCurrent != true) {
+                        return;
+                      }
                       if (selected == -1) {
                         useNormalDownload = true;
                         context.pop();
@@ -479,6 +510,10 @@ abstract mixin class _ComicPageActions {
                         comic.id,
                         archives![selected].id,
                       );
+                      if (!context.mounted ||
+                          ModalRoute.of(context)?.isCurrent != true) {
+                        return;
+                      }
                       if (res.error) {
                         App.rootContext.showMessage(message: res.errorMessage!);
                         setState(() {
@@ -504,7 +539,7 @@ abstract mixin class _ComicPageActions {
           );
         },
       );
-      if (!useNormalDownload) {
+      if (!mounted || !useNormalDownload) {
         return;
       }
     }
@@ -526,6 +561,9 @@ abstract mixin class _ComicPageActions {
       }
     }
 
+    if (!mounted || LocalManager().isDownloading(comic.id, comic.comicType)) {
+      return;
+    }
     if (details.chapters == null) {
       LocalManager().addTask(
         ImagesDownloadTask(source: source, comicId: comic.id, comic: details),
@@ -562,7 +600,7 @@ abstract mixin class _ComicPageActions {
               : const {},
         ),
       );
-      if (selected == null) return;
+      if (!mounted || selected == null || selected!.isEmpty) return;
       LocalManager().addTask(
         ImagesDownloadTask(
           source: source,
@@ -797,20 +835,27 @@ abstract mixin class _ComicPageActions {
     );
   }
 
-  void showComments() {
+  Future<void> showComments() => _once('showComments', _showComments);
+
+  Future<void> _showComments() async {
     final source = comicSource;
     if (source == null) return;
-    showSideBar(App.rootContext, CommentsPage(data: comic, source: source));
+    await showSideBar(
+      App.rootContext,
+      CommentsPage(data: comic, source: source),
+    );
   }
 
-  void starRating() {
+  Future<void> starRating() => _once('starRating', _starRating);
+
+  Future<void> _starRating() async {
     final source = comicSource;
     if (source?.isLogged != true || source?.starRatingFunc == null) {
       return;
     }
     var rating = 0.0;
     var isLoading = false;
-    showDialog(
+    await showDialog(
       context: App.rootContext,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setState) => SimpleDialog(
@@ -836,11 +881,16 @@ abstract mixin class _ComicPageActions {
                       Button.filled(
                         isLoading: isLoading,
                         onPressed: () {
+                          if (isLoading) return;
                           setState(() {
                             isLoading = true;
                           });
                           source!.starRatingFunc!(comic.id, rating.round())
                               .then((value) {
+                                if (!context.mounted ||
+                                    ModalRoute.of(context)?.isCurrent != true) {
+                                  return;
+                                }
                                 if (value.success) {
                                   App.rootContext.showMessage(
                                     message: "Success".tl,

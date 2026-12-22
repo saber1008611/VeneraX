@@ -71,6 +71,45 @@ void main() {
     },
   );
 
+  test('back drops queued pages and stale callbacks cannot restart them', () async {
+    final upscaler = AcnetUpscaler.instance;
+    appdata.settings['enableReaderAcnetUpscale'] = true;
+    void submit(int session, int page) => upscaler.enqueue(
+      session: session,
+      page: page,
+      bytes: Uint8List.fromList([1, 2, 3]),
+      chapterEid: '0',
+      cacheKey: 'cancel-page-$page',
+    );
+
+    final first = upscaler.beginReaderSession();
+    upscaler.setCurrentChapter('0');
+    AcnetUpscaler.busy = true;
+    submit(first, 1);
+    submit(first, 2);
+    expect(upscaler.queuedCount, 2);
+    upscaler.endReaderSession(first);
+    expect(upscaler.queuedCount, 0);
+    expect(AcnetUpscaler.busy, isFalse);
+    submit(first, 3);
+    expect(upscaler.queuedCount, 0);
+
+    final second = upscaler.beginReaderSession();
+    upscaler.setCurrentChapter('0');
+    AcnetUpscaler.busy = true;
+    submit(first, 3);
+    submit(second, 1);
+    upscaler.endReaderSession(first);
+    expect(upscaler.queuedCount, 1);
+    expect(upscaler.sessionBatch, 1);
+    expect(AcnetUpscaler.busy, isTrue);
+    upscaler.endReaderSession(second);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(upscaler.activePage, -1);
+    expect(upscaler.queuedCount, 0);
+    expect(upscaler.stateOf('cancel-page-1'), AcnetUpscaleState.idle);
+  });
+
   test('AcnetPixels decodes the attached JPEG instead of raw RGBA', () async {
     const w = 8;
     const h = 6;

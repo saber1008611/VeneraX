@@ -1,4 +1,5 @@
 import 'dart:ui';
+import 'package:venera/foundation/download_uploads.dart';
 
 import 'package:flutter/foundation.dart'
     show kIsWeb, TargetPlatform, defaultTargetPlatform;
@@ -187,6 +188,7 @@ class _App {
     // Begin watching connectivity so "WiFi only" downloads pause on metered
     // networks. No-op while the setting is off (#15).
     DownloadNetworkGuard.instance.start();
+    DownloadUploads.instance.restore();
   }
 
   Function? _forceRebuildHandler;

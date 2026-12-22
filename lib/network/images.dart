@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'package:venera/foundation/download_cbz.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'remote_storage/remote_read_scheduler.dart';
+
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:venera/foundation/cache_manager.dart';
+import 'package:venera/foundation/cover_store.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/image_translation/rate_limiter.dart';
 import 'package:venera/foundation/js_engine.dart';
@@ -119,8 +123,6 @@ bool isValidDownloadedImage(Uint8List data) {
 }
 
 abstract class ImageDownloader {
-  static const thumbnailCacheDuration = Duration(days: 90);
-
   /// Disk cache key for a thumbnail/cover. Callers that may need to evict a
   /// corrupted entry must build the key through this, not by hand: a key that
   /// differs from the one used to write makes eviction a no-op, and bad bytes
@@ -129,7 +131,7 @@ abstract class ImageDownloader {
     String url,
     String? sourceKey, [
     String? cid,
-  ]) => "$url@$sourceKey${cid != null ? '@$cid' : ''}";
+  ]) => "${CoverStore.prefix}$url@$sourceKey${cid != null ? '@$cid' : ''}";
 
   /// Disk cache key for a comic page. Same contract as [thumbnailCacheKey].
   /// Deliberately excludes resize/translation state: those change the provider
@@ -145,11 +147,17 @@ abstract class ImageDownloader {
     String url,
     String? sourceKey, [
     String? cid,
+    bool cacheOriginal = true,
   ]) async* {
     // 没有封面时上游会传空字符串。若照原样交给源去拼地址，会拼出服务器根目录
     // （例如 WebDAV 的 `/dav/`）并拿到 405，日志里全是噪音，因此直接跳过。
     if (url.trim().isEmpty) return;
 
+    if(url.startsWith(DownloadCbz.prefix)){
+      final data=await DownloadCbz.read(url);
+      yield ImageDownloadProgress(currentBytes:data.length,totalBytes:data.length,imageBytes:data);
+      return;
+    }
     // Apply AVIF fallback if this URL previously failed to decode.
     url = AvifFallbackRegistry.instance.applyFallback(url);
 
@@ -171,27 +179,35 @@ abstract class ImageDownloader {
     }
 
     final cacheKey = thumbnailCacheKey(url, sourceKey, cid);
-    final cache = await CacheManager().findCache(
-      cacheKey,
-      thumbnailCacheDuration.inMilliseconds,
-    );
-
+    final manager = CacheManager();
+    final generation = manager.coverGeneration;
+    final cache = await manager.findCache(cacheKey);
     if (cache != null) {
-      var data = await cache.readAsBytes();
-      yield ImageDownloadProgress(
-        currentBytes: data.length,
-        totalBytes: data.length,
-        imageBytes: data,
-      );
-      return;
+      try {
+        final data = await cache.readAsBytes();
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        return;
+      } on FileSystemException {
+        // The user may have cleared covers between lookup and read.
+      }
     }
 
     var configs = <String, dynamic>{};
     ComicSource? comicSource;
+    final priority = RemoteReadContext(
+      priority: cacheOriginal
+          ? RemoteReadPriority.cover
+          : RemoteReadPriority.backgroundCover,
+    );
     if (sourceKey != null) {
       comicSource = ComicSource.find(sourceKey);
-      configs =
-          (await comicSource?.getThumbnailLoadingConfig?.call(url, cid)) ?? {};
+      configs = (await priority.run(
+        () => comicSource?.getThumbnailLoadingConfig?.call(url, cid),
+      )) ?? {};
     }
     configs['headers'] ??= {};
     if (configs['headers']['user-agent'] == null &&
@@ -220,7 +236,7 @@ abstract class ImageDownloader {
 
     var buffer = <int>[];
     if (loadBytes != null) {
-      buffer = await loadBytes(CancelToken());
+      buffer = await priority.run(() => loadBytes(CancelToken()));
     } else {
       var dio = AppDio(
         BaseOptions(
@@ -270,15 +286,13 @@ abstract class ImageDownloader {
       (configs['onResponse'] as JSInvokable).free();
     }
 
-    await CacheManager().writeCache(
-      cacheKey,
-      buffer,
-      thumbnailCacheDuration.inMilliseconds,
-    );
+    if (cacheOriginal && generation == manager.coverGeneration) {
+      await manager.writeCache(cacheKey, buffer);
+    }
     yield ImageDownloadProgress(
       currentBytes: buffer.length,
       totalBytes: buffer.length,
-      imageBytes: Uint8List.fromList(buffer),
+      imageBytes: buffer is Uint8List ? buffer : Uint8List.fromList(buffer),
     );
   }
 
@@ -304,9 +318,12 @@ abstract class ImageDownloader {
     int priority = ImageLoadQueue.page,
   }) {
     final cacheKey = imageCacheKey(imageKey, sourceKey, cid, eid);
-    if (_loadingImages.containsKey(cacheKey)) {
-      return _loadingImages[cacheKey]!.stream;
+    final existing = _loadingImages[cacheKey];
+    if (existing != null) {
+      if (priority == ImageLoadQueue.page) existing.pageRead.promote();
+      return existing.stream;
     }
+    final read = _PageRead(priority);
     final stream = _StreamWrapper<ImageDownloadProgress>(
       _loadComicImage(
         imageKey,
@@ -315,11 +332,14 @@ abstract class ImageDownloader {
         eid,
         false,
         onRateLimited,
-        priority,
+        read,
       ),
       (wrapper) {
-        _loadingImages.remove(cacheKey);
+        if (identical(_loadingImages[cacheKey], wrapper)) {
+          _loadingImages.remove(cacheKey);
+        }
       },
+      pageRead: read,
       isReplayable: (progress) => progress.imageBytes != null,
     );
     _loadingImages[cacheKey] = stream;
@@ -340,7 +360,7 @@ abstract class ImageDownloader {
       eid,
       forDownload,
       null,
-      ImageLoadQueue.preload,
+      _PageRead(ImageLoadQueue.preload),
     );
   }
 
@@ -348,12 +368,17 @@ abstract class ImageDownloader {
     String imageKey,
     String? sourceKey,
     String cid,
-    String eid, [
-    bool forDownload = false,
+    String eid,
+    bool forDownload,
     void Function(Duration? retryAfter)? onRateLimited,
-    int priority = ImageLoadQueue.page,
-  ]) async* {
+    _PageRead read,
+  ) async* {
     final traceStarted = DateTime.now();
+    if(imageKey.startsWith(DownloadCbz.prefix)){
+      final data=await DownloadCbz.read(imageKey);
+      yield ImageDownloadProgress(currentBytes:data.length,totalBytes:data.length,imageBytes:data);
+      return;
+    }
     // Apply AVIF fallback if this URL previously failed to decode.
     imageKey = AvifFallbackRegistry.instance.applyFallback(imageKey);
 
@@ -427,7 +452,7 @@ abstract class ImageDownloader {
       Duration? retryDelay;
       final waitStart = DateTime.now();
       var slotWaitMs = 0;
-      final slot = ImageLoadQueue.request(priority);
+      final slot = read.slot = ImageLoadQueue.request(read.priority);
       try {
         // Bounded: when all four slots sit in long timeouts, waiting here
         // forever is what turned a slow host into a reader that spins on every
@@ -468,7 +493,7 @@ abstract class ImageDownloader {
         final loadBytes = configs['loadBytes'] as ComicImageBytesLoader?;
         Uint8List bytes;
         if (loadBytes != null) {
-          bytes = await loadBytes(CancelToken());
+          bytes = await read.remote.run(() => loadBytes(CancelToken()));
         } else {
           var dio = AppDio(
             BaseOptions(
@@ -549,7 +574,7 @@ abstract class ImageDownloader {
           'source=network eid=$eid image=$traceLabel waitMs=$slotWaitMs '
               'fetchMs=$fetchMs writeMs=$writeMs '
               'totalMs=${DateTime.now().difference(traceStarted).inMilliseconds} '
-              'bytes=${data.length} priority=$priority forDownload=$forDownload',
+              'bytes=${data.length} priority=${read.priority} forDownload=$forDownload',
         );
         yield ImageDownloadProgress(
           currentBytes: data.length,
@@ -641,7 +666,28 @@ abstract class ImageDownloader {
 
 /// A wrapper class for a stream that
 /// allows multiple listeners to listen to the same stream.
+class _PageRead {
+  _PageRead(this.priority)
+    : remote = RemoteReadContext(
+        priority: priority == ImageLoadQueue.page
+            ? RemoteReadPriority.foreground
+            : RemoteReadPriority.preload,
+      );
+
+  int priority;
+  final RemoteReadContext remote;
+  Slot? slot;
+
+  void promote() {
+    priority = ImageLoadQueue.page;
+    remote.promote(RemoteReadPriority.foreground);
+    final current = slot;
+    if (current != null) ImageLoadQueue.promote(current);
+  }
+}
+
 class _StreamWrapper<T> {
+  final _PageRead pageRead;
   final Stream<T> _stream;
 
   final List<StreamController> controllers = [];
@@ -656,7 +702,12 @@ class _StreamWrapper<T> {
 
   late T _replayableData;
 
-  _StreamWrapper(this._stream, this.onClosed, {this.isReplayable}) {
+  _StreamWrapper(
+    this._stream,
+    this.onClosed, {
+    required this.pageRead,
+    this.isReplayable,
+  }) {
     _listen();
   }
 

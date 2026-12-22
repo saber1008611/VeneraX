@@ -4,14 +4,22 @@ import 'package:flutter/material.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/utils/io.dart';
 import 'base_image_provider.dart';
+import 'cover_decode.dart';
 import 'local_comic_image.dart' as image_provider;
 
 class LocalComicImageProvider
-    extends BaseImageProvider<image_provider.LocalComicImageProvider> {
+    extends BaseImageProvider<image_provider.LocalComicImageProvider> with CoverDecode<LocalComicImageProvider> {
   /// Image provider for normal image.
   ///
   /// [url] is the url of the image. Local file path is also supported.
-  const LocalComicImageProvider(this.comic);
+  const LocalComicImageProvider(this.comic, {this.coverPixels});
+
+  @override
+  final (int, int)? coverPixels;
+
+  @override
+  LocalComicImageProvider withCoverSize((int, int)? size) =>
+      LocalComicImageProvider(comic, coverPixels: size);
 
   final LocalComic comic;
 
@@ -71,5 +79,8 @@ class LocalComicImageProvider
   }
 
   @override
-  String get key => "local${comic.id}${comic.comicType.value}";
+  String get diskCacheKey => "local${comic.id}${comic.comicType.value}";
+
+  @override
+  String get key => "$diskCacheKey${coverPixels == null ? '' : '@cover$coverPixels'}";
 }

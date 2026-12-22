@@ -8,6 +8,8 @@ class SmoothCustomScrollView extends StatelessWidget {
     this.scrollbar = true,
     this.scrollbarTopPadding = 0,
     this.physics,
+    this.scrollCacheExtent,
+    this.preciseDrag = false,
   });
 
   final ScrollController? controller;
@@ -25,19 +27,29 @@ class SmoothCustomScrollView extends StatelessWidget {
 
   /// Optional page-specific physics layered over the platform scroll behavior.
   final ScrollPhysics? physics;
+  final ScrollCacheExtent? scrollCacheExtent;
+  final bool preciseDrag;
 
   @override
   Widget build(BuildContext context) {
     return SmoothScrollProvider(
+      preciseDrag: preciseDrag,
       controller: controller,
       builder: (context, controller, physics) {
         Widget view = CustomScrollView(
           controller: controller,
-          physics: this.physics?.applyTo(physics) ?? physics,
+          scrollCacheExtent: scrollCacheExtent,
+          scrollBehavior: controller is ReaderScrollController
+              ? readerScrollBehavior
+              : null,
+          physics: this.physics?.applyTo(physics) ??
+              (controller is ReaderScrollController
+                  ? physics
+                  : AppTouchPhysics(parent: physics)),
           slivers: [
             ...slivers,
             SliverPadding(
-              padding: EdgeInsets.only(bottom: context.padding.bottom),
+              padding: EdgeInsets.only(bottom: NaviPane.scrollBottom(context)),
             ),
           ],
         );
@@ -64,7 +76,10 @@ class SmoothScrollProvider extends StatefulWidget {
     super.key,
     this.controller,
     required this.builder,
+    this.preciseDrag = false,
   });
+
+  final bool preciseDrag;
 
   final ScrollController? controller;
 
@@ -78,6 +93,7 @@ class SmoothScrollProvider extends StatefulWidget {
 
 class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
   late final ScrollController _controller;
+  late final bool _ownsController;
 
   double? _futurePosition;
 
@@ -95,7 +111,16 @@ class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
 
   @override
   void initState() {
-    _controller = widget.controller ?? ScrollController();
+    _ownsController = widget.controller == null;
+    _controller = widget.controller ??
+        (widget.preciseDrag || App.isMobile
+            ? ReaderScrollController(
+                devicePixelRatio: () => View.of(context).devicePixelRatio,
+                refreshRate: () => View.of(context).display.refreshRate,
+                enabled: () => true,
+                redistribute: () => true,
+              )
+            : ScrollController());
     super.initState();
     id = _id;
     _id++;
@@ -110,6 +135,7 @@ class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
   @override
   void dispose() {
     parent?.onChildInactive(id);
+    if (_ownsController) _controller.dispose();
     super.dispose();
   }
 
@@ -354,7 +380,7 @@ class _AppScrollBarState extends State<AppScrollBar> {
 
   void onUpdate(DragUpdateDetails details) {
     if (maxExtent - minExtent <= 0 ||
-        viewHeight == 0 ||
+        viewHeight <= _scrollIndicatorSize ||
         details.primaryDelta == null) {
       return;
     }
@@ -388,14 +414,15 @@ class _AppScrollBarState extends State<AppScrollBar> {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constrains) {
-        var height = constrains.maxHeight - widget.topPadding;
+        var height = math.max(_scrollIndicatorSize,
+            constrains.maxHeight - widget.topPadding - NaviPane.scrollBottom(context));
         viewHeight = height;
         return Stack(
           children: [
             Positioned.fill(child: widget.child),
             ListenableBuilder(
               listenable: _thumbSignal,
-              builder: (context, _) {
+              builder: (context, thumb) {
                 var scrollHeight = (maxExtent - minExtent);
                 var top = scrollHeight == 0
                     ? 0.0
@@ -405,45 +432,46 @@ class _AppScrollBarState extends State<AppScrollBar> {
                 return Positioned(
                   top: top + widget.topPadding,
                   right: 0,
-                  child: AnimatedOpacity(
-                    opacity: _isVisible ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 200),
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      onEnter: (_) => _showScrollbar(holdOpen: true),
-                      onExit: (_) => _scheduleHide(),
-                      child: Listener(
-                        behavior: HitTestBehavior.translucent,
-                        onPointerDown: (event) {
-                          // A faded-out thumb still hit-tests, so without this
-                          // it would fight page gestures (reorder handles,
-                          // swipe actions) for drags near the right edge.
-                          if (!_isVisible) return;
-                          _dragGestureRecognizer.addPointer(event);
-                        },
-                        child: SizedBox(
-                          width: _scrollIndicatorSize / 2,
-                          height: _scrollIndicatorSize,
-                          child: CustomPaint(
-                            painter: _ScrollIndicatorPainter(
-                              backgroundColor: context.colorScheme.surface,
-                              shadowColor: context.colorScheme.shadow,
-                            ),
-                            child: Column(
-                              children: [
-                                const Spacer(),
-                                Icon(Icons.arrow_drop_up, size: 18),
-                                Icon(Icons.arrow_drop_down, size: 18),
-                                const Spacer(),
-                              ],
-                            ).paddingLeft(4),
-                          ),
+                  child: thumb!,
+                );
+              },
+              child: AnimatedOpacity(
+                opacity: _isVisible ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 200),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  onEnter: (_) => _showScrollbar(holdOpen: true),
+                  onExit: (_) => _scheduleHide(),
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (event) {
+                      // A faded-out thumb still hit-tests, so without this
+                      // it would fight page gestures (reorder handles,
+                      // swipe actions) for drags near the right edge.
+                      if (!_isVisible) return;
+                      _dragGestureRecognizer.addPointer(event);
+                    },
+                    child: SizedBox(
+                      width: _scrollIndicatorSize / 2,
+                      height: _scrollIndicatorSize,
+                      child: CustomPaint(
+                        painter: _ScrollIndicatorPainter(
+                          backgroundColor: context.colorScheme.surface,
+                          shadowColor: context.colorScheme.shadow,
                         ),
+                        child: Column(
+                          children: [
+                            const Spacer(),
+                            Icon(Icons.arrow_drop_up, size: 18),
+                            Icon(Icons.arrow_drop_down, size: 18),
+                            const Spacer(),
+                          ],
+                        ).paddingLeft(4),
                       ),
                     ),
                   ),
-                );
-              },
+                ),
+              ),
             ),
           ],
         );

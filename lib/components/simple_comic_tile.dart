@@ -28,17 +28,7 @@ class SimpleComicTile extends StatelessWidget {
 
   final double height;
 
-  Widget _buildCover() {
-    var image = findImageProvider(comic);
-    if (image == null) return const SizedBox();
-    return AnimatedImage(
-      image: image,
-      width: double.infinity,
-      height: double.infinity,
-      fit: BoxFit.cover,
-      filterQuality: FilterQuality.medium,
-    );
-  }
+  Widget _buildCover() => comicCoverImage(findImageProvider(comic));
 
   @override
   Widget build(BuildContext context) {

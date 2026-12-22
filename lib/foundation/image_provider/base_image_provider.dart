@@ -37,7 +37,8 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   int get decodeMaxWidth => 0;
 
   /// The `getTargetSize` hook handed to the decoder when [enableResize] is on.
-  TargetImageSize _resizeTarget(int width, int height) {
+  @protected
+  TargetImageSize decodeTargetSize(int width, int height) {
     if (width <= 0 || height <= 0) {
       return TargetImageSize(width: width, height: height);
     }
@@ -166,7 +167,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         final buffer = await ImmutableBuffer.fromUint8List(data);
         final codec = await decode(
           buffer,
-          getTargetSize: enableResize ? _resizeTarget : null,
+          getTargetSize: enableResize ? decodeTargetSize : null,
         );
         // Only the header has been parsed at this point. The pixel decode runs
         // later, when the framework pulls the first frame, and its failure is

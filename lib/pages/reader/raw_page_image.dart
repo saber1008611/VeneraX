@@ -43,7 +43,8 @@ class RawPageImage extends StatefulWidget {
   State<RawPageImage> createState() => _RawPageImageState();
 }
 
-class _RawPageImageState extends State<RawPageImage> {
+class _RawPageImageState extends State<RawPageImage>
+    with _StablePageExtent<RawPageImage> {
   final _pool = ReaderRawTexturePool.instance;
   ReaderRawTexture? _texture;
   _ComicImageState? _fallbackState;
@@ -128,7 +129,7 @@ class _RawPageImageState extends State<RawPageImage> {
   /// the prefetch works the texture is there before that, and no preview is
   /// ever decoded.
   void _schedulePreviewCheck() {
-    if (_previewStarted || _previewCheckScheduled) return;
+    if (_texture != null || _previewStarted || _previewCheckScheduled) return;
     _previewCheckScheduled = true;
     // During layout the render box is not positioned yet, so the check has to
     // run after the frame. Sliver children are not rebuilt as they scroll in,
@@ -232,8 +233,8 @@ class _RawPageImageState extends State<RawPageImage> {
     if (oldPreview != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => oldPreview.dispose());
     }
-    _schedulePreviewCheck();
     _texture = _pool.textureFor(widget.provider.key);
+    _schedulePreviewCheck();
     if (_texture != null) {
       _recordSize(_texture!);
     } else {
@@ -326,6 +327,9 @@ class _RawPageImageState extends State<RawPageImage> {
 
   void _onPoolChanged() {
     if (!mounted) return;
+    // A sibling arriving must not touch every other slot in the native LRU.
+    final displayed = _texture;
+    if (displayed != null && _pool.isCurrent(displayed)) return;
     // A slot moved, so a request that was refused as `busy` is worth another
     // few tries.
     _busyRetries = 0;
@@ -371,8 +375,12 @@ class _RawPageImageState extends State<RawPageImage> {
   void _adopt(ReaderRawTexture texture) {
     if (!mounted) return;
     _busyRetries = 0;
+    if (_texture?.textureId == texture.textureId &&
+        _texture?.width == texture.width &&
+        _texture?.height == texture.height &&
+        !_fallback) return;
     _recordSize(texture);
-    if (_texture?.textureId == texture.textureId && !_fallback) return;
+    _previewRetry?.cancel();
     _noteKind(
       'tex',
       'id=${texture.textureId} '
@@ -402,24 +410,6 @@ class _RawPageImageState extends State<RawPageImage> {
           't=${DateTime.now().millisecondsSinceEpoch}'
           '${detail.isEmpty ? '' : ' $detail'}',
     );
-  }
-
-  bool _isOnScreen({double margin = 0}) {
-    final box = context.findRenderObject();
-    if (box is! RenderBox || !box.hasSize) return false;
-    // `getInheritedWidgetOfExactType` rather than `MediaQuery.maybeSizeOf`:
-    // this runs from an async callback, outside build, and registering an
-    // inherited dependency there is an error.
-    final screen = context.getInheritedWidgetOfExactType<MediaQuery>()?.data.size;
-    if (screen == null) return false;
-    final topLeft = box.localToGlobal(Offset.zero);
-    // [margin] is a fraction of the viewport height by which the screen rect
-    // is grown on both ends: `1.0` means "within one screen of being visible".
-    final lead = screen.height * margin;
-    return topLeft.dy < screen.height + lead &&
-        topLeft.dy + box.size.height > -lead &&
-        topLeft.dx < screen.width &&
-        topLeft.dx + box.size.width > 0;
   }
 
   void _recordSize(ReaderRawTexture texture) {
@@ -550,7 +540,8 @@ class _RawPageImageState extends State<RawPageImage> {
         // painted content has to use it too — see the `aspect` below.
         double? pinnedRatio;
         if (freeAxis && width != null && width > 0 && height != null) {
-          final pinned = ComicImage.resolveLayout(
+          final pinned = _pageExtentRatio(
+            context,
             widget.pageKey,
             height / width,
             exact: texture != null || cacheSize != null,

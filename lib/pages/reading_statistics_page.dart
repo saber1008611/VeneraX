@@ -1720,9 +1720,7 @@ class _RecentComicTile extends StatelessWidget {
                     color: context.colorScheme.surfaceContainerHighest,
                     borderRadius: BorderRadius.circular(5),
                   ),
-                  child: image == null
-                      ? const Icon(Icons.menu_book_outlined, size: 22)
-                      : AnimatedImage(image: image, fit: BoxFit.cover),
+                  child: comicCoverImage(image),
                 ),
                 const SizedBox(width: 12),
                 Expanded(

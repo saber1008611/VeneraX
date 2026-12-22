@@ -76,6 +76,10 @@ class _AnimatedImageState extends State<AnimatedImage>
     with WidgetsBindingObserver {
   ImageStream? _imageStream;
   ImageInfo? _imageInfo;
+  bool get _isCover => widget.fit == BoxFit.cover &&
+      (widget.image is CachedImageProvider || widget.image is LocalComicImageProvider ||
+          widget.image is HistoryImageProvider);
+
   ImageChunkEvent? _loadingProgress;
   bool _isListeningToStream = false;
   late bool _invertColors;
@@ -310,9 +314,8 @@ class _AnimatedImageState extends State<AnimatedImage>
         );
       }
     } else if (_lastException != null) {
-      result = const Center(
-        child: Icon(Icons.error),
-      );
+      result = _isCover ? const ComicCoverPlaceholder(error: true)
+          : const Center(child: Icon(Icons.error));
 
       if (!widget.excludeFromSemantics) {
         result = Semantics(
@@ -323,7 +326,7 @@ class _AnimatedImageState extends State<AnimatedImage>
         );
       }
     } else {
-      result = const Center();
+      result = _isCover ? const ComicCoverPlaceholder() : const Center();
     }
 
     return AnimatedSwitcher(

@@ -14,6 +14,7 @@ import 'package:syntax_highlight/syntax_highlight.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/app_page_route.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/features/webdav_library/webdav_library_source.dart' show WebDavLibrarySource, WebDavLibraryEngines;
 import 'package:venera/foundation/comic_collection_store.dart';
 import 'package:venera/foundation/comic_state_repository.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
@@ -23,6 +24,7 @@ import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/read_later.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
+import 'package:venera/foundation/image_provider/cover_decode.dart';
 import 'package:venera/foundation/image_provider/history_image_provider.dart';
 import 'package:venera/foundation/image_provider/local_comic_image.dart';
 import 'package:venera/foundation/local.dart';
@@ -39,7 +41,10 @@ import 'package:venera/utils/io.dart';
 import 'package:venera/utils/tags_translation.dart';
 import 'package:venera/utils/translations.dart';
 
+import 'glass.dart';
 import 'related_sources_dialog.dart';
+
+export 'glass.dart';
 
 part 'image.dart';
 part 'appbar.dart';

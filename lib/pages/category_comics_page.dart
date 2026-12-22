@@ -149,18 +149,12 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
               scrollbarTopPadding: topPadding,
               loadPage: (i) =>
                   data.load(widget.category, widget.param, optionsValue, i),
-              trailingSliver: SliverToBoxAdapter(
-                child: SizedBox(
-                  height: 16 + MediaQuery.of(context).padding.bottom,
-                ),
-              ),
+              trailingSliver: NaviPane.maybeOf(context) == null
+                  ? const SliverToBoxAdapter(child: SizedBox(height: 68))
+                  : null,
             ),
           ),
-          Positioned(
-            right: NaviPane.floatingBarInset(context),
-            bottom: NaviPane.floatingBarBottom(context, 40),
-            child: ComicPageChip(pagination: _pagination),
-          ),
+          NaviPane.pageChip(context, ComicPageChip(pagination: _pagination)),
         ],
       );
     }

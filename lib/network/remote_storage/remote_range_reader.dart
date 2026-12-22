@@ -17,6 +17,7 @@ class RemoteRangeReader {
     RemoteReadScheduler? scheduler,
     RemoteRangeCache? cache,
     String? cacheKey,
+    this.readOnly = false,
   }) : _link = link,
        _dio = dio ?? AppDio(),
        _scheduler = scheduler ?? RemoteReadScheduler(),
@@ -27,6 +28,9 @@ class RemoteRangeReader {
   }
 
   final int size;
+
+  /// Allow sharing immutable buffers with other readers of the same archive.
+  final bool readOnly;
   final Future<RemoteLink> Function() _link;
   final Dio _dio;
   final RemoteReadScheduler _scheduler;
@@ -61,11 +65,13 @@ class RemoteRangeReader {
           length,
           cancelToken: cancelToken,
           context: context,
+          readOnly: readOnly,
           load: (token, priority) =>
               _readNetwork(offset, length, token, priority),
         );
       }
-      return await _readNetwork(offset, length, cancelToken, context);
+      final bytes = await _readNetwork(offset, length, cancelToken, context);
+      return readOnly ? bytes.asUnmodifiableView() : bytes;
     } on RemoteStorageException catch (error) {
       if (error.code == 'remote_file_changed') {
         _changed = true;
@@ -175,6 +181,7 @@ class RemoteRangeReader {
         cancelToken: requestToken,
         options: Options(
           headers: headers,
+          extra: const {'reuseArchiveConnection': true},
           responseType: ResponseType.stream,
           // Reject full responses before consuming their body.
           validateStatus: (status) => status == 206,

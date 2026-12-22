@@ -658,6 +658,27 @@ class HistoryManager with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Cover resolution may finish after a reading progress save, a deletion,
+  /// or a newer cover request. Only update the field that was requested.
+  void resolveMissingCover(
+    String id,
+    ComicType type,
+    String previous,
+    String cover,
+  ) {
+    if (!isInitialized || cover.isEmpty || previous == cover) return;
+    _db.execute(
+      "UPDATE history SET cover = ? WHERE id = ? AND type = ? AND ifnull(cover, '') = ?",
+      [cover, id, type.value, previous],
+    );
+    if (_db.updatedRows == 0) return;
+    final cached = cachedHistories[_cacheKey(id, type)];
+    if (cached != null) cached.cover = cover;
+    final current = find(id, type);
+    if (current != null) _mirrorToDomain(current);
+    notifyListeners();
+  }
+
   /// Persists [newItem] without changing whether it shows in the history list.
   ///
   /// For maintenance writes that refresh a record's display fields on the app's

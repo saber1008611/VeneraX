@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'package:sqlite3/common.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/follow_update_scope.dart';
-import 'package:venera/foundation/image_provider/local_favorite_image.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
@@ -1576,7 +1575,6 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void deleteComicWithId(String folder, String id, ComicType type) {
-    LocalFavoriteImageProvider.delete(id, type.value);
     _db.execute(
       """
       delete from "$folder"
@@ -1597,7 +1595,6 @@ class LocalFavoritesManager with ChangeNotifier {
     _db.execute("BEGIN TRANSACTION");
     try {
       for (var comic in comics) {
-        LocalFavoriteImageProvider.delete(comic.id, comic.type.value);
         _db.execute(
           """
           delete from "$folder"
@@ -1633,7 +1630,6 @@ class LocalFavoritesManager with ChangeNotifier {
         _getFolderNamesWithDB();
     try {
       for (var comic in comics) {
-        LocalFavoriteImageProvider.delete(comic.id, comic.type.value);
         for (var folder in folderNames) {
           _db.execute(
             """

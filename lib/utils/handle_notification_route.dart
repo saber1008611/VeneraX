@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:venera/foundation/app_page_route.dart';
 import 'package:flutter/widgets.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/log.dart';
@@ -25,7 +29,12 @@ Future<NavigatorState?> waitForUnlockedMainNavigator() async {
     if (foreground &&
         navigator != null &&
         navigator.mounted &&
-        !AuthPage.isActive) {
+        navigator.overlay?.mounted == true &&
+        !navigator.userGestureInProgress &&
+        App.rootNavigatorKey.currentState?.userGestureInProgress != true &&
+        !AuthPage.isActive &&
+        SchedulerBinding.instance.schedulerPhase !=
+            SchedulerPhase.persistentCallbacks) {
       return navigator;
     }
     await Future.delayed(const Duration(milliseconds: 100));
@@ -42,10 +51,10 @@ void revealMainNavigator(NavigatorState navigator) {
 }
 
 Widget? _pageFor(String event) => switch (event) {
-      'follow_updates' => const FollowUpdatesPage(),
-      'downloading' => const DownloadingPage(),
-      _ => null,
-    };
+  'follow_updates' => const FollowUpdatesPage(),
+  'downloading' => const DownloadingPage(),
+  _ => null,
+};
 
 /// Opens a single background-task notification route in the main navigator.
 Future<void> openNotificationRoute(String event) async {
@@ -54,8 +63,31 @@ Future<void> openNotificationRoute(String event) async {
   final tap = ++_latestTap;
   final navigator = await waitForUnlockedMainNavigator();
   if (navigator == null || tap != _latestTap) return;
+  // Use the exact navigator we waited for. A resumed activity may receive
+  // the same intent twice, including while the first route is still building.
   revealMainNavigator(navigator);
-  navigator.context.to(() => page);
+  if (!navigator.mounted ||
+      navigator != App.mainNavigatorKey?.currentState ||
+      AuthPage.isActive ||
+      tap != _latestTap) {
+    return;
+  }
+  final name = '/notification/$event';
+  Route<dynamic>? current;
+  navigator.popUntil((route) {
+    current = route;
+    return true;
+  });
+  if (current?.settings.name == name) return;
+  unawaited(
+    navigator.push<void>(
+      AppPageRoute<void>(
+        settings: RouteSettings(name: name),
+        instantTransition: event == 'downloading',
+        builder: (_) => page,
+      ),
+    ),
+  );
 }
 
 /// Handle taps on background-task notifications (Android only).

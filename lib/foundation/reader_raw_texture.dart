@@ -38,7 +38,7 @@ class ReaderRawTexture {
 /// protected by the reader, while the remaining slot renders the next page.
 /// Every native eviction invalidates the matching Dart entry, so a Texture can
 /// never silently start showing another page's pixels.
-final _rawEnhancementSubmissions = <String>{};
+final _rawEnhancementSubmissions = <(int?, String)>{};
 
 /// Feeds the encoded original to ACNet without materialising a [ui.Image].
 ///
@@ -51,15 +51,21 @@ Future<void> enqueueReaderRawEnhancement(
   String path,
 ) async {
   final upscaler = AcnetUpscaler.instance;
-  if (!upscaler.isEnabled) return;
+  if (!upscaler.isEnabled ||
+      !upscaler.ownsSession(provider.enhancementSession)) {
+    return;
+  }
   final diskKey = provider.diskCacheKey;
-  final variant = upscaler.cacheKeyOf(diskKey);
+  final variant = (provider.enhancementSession, upscaler.cacheKeyOf(diskKey));
   if (upscaler.hasPendingOrResidentCopy(diskKey) ||
-      !_rawEnhancementSubmissions.add(variant)) return;
+      !_rawEnhancementSubmissions.add(variant)) {
+    return;
+  }
   try {
     if (await upscaler.ensureStamp(diskKey) != 0 || !upscaler.isEnabled) return;
     final bytes = await File(path).readAsBytes();
     upscaler.enqueue(
+      session: provider.enhancementSession,
       cacheKey: diskKey,
       page: provider.page,
       bytes: bytes,
@@ -122,6 +128,9 @@ class ReaderRawTexturePool extends ChangeNotifier {
   bool isProtected(String key) => _protectedKeys.contains(key);
 
   bool hasTransientFailure(String key) => _transientFailures.contains(key);
+
+  bool isCurrent(ReaderRawTexture texture) =>
+      identical(_textures[texture.key], texture);
 
   ReaderRawTexture? textureFor(String key) {
     final texture = _textures[key];
@@ -252,7 +261,18 @@ class ReaderRawTexturePool extends ChangeNotifier {
     }
   }
 
-  void setProtectedKeys(Set<String> keys) {
+  void updateWindow(Set<String> protected, Set<String> wanted) {
+    if (setEquals(_protectedKeys, protected) && setEquals(_wantedKeys, wanted)) {
+      return;
+    }
+    // A row notified between the two updates would see stale wanted keys
+    // and never get a second chance to start decoding.
+    _setProtectedKeys(protected);
+    _setWantedKeys(wanted);
+    notifyListeners();
+  }
+
+  void _setProtectedKeys(Set<String> keys) {
     if (setEquals(_protectedKeys, keys)) return;
     _protectedKeys = Set<String>.of(keys);
     unawaited(
@@ -260,7 +280,6 @@ class ReaderRawTexturePool extends ChangeNotifier {
           .invokeMethod<void>('protect', {'keys': keys.toList(growable: false)})
           .catchError((_) {}),
     );
-    notifyListeners();
   }
 
   /// Keys the reader wants *ready* although they are not on screen yet.
@@ -288,7 +307,7 @@ class ReaderRawTexturePool extends ChangeNotifier {
   /// request. The native pool needs the set for the same reason the reader
   /// does — without it a prefetch that evicts another prefetch is a rotation,
   /// not a prefetch, and the whole window re-decodes itself forever.
-  void setWantedKeys(Set<String> keys) {
+  void _setWantedKeys(Set<String> keys) {
     if (setEquals(_wantedKeys, keys)) return;
     _wantedKeys = Set<String>.of(keys);
     unawaited(
@@ -332,7 +351,10 @@ Future<String?> resolveReaderRawFile(
   const duration = 365 * 24 * 60 * 60 * 1000;
   var file = await CacheManager().findCache(cacheKey, duration);
   if (file == null && download) {
-    final events = StreamController<ImageChunkEvent>();
+    // The texture path consumes the file, not progress events. Closing an
+    // unlistened single-subscription stream waits indefinitely, even after
+    // the last byte has been written. A broadcast sink discards unused events.
+    final events = StreamController<ImageChunkEvent>.broadcast();
     try {
       await provider.load(events, () {});
     } finally {

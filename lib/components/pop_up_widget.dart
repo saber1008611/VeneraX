@@ -6,7 +6,7 @@ class PopUpWidget<T> extends PopupRoute<T> {
   final Widget widget;
 
   @override
-  Color? get barrierColor => Colors.black54;
+  Color? get barrierColor => const Color(0x40071022);
 
   @override
   bool get barrierDismissible => true;
@@ -23,25 +23,11 @@ class PopUpWidget<T> extends PopupRoute<T> {
     var height = MediaQuery.sizeOf(context).height * 0.9;
     bool showPopUp = MediaQuery.sizeOf(context).width > 500;
     Widget body = PopupIndicatorWidget(
-      child: Container(
-        decoration: showPopUp
-            ? BoxDecoration(
-                borderRadius: BorderRadius.all(Radius.circular(12)),
-                boxShadow: context.brightness == ui.Brightness.dark
-                    ? [
-                        BoxShadow(
-                          color: Colors.white.withAlpha(50),
-                          blurRadius: 10,
-                          offset: Offset(0, 2),
-                        ),
-                      ]
-                    : null,
-              )
-            : null,
-        clipBehavior: showPopUp ? Clip.antiAlias : Clip.none,
+      child: SizedBox(
         width: showPopUp ? 500 : double.infinity,
         height: showPopUp ? height : double.infinity,
-        child: ClipRect(
+        child: GlassPanel(
+          radius: showPopUp ? BorderRadius.circular(26) : BorderRadius.zero,
           child: Navigator(
             onGenerateRoute: (settings) =>
                 MaterialPageRoute(builder: (context) => widget),
@@ -143,7 +129,9 @@ class _PopUpWidgetScaffoldState extends State<PopUpWidgetScaffold> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     return Material(
-      color: colorScheme.surface,
+      color: GlassPanel.inside(context)
+          ? Colors.transparent
+          : colorScheme.surface,
       child: Column(
         children: [
           Container(
@@ -151,10 +139,14 @@ class _PopUpWidgetScaffoldState extends State<PopUpWidgetScaffold> {
             padding: EdgeInsets.only(top: context.padding.top),
             width: double.infinity,
             decoration: BoxDecoration(
-              color: top
-                  ? colorScheme.surface
+              color:
+                  GlassPanel.inside(context) &&
+                      GlassStyle.of(context) != GlassStyle.off
+                  ? (top
+                        ? Colors.transparent
+                        : colorScheme.surfaceTint.withAlpha(16))
                   : Color.alphaBlend(
-                      colorScheme.surfaceTint.withAlpha(20),
+                      colorScheme.surfaceTint.withAlpha(top ? 0 : 20),
                       colorScheme.surface,
                     ),
             ),

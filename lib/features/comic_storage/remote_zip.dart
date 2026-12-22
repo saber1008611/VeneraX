@@ -121,6 +121,10 @@ class RemoteZipIndex {
   final int fileSize;
   final int _centralDirectoryOffset;
   final List<RemoteZipEntry> entries;
+  late final _byName = {
+    for (final entry in entries.reversed) entry.name: entry,
+  };
+  RemoteZipEntry? entryNamed(String? name) => _byName[name];
 
   Map<String, dynamic> toJson() => {
     'fileSize': fileSize,
@@ -222,14 +226,14 @@ class RemoteZipIndex {
     ZipRangeRead read, {
     bool prefetch = true,
   }) async {
-    if (!entries.contains(entry)) {
+    if (!identical(entryNamed(entry.name), entry) && !entries.contains(entry)) {
       throw ArgumentError.value(
         entry,
         'entry',
         'Entry is not in this ZIP index',
       );
     }
-    const maxCombinedRead = 2 * 1024 * 1024;
+    const maxCombinedRead = 8 * 1024 * 1024;
     const adjacentWindow = 256 * 1024;
     final alignedOffset =
         entry.localHeaderOffset ~/ adjacentWindow * adjacentWindow;
@@ -241,10 +245,17 @@ class RemoteZipIndex {
         4096;
     final alignedLength =
         (combinedSize + adjacentWindow - 1) ~/ adjacentWindow * adjacentWindow;
-    final combined = prefetch && alignedLength <= maxCombinedRead;
-    final readOffset = combined ? alignedOffset : entry.localHeaderOffset;
+    // Large scans rarely share a block. Include the header with the
+    // payload without rounding both ends out by up to 256 KiB each.
+    final small = prefetch && entry.compressedSize < adjacentWindow;
+    final readOffset = small ? alignedOffset : entry.localHeaderOffset;
     final available = _centralDirectoryOffset - readOffset;
-    final wanted = combined ? alignedLength : 30;
+    final exact = entry.compressedSize + 30 + 4096;
+    final wanted = small
+        ? alignedLength
+        : prefetch && exact <= maxCombinedRead
+        ? exact
+        : 30;
     final headerBytes = await _readExact(
       read,
       readOffset,
@@ -273,19 +284,31 @@ class RemoteZipIndex {
         entry.localHeaderOffset + 30 + _u16(header, 26) + _u16(header, 28);
     _checkRange(dataOffset, entry.compressedSize, _centralDirectoryOffset);
     final relativeOffset = dataOffset - readOffset;
-    final compressed =
-        relativeOffset + entry.compressedSize <= headerBytes.length
-        ? Uint8List.sublistView(
-            headerBytes,
-            relativeOffset,
-            relativeOffset + entry.compressedSize,
-          )
-        : await _readExact(
-            read,
-            dataOffset,
-            entry.compressedSize,
-            _centralDirectoryOffset,
-          );
+    final prefix = (headerBytes.length - relativeOffset).clamp(
+      0,
+      entry.compressedSize,
+    );
+    final Uint8List compressed;
+    if (prefix == entry.compressedSize) {
+      compressed = Uint8List.sublistView(
+        headerBytes,
+        relativeOffset,
+        relativeOffset + prefix,
+      );
+    } else {
+      // An unusually long local header needs only the outstanding suffix.
+      final tail = await _readExact(
+        read,
+        dataOffset + prefix,
+        entry.compressedSize - prefix,
+        _centralDirectoryOffset,
+      );
+      compressed = prefix == 0
+          ? tail
+          : (Uint8List(entry.compressedSize)
+              ..setRange(0, prefix, headerBytes, relativeOffset)
+              ..setRange(prefix, entry.compressedSize, tail));
+    }
     return _decodeEntry(
       compressed,
       entry.compressionMethod,

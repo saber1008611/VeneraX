@@ -11,8 +11,12 @@ import 'dart:async';
 
 import 'package:rhttp/rhttp.dart' as rhttp;
 
-class Http3ClientPool {
-  Http3ClientPool._();
+typedef Http3ClientPool = RhttpClientPool;
+
+/// Clients for QUIC fallback and repeated byte ranges. Idle eviction does
+/// not cancel streams already in use.
+class RhttpClientPool {
+  RhttpClientPool._();
 
   /// 空闲这么久之后释放连接，避免长期占着一条已经失效的链路。
   static const idleTimeout = Duration(minutes: 2);

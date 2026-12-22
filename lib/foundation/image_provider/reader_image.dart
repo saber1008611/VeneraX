@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:venera/foundation/download_cbz.dart';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -55,6 +56,7 @@ class ReaderImageProvider
     this.enhanceStamp = 0,
     this.preferRaw = false,
     this.queueEnhancement = false,
+    this.enhancementSession,
     this.enhancementVariant = '',
     this.previewMaxPixels = 0,
   });
@@ -105,6 +107,7 @@ class ReaderImageProvider
   /// still pay the 17~36 ms UI-isolate copy the fallback is meant to avoid.
   final bool preferRaw;
   final bool queueEnhancement;
+  final int? enhancementSession;
   final String enhancementVariant;
 
   /// Pixel budget for a screen preview decode; 0 keeps the normal budget.
@@ -203,7 +206,9 @@ class ReaderImageProvider
   Future<Uint8List> load(chunkEvents, checkStop) async {
     final bytes = await loadOriginal(chunkEvents, checkStop);
     final upscaler = AcnetUpscaler.instance;
-    if (!upscaler.isEnabled) return bytes;
+    if (!upscaler.isEnabled || !upscaler.ownsSession(enhancementSession)) {
+      return bytes;
+    }
     if (preferRaw) {
       // A continuous bitmap base is never replaced in place. It still has
       // to submit its original bytes for the separate enhanced layer.
@@ -219,6 +224,7 @@ class ReaderImageProvider
     final enhanced = await upscaler.cachedBytes(diskCacheKey);
     if (enhanced != null) return enhanced;
     upscaler.enqueue(
+      session: enhancementSession,
       cacheKey: diskCacheKey,
       page: page,
       bytes: bytes,
@@ -230,7 +236,13 @@ class ReaderImageProvider
   Future<void> _submitOriginal(Uint8List bytes) async {
     final upscaler = AcnetUpscaler.instance;
     if (await upscaler.ensureStamp(diskCacheKey) != 0) return;
-    upscaler.enqueue(cacheKey: diskCacheKey, page: page, bytes: bytes, chapterEid: eid);
+    upscaler.enqueue(
+      session: enhancementSession,
+      cacheKey: diskCacheKey,
+      page: page,
+      bytes: bytes,
+      chapterEid: eid,
+    );
   }
 
   /// Fetches the page, applies translation and the user's custom processing,
@@ -238,7 +250,7 @@ class ReaderImageProvider
   @protected
   Future<Uint8List> loadOriginal(chunkEvents, checkStop) async {
     Uint8List? imageBytes;
-    if (imageKey.startsWith('file://')) {
+    if(imageKey.startsWith(DownloadCbz.prefix)){imageBytes=await DownloadCbz.read(imageKey);}else if (imageKey.startsWith('file://')) {
       var file = File(imageKey);
       if (await file.exists()) {
         imageBytes = await readLocalPage(file);
@@ -408,6 +420,9 @@ class ReaderImageProvider
       "${translationKey == null ? '' : '@tr:$translated'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
       "${enhancementVariant.isEmpty ? '' : '@ac:$enhancementVariant'}"
+      // An unenhanced cache hit bypasses load(), including queue submission.
+      // Reopening a cancelled page must give it a new chance to run.
+      "${enhancementVariant.isNotEmpty && enhanceStamp == 0 ? '@session:$enhancementSession' : ''}"
       "${preferRaw ? '~raw' : ''}";
 
   /// [key] carries resize/translation state that never reaches the disk entry,

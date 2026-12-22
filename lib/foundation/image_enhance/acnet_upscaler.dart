@@ -276,12 +276,13 @@ class AcnetUpscaler {
   /// Returns immediately: the caller keeps showing the original, and
   /// [upgraded] fires when the sharp copy is on disk.
   void enqueue({
+    required int? session,
     required String cacheKey,
     required int page,
     required Uint8List bytes,
     String? chapterEid,
   }) {
-    if (!isEnabled || bytes.isEmpty) return;
+    if (!ownsSession(session) || !isEnabled || bytes.isEmpty) return;
     if (_currentChapter != null &&
         chapterEid != null &&
         chapterEid != _currentChapter) {
@@ -310,12 +311,48 @@ class AcnetUpscaler {
     unawaited(_pump());
   }
 
-  /// Starts a fresh status batch (chapter changed) so the bottom-left bar
-  /// measures this chapter instead of the whole session.
-  void resetSession() {
+  // Episode ids (often just "0") repeat across books. A late decode must
+  // never be able to restart inference after back, even on a rapid reopen.
+  int _nextSession = 0;
+  int? _readerSession;
+
+  bool ownsSession(int? session) => session != null && session == _readerSession;
+
+  int beginReaderSession() {
+    final previous = _readerSession;
+    if (previous != null) endReaderSession(previous);
+    _currentChapter = null;
+    _currentPage = 0;
+    _currentTextureKey = null;
+    _enhancedPages.clear();
     _sessionProcessed = 0;
     _sessionBatch = 0;
-    _bump();
+    _lastPreempt = null;
+    return _readerSession = ++_nextSession;
+  }
+
+  /// Stop at pop, before the route's exit animation exposes the cover grid.
+  /// Keep completed results and their disk writes. An aborted pass is neither
+  /// a failed page nor a preemption to retry in the next book.
+  void endReaderSession(int session) {
+    if (!ownsSession(session)) return;
+    _readerSession = null;
+    final active = _activeRequest;
+    if (active != null) {
+      if (_useNcnn) AcnetNcnn.instance?.requestAbort();
+      _inflight.remove(active.key);
+      _ratio.remove(active.key);
+    }
+    Log.info('AcnetUpscaler',
+        'reader closed active=$_activePage queued=${_queue.length}');
+    _activeRequest = null;
+    _activePage = -1;
+    _activeProgress = 0;
+    _queue.clear();
+    _landingQueue.clear();
+    _cacheTextureWant.clear();
+    _swapPending = false;
+    resumeAfterScroll();
   }
 
   /// Chapter (episode id) whose pages are on screen. Requests from another
@@ -746,7 +783,7 @@ class AcnetUpscaler {
     int height = 0,
     int page = 0,
   }) {
-    if (!isEnabled || !PageTextureSlots.isAvailable) return;
+    if (_readerSession == null || !isEnabled || !PageTextureSlots.isAvailable) return;
     // Do not swap a page from its bitmap to an external texture while the view
     // is moving. The fill completes asynchronously and calls _bump(), which
     // rebuilds the page; starting one mid-drag makes images visibly change
@@ -799,19 +836,22 @@ class AcnetUpscaler {
     int height, {
     int page = 0,
   }) async {
+    final session = _readerSession;
     final previous = _cacheFillGate;
     final gate = Completer<void>();
     _cacheFillGate = gate.future;
     await previous;
     try {
+      if (!ownsSession(session)) return;
       final file = File('$_cacheDir/$key.png');
       final exists = await file.exists();
+      if (!ownsSession(session)) return;
       if (!exists) {
         _cacheTextureMissing.add(key);
         return;
       }
       final token = _allocateToken(key, page: page);
-      if (!await _reserveTextureSlot(key)) {
+      if (!await _reserveTextureSlot(key) || !ownsSession(session)) {
         _dropTextureMapping(key);
         return;
       }
@@ -822,7 +862,7 @@ class AcnetUpscaler {
         height,
       );
       Log.info('ReaderTexture', 'cache fill $key put=$ok token=$token');
-      if (!ok) {
+      if (!ok || !ownsSession(session)) {
         _dropTextureMapping(key);
         return;
       }
@@ -943,6 +983,7 @@ class AcnetUpscaler {
           }
           ncnn.setCoolSleepMs(cool);
         }
+        final session = _readerSession;
         _activePage = request.page;
         _activeProgress = 0;
         _activeRequest = request;
@@ -966,9 +1007,12 @@ class AcnetUpscaler {
           _activeRequest = null;
           _activePage = -1;
           _activeProgress = 0;
-          _sessionProcessed++;
-          _bump();
+          if (ownsSession(session)) {
+            _sessionProcessed++;
+            _bump();
+          }
         }
+        if (!ownsSession(session)) continue;
         // Let this page's swap reach the reader before the model submits the
         // next tile batch: the two compete for the GPU, and a swap that lands
         // behind a 27~50 ms submit_and_wait stalls the frame that draws it.
@@ -978,7 +1022,8 @@ class AcnetUpscaler {
           await Future<void>.delayed(const Duration(milliseconds: 16));
           settleFrames++;
         }
-        if (aborted) {
+        if (aborted && ownsSession(session) &&
+            request.chapterEid == _currentChapter) {
           // The page lost its turn (the reader moved on). Put it back rather
           // than losing it: the bytes are still in memory. Two preemptions on
           // one page means it keeps being fought over, so drop it instead of
@@ -1146,7 +1191,7 @@ class AcnetUpscaler {
     // immediately instead of waiting for the page to finish.
     AcnetNcnn.instance?.setUiBusy(value);
     Log.info('AcnetUpscaler', value ? 'paused for scrolling' : 'resumed');
-    if (!value) {
+    if (!value && instance._readerSession != null) {
       // The view has been still for a moment: admit the page the reader is on,
       // and only that one, so a single page swaps instead of every visible one.
       if (instance._enhancedPages.add(instance._currentPage)) {
@@ -1215,7 +1260,9 @@ class AcnetUpscaler {
     var holding = false;
     try {
       while (_landingQueue.isNotEmpty) {
+        final session = _readerSession;
         await Future<void>.delayed(const Duration(milliseconds: 32));
+        if (_landingQueue.isEmpty || !ownsSession(session)) continue;
         // Landing a page swaps what the reader draws, and both the copy into
         // the slot and the rebuild that follows cost a frame or two. While the
         // user is scrolling the base image is already on screen, so the swap
@@ -1269,6 +1316,7 @@ class AcnetUpscaler {
             }
           }
         }
+        if (!ownsSession(session)) continue;
         _enhancedPages.add(landing.page);
         // Only announce the page that actually landed.
         //
@@ -1499,15 +1547,17 @@ class AcnetUpscaler {
   Future<void> warmup() async {
     final param = _ncnnParamPath;
     final bin = _ncnnBinPath;
-    if (!_useNcnn || param == null || bin == null) return;
+    final session = _readerSession;
+    if (session == null || !_useNcnn || param == null || bin == null) return;
     final worker = await _ensureWorker();
+    if (!ownsSession(session)) return;
     worker.warmup(paramPath: param, binPath: bin);
     // The first reader open is also the first moment both the model and a GPU
     // context exist, so measure the device here. It costs one page of work and
     // only runs until a tier is stored.
     if (tier == AcnetTier.unknown ||
         _benchmarkVersion != _storedBenchmarkVersion) {
-      unawaited(_benchmarkWhenQuiet());
+      unawaited(_benchmarkWhenQuiet(session));
     }
   }
 
@@ -1524,8 +1574,9 @@ class AcnetUpscaler {
   /// 2026-11-17: 以前在开章 600ms 就同步跑（800x1100 跑两遍 ≈ 两页的 GPU 工作），
   /// 正好撞在「进阅读器 2~3 秒后就开始滑」的窗口上，是开头那几帧的主要争用来源。
   /// 现在等静止（`!_paused`）再跑，最多等 30s；用户一直在滑就干脆不算。
-  Future<void> _benchmarkWhenQuiet() async {
+  Future<void> _benchmarkWhenQuiet(int session) async {
     for (var i = 0; i < 60; i++) {
+      if (!ownsSession(session)) return;
       if (_paused) {
         await Future.delayed(const Duration(milliseconds: 500));
         continue;
@@ -1674,8 +1725,9 @@ class AcnetUpscaler {
     // Never run the model against an active scroll: dropped frames cost more
     // than one page staying at its original resolution.
     if (_paused) return null;
+    final session = _readerSession;
     final modelPath = await ensureModel();
-    if (modelPath == null) return null;
+    if (modelPath == null || session != _readerSession) return null;
 
     final key = _keyOf(cacheKey);
     // Already enhanced (or already given up on) this session: the reader has
@@ -1684,6 +1736,7 @@ class AcnetUpscaler {
     final cacheFile = File('$_cacheDir/$key.png');
     try {
       if (await cacheFile.exists()) {
+        if (session != _readerSession) return null;
         _publishCacheHit(key);
         Log.info(
           'ReaderIO',
@@ -1697,7 +1750,7 @@ class AcnetUpscaler {
       // A corrupt cache entry is simply regenerated below.
     }
 
-    if (!_inflight.add(key)) return null;
+    if (session != _readerSession || !_inflight.add(key)) return null;
     final started = DateTime.now();
     try {
       // Decoding stays here: `dart:ui` does it natively in ~25 ms, while a
@@ -1706,6 +1759,7 @@ class AcnetUpscaler {
       // (The worker keeps an `encodedSource` path, but it is not used by default.)
       final budget = _outputPixelBudget;
       final source = await _decode(bytes, budget);
+      if (session != _readerSession) return null;
       if (source == null) {
         _markFailed(key);
         return null;
@@ -1737,10 +1791,11 @@ class AcnetUpscaler {
       // path instead of showing another page's texture.
       if (usedNcnn) {
         await _reserveTextureSlot(key);
+        if (session != _readerSession) return null;
       }
 
       void report(int done, int total) {
-        if (total <= 0) return;
+        if (total <= 0 || session != _readerSession) return;
         final ratio = (done / total).clamp(0.0, 1.0);
         _ratio[key] = ratio;
         _activeProgress = ratio;
@@ -1759,6 +1814,7 @@ class AcnetUpscaler {
       late AcnetUpscaleResult result;
       try {
         result = await _runJob(job, report);
+        if (session != _readerSession) return null;
         if (result.skipped) {
           if (!_warnedTooLarge &&
               result.sourceWidth * result.sourceHeight > _maxPixels) {
@@ -1773,6 +1829,7 @@ class AcnetUpscaler {
           return null;
         }
       } on AcnetException catch (e) {
+        if (session != _readerSession) return null;
         // A preempted pass is not a failure: the queue puts the page back.
         if (e.message == AcnetNcnn.abortMessage) rethrow;
         if (usedNcnn) {
@@ -1787,11 +1844,13 @@ class AcnetUpscaler {
           final ortJob = buildJob();
           try {
             result = await _runJob(ortJob, report);
+            if (session != _readerSession) return null;
             if (result.skipped) {
               _markFailed(key);
               return null;
             }
           } on AcnetException catch (e2) {
+            if (session != _readerSession) return null;
             Log.error('AcnetUpscaler', e2.message);
             _markFailed(key);
             return null;
@@ -1839,6 +1898,7 @@ class AcnetUpscaler {
       );
       return pixels;
     } catch (e, s) {
+      if (session != _readerSession) return null;
       // A preempted pass must reach the queue so the page can be put back;
       // marking it failed would leave it at the original resolution for good.
       if (e is AcnetException && e.message == AcnetNcnn.abortMessage) rethrow;
@@ -2038,16 +2098,23 @@ class AcnetUpscaler {
     AcnetJob job,
     void Function(int done, int total) report,
   ) async {
+    final session = _readerSession;
+    void checkSession() {
+      if (session != _readerSession) throw AcnetException(AcnetNcnn.abortMessage);
+    }
     try {
       final worker = await _ensureWorker();
+      checkSession();
       return await worker.upscale(job, onProgress: report);
     } on AcnetException catch (e) {
       // An interrupted pass is not a broken worker: restarting it here would
       // run the same page again immediately.
       if (e.message == AcnetNcnn.abortMessage) rethrow;
+      checkSession();
       Log.warning('AcnetUpscaler', 'Worker failed, restarting: ${e.message}');
       _dropWorker();
       final worker = await _ensureWorker();
+      checkSession();
       return worker.upscale(job, onProgress: report);
     }
   }

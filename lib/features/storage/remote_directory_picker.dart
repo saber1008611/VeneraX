@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:venera/components/components.dart' show NaviPane;
 import 'package:venera/utils/translations.dart';
 import 'package:venera/network/remote_storage/remote_storage.dart';
 
@@ -83,7 +84,24 @@ class _RemoteDirectoryPickerState extends State<RemoteDirectoryPicker> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text('Select Remote Directory'.tl)),
+    appBar: AppBar(
+      title: Text('Select Remote Directory'.tl),
+      actions: [
+        Padding(
+          padding: const EdgeInsetsDirectional.only(end: 12),
+          child: FilledButton(
+            onPressed: !widget.multiSelect && _selected.isEmpty
+                ? null
+                : () {
+                    if (ModalRoute.of(context)?.isCurrent == true) {
+                      Navigator.pop(context, List<String>.of(_selected));
+                    }
+                  },
+            child: Text('Done'.tl),
+          ),
+        ),
+      ],
+    ),
     body: SafeArea(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -91,7 +109,7 @@ class _RemoteDirectoryPickerState extends State<RemoteDirectoryPicker> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             child: Text(
-              'Current path: @path'.tlParams({'path': _directory}),
+              '@count folders selected'.tlParams({'count': _selected.length}),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodySmall,
@@ -114,6 +132,9 @@ class _RemoteDirectoryPickerState extends State<RemoteDirectoryPicker> {
                     .where((entry) => entry.isDirectory)
                     .toList();
                 return ListView(
+                  padding: EdgeInsets.only(
+                    bottom: NaviPane.scrollBottom(context),
+                  ),
                   children: [
                     if (_directory != '/')
                       ListTile(
@@ -136,32 +157,6 @@ class _RemoteDirectoryPickerState extends State<RemoteDirectoryPicker> {
                   ],
                 );
               },
-            ),
-          ),
-          const Divider(height: 1),
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '@count folders selected'.tlParams({
-                      'count': _selected.length,
-                    }),
-                  ),
-                ),
-                const SizedBox(width: 16),
-                FilledButton(
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(112, 52),
-                  ),
-                  onPressed: !widget.multiSelect && _selected.isEmpty
-                      ? null
-                      : () =>
-                            Navigator.pop(context, List<String>.of(_selected)),
-                  child: Text('Done'.tl),
-                ),
-              ],
             ),
           ),
         ],

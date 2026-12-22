@@ -8,6 +8,116 @@ const Set<PointerDeviceKind> _kTouchLikeDeviceTypes = <PointerDeviceKind>{
   PointerDeviceKind.unknown,
 };
 
+/// Only thin the estimator's history. Every event still reaches the drag
+/// position. A burst of same-timestamp updates can otherwise use all 20
+/// velocity samples in under 5 ms and fail Flutter's fling distance check.
+class ReaderVelocityTracker extends VelocityTracker {
+  ReaderVelocityTracker(super.kind) : super.withKind();
+
+  int? _lastSample;
+  @override
+  void addPosition(Duration time, Offset position) {
+    final micros = time.inMicroseconds;
+    final previous = _lastSample;
+    if (previous != null && micros >= previous && micros - previous < 2000) {
+      return;
+    }
+    _lastSample = micros;
+    super.addPosition(time, position);
+  }
+}
+
+/// Keep the velocity estimate consistent with [ReaderScrollController] on
+/// both the cover grid and the reading strip.
+final readerScrollBehavior = const AppScrollBehavior().copyWith(
+  scrollbars: false,
+  dragDevices: _kTouchLikeDeviceTypes,
+);
+
+class AppScrollBehavior extends MaterialScrollBehavior {
+  const AppScrollBehavior();
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) {
+    final platform = super.getScrollPhysics(context);
+    final view = context.widget;
+    if (view is! Scrollable ||
+        view.axis != Axis.vertical ||
+        view.controller is ReaderScrollController ||
+        view.controller is PageController ||
+        view.controller is FixedExtentScrollController ||
+        view.physics is AppTouchPhysics) {
+      return platform;
+    }
+    return AppTouchPhysics(parent: platform);
+  }
+
+  @override
+  GestureVelocityTrackerBuilder velocityTrackerBuilder(BuildContext context) {
+    final fallback = super.velocityTrackerBuilder(context);
+    final platform = getPlatform(context);
+    final native = platform == TargetPlatform.iOS || platform == TargetPlatform.macOS;
+    // Flutter asks for a tracker at pointer down, before the first delta.
+    // Capture the current setting once, separately for each scroll position.
+    return (event) {
+      if (context is StatefulElement && context.state is ScrollableState) {
+        final position = (context.state as ScrollableState).position;
+        if (position is! _PixelSnappedScrollPosition &&
+            position.axis == Axis.vertical) {
+          AppTouchPhysics._speed[position] =
+              event.kind == PointerDeviceKind.touch ? _listTouchSpeed() : null;
+        }
+      }
+      if (!native && (event.kind == PointerDeviceKind.touch ||
+          event.kind == PointerDeviceKind.mouse)) {
+        return ReaderVelocityTracker(event.kind);
+      }
+      return fallback(event);
+    };
+  }
+}
+
+/// Read both sides of the centre sliver in one pass. Each row already has a
+/// layout offset in strip coordinates, so the hot path needs neither GlobalKey
+/// lookups per row nor a walk up each page's render tree.
+@visibleForTesting
+({int first, int last, int? focus})? readerStripWindow(
+  RenderSliverMultiBoxAdaptor center, {
+  required int anchor,
+  required double offset,
+  required double viewportExtent,
+  required double readingLine,
+}) {
+  final viewport = center.parent;
+  if (viewport is! RenderViewport) return null;
+  final preceding = viewport.childBefore(center);
+  if (preceding is! RenderSliverMultiBoxAdaptor) return null;
+  int? first, last, focus;
+  final end = offset + viewportExtent;
+  final probe = offset + readingLine;
+  for (var side = 0; side < 2; side++) {
+    final forward = side == 0;
+    if (forward ? end <= 0 : offset >= 0) continue;
+    final list = forward ? center : preceding;
+    for (var row = list.firstChild; row != null; row = list.childAfter(row)) {
+      final data = row.parentData as SliverMultiBoxAdaptorParentData;
+      final distance = data.layoutOffset;
+      final index = data.index;
+      if (distance == null || index == null || !row.hasSize) return null;
+      final height = row.size.height;
+      final start = forward ? distance : -distance - height;
+      if (forward ? start >= end : start + height <= offset) break;
+      if (start + height <= offset || start >= end) continue;
+      final i = forward ? anchor + index : anchor - 1 - index;
+      if (first == null || i < first) first = i;
+      if (last == null || i > last) last = i;
+      if (start <= probe && probe < start + height) focus = i;
+    }
+  }
+  if (first == null || last == null) return null;
+  return (first: first, last: last, focus: focus);
+}
+
 const double _kChangeChapterOffset = 160;
 
 /// How far around the last resolved entry [_onScrollPositionSettled] looks
@@ -122,10 +232,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
   late final _scrollController = ReaderScrollController(
     devicePixelRatio: () => _devicePixelRatio,
     refreshRate: () => View.of(context).display.refreshRate,
+    handlesWheel: true,
     touchSpeed: () {
       if (isImageZoomed) return 1.0;
       final speed = reader.effectiveSetting('readerTouchSpeed');
-      return speed is num ? speed.toDouble() : 1.0;
+      return speed is num ? speed.toDouble() : 1.5;
     },
     enabled: () => _snapScrollToPixel,
     redistribute: () => _redistributeDeltas,
@@ -136,7 +247,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   var photoViewController = PhotoViewController();
 
   var isCTRLPressed = false;
-  static var _isMouseScrolling = false;
+
   var fingers = 0;
   bool disableScroll = false;
 
@@ -179,6 +290,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _ContinuousReaderEntry entry,
     ReaderImageProvider provider, {
     bool download = true,
+    int? idleGeneration,
   }) async {
     final pageKey = entry.imageKey!;
     if (!_canUseRawPageTexture(provider, pageKey)) return false;
@@ -186,10 +298,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
     try {
       final path = await resolveReaderRawFile(provider, download: download);
       if (!mounted || path == null) return false;
+      // A range read may outlive the entire next fling. Keep the encoded
+      // bytes, but let the current viewport decide what to upload.
+      if (idleGeneration != null && !_canWarm(idleGeneration)) return false;
       unawaited(enqueueReaderRawEnhancement(provider, path));
       final texture = await ReaderRawTexturePool.instance.prepare(
         provider: provider,
         path: path,
+        urgent: idleGeneration == null,
       );
       if (texture == null) return false;
       ComicImage.rememberPageSize(
@@ -287,7 +403,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   int _lastRawProtectDirection = 0;
 
-  void _protectRawTexturesAround(_ContinuousReaderEntry entry) {
+  void _protectRawTexturesAround(
+    _ContinuousReaderEntry entry,
+    (int, int)? visibleRows,
+  ) {
     if (!_useRawPageTextures || !App.isAndroid) return;
     // Every page whose box is actually on screen, plus the pages the finger is
     // heading towards.
@@ -301,7 +420,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // 900 px preview or a spinner before snapping to their texture, and as one
     // page losing its texture 8 times inside a single drag. Each of those is a
     // visible change of the picture at the seam — exactly where the eye is.
-    final visible = _visibleEntryRange();
+    final visible = visibleRows ?? _visibleEntryRange();
     final visibleFirst = visible?.$1 ?? -1;
     final visibleLast = visible?.$2 ?? -1;
     final direction = _scrollDirection;
@@ -371,8 +490,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       wanted.add(provider.key);
       if (keys.length < protectLimit) keys.add(provider.key);
     }
-    ReaderRawTexturePool.instance.setProtectedKeys(keys);
-    ReaderRawTexturePool.instance.setWantedKeys(wanted);
+    ReaderRawTexturePool.instance.updateWindow(keys, wanted);
   }
 
   /// Reader-wide "图片缩放" factor from the slider of the same key (a
@@ -559,7 +677,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       final imgs = reader.images ?? const <String>[];
       _entries = [
         ..._imageEntries(reader.chapter, imgs),
-        if (reader.showChapterCommentsAtEnd)
+        if (reader.showChapterCommentsAtEnd || reader._canContinueCloud)
           _ContinuousReaderEntry.separator(
             chapter: reader.chapter,
             hasNext: reader.visibleChapterFrom(reader.chapter, 1) != null,
@@ -868,7 +986,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   bool get seamlessChapterReading =>
       reader.mode.isContinuous &&
-      reader.widget.chapters != null &&
+      reader.book.chapters != null &&
       reader.maxChapter > 1 &&
       appdata.settings.getReaderSetting(
             reader.cid,
@@ -885,7 +1003,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       WebDavLibrarySource.isCloudLibrarySourceKey(reader.type.sourceKey);
 
   String _chapterTitle(int chapter) {
-    return reader.widget.chapters?.titles.elementAtOrNull(chapter - 1) ??
+    return reader.book.chapters?.titles.elementAtOrNull(chapter - 1) ??
         'Chapter @ep'.tlParams({'ep': chapter});
   }
 
@@ -1004,10 +1122,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // position compensation (and no "has the user scrolled yet" gate) is needed
     // — this is exactly the jump that the rewrite removes.
     final future = _loadContinuousChapterImages(chapter)
+        .whenComplete(() {
+          _continuousChapterLoads.remove(chapter);
+        })
         .then((images) {
           if (!mounted) {
             return;
           }
+          if (images.isEmpty) throw 'This chapter has no readable pages'.tl;
           setState(() {
             _continuousChapterImages[chapter] = images;
             _continuousChapterErrors.remove(chapter);
@@ -1028,12 +1150,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
             _continuousChapterErrors[chapter] = e.toString();
             _rebuildEntries();
           });
-        })
-        .whenComplete(() {
-          _continuousChapterLoads.remove(chapter);
-          if (mounted) {
-            setState(_rebuildEntries);
-          }
         });
     _continuousChapterLoads[chapter] = future;
     _rebuildEntries();
@@ -1048,7 +1164,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// pin exact instead of an estimate.
   void _measureChapterSizes(int chapter, List<String> images) {
     final sourceKey = reader.type.comicSource?.key;
-    final eid = reader.widget.chapters?.ids.elementAtOrNull(chapter - 1) ?? '0';
+    final eid = reader.book.chapters?.ids.elementAtOrNull(chapter - 1) ?? '0';
     unawaited(
       ComicImage.measureChapterFromCache(
         images,
@@ -1060,9 +1176,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // only a fraction of them. Warm a bounded prefix at preload priority so
     // their sizes are known before the sliver pins their heights. Online
     // sources are skipped inside [RemoteSizePrefetch.run].
+    // Entering the previous volume from below needs its last images first.
+    final back = chapter < reader.chapter;
     unawaited(
       RemoteSizePrefetch.run(
-        images,
+        back ? images.reversed.take(3).toList(growable: false) : images,
         startPage: 0,
         isCurrent: () => mounted && identical(_continuousChapterImages[chapter], images),
         sourceKey: sourceKey,
@@ -1078,13 +1196,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
           reader.cid,
           reader.type,
           chapter,
-          reader.widget.chapters,
+          reader.book.chapters,
         )) {
-      return LocalManager().getImages(reader.cid, reader.type, chapter);
+      return LocalManager().getImages(reader.cid, reader.type, chapter,direct:true);
     }
-    final chapterId = reader.widget.chapters?.ids.elementAtOrNull(chapter - 1);
+    final chapterId = reader.book.chapters?.ids.elementAtOrNull(chapter - 1);
     final res = await reader.type.comicSource!.loadComicPages!(
-      reader.widget.cid,
+      reader.book.cid,
       chapterId,
     );
     if (res.error) {
@@ -1093,7 +1211,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     return res.data;
   }
 
-  void _syncReaderLocation(_ContinuousReaderEntry entry) {
+  void _syncReaderLocation(
+    _ContinuousReaderEntry entry,
+    (int, int)? visibleRows,
+  ) {
     if (!entry.isImage) {
       return;
     }
@@ -1112,7 +1233,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // without it, the cost is not here.
     if (!ReaderJitterProbe.flag('noprotect', fallback: false)) {
       AcnetUpscaler.instance.setCurrentPage(entry.page);
-      _protectRawTexturesAround(entry);
+      _protectRawTexturesAround(entry, visibleRows);
     }
     // Only rebuild the scaffold when the logical location actually changes.
     // The scroll listener fires at sub-frame frequency; calling
@@ -1146,6 +1267,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   Timer? _textureWarmTimer;
   bool _warmingTextures = false;
+  int _warmGeneration = 0;
+
+  bool _canWarm(int generation) =>
+      mounted &&
+      generation == _warmGeneration &&
+      _scrollController.hasClients &&
+      !_pageMotion(_scrollController.position).value &&
+      !AcnetUpscaler.activelyScrolling;
 
   /// Coalesces the toolbar rebuild so a fling does not rebuild the reader
   /// subtree on every page it passes.
@@ -1175,19 +1304,18 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   Future<void> _warmAheadTextures() async {
-    if (!mounted || _warmingTextures || !_scrollController.hasClients) return;
-    if (_scrollController.position.isScrollingNotifier.value) return;
+    final generation = _warmGeneration;
+    if (_warmingTextures || !_canWarm(generation)) return;
     _warmingTextures = true;
     try {
       final base =
           _lastResolvedIndex ?? _indexOfEntry(reader.chapter, reader.page);
       if (base < 0) return;
       final lookAhead = _isCloudLibraryReader ? 1 : 2;
-      final last = math.min(base + lookAhead, _entries.length - 1);
-      for (var i = base + 1; i <= last; i++) {
-        if (!mounted || _scrollController.position.isScrollingNotifier.value) {
-          break;
-        }
+      final direction = _isCloudLibraryReader ? _cloudDirection : 1;
+      for (var distance = 1; distance <= lookAhead; distance++) {
+        final i = base + distance * direction;
+        if (!_canWarm(generation) || i < 0 || i >= _entries.length) break;
         final entry = _entries[i];
         if (!entry.isImage || entry.imageKey == null) continue;
         final provider = _createImageProviderFromKey(
@@ -1202,7 +1330,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
             entry,
             provider,
             download: false,
+            idleGeneration: generation,
           );
+          if (!_canWarm(generation)) break;
           if (prepared) {
             await Future<void>.delayed(const Duration(milliseconds: 80));
             continue;
@@ -1237,6 +1367,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   void _onScroll() {
     _textureWarmTimer?.cancel();
+    _textureWarmTimer = null;
     if (_scrollController.hasClients) {
       final now = DateTime.now().microsecondsSinceEpoch;
       final pixels = _scrollController.position.pixels;
@@ -1520,8 +1651,30 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // does — a page is thousands of pixels tall while the probe advances a few
     // hundred pixels per frame — so one render-box read answers this frame
     // instead of walking every loaded entry.
+    (int, int)? visibleRows;
+    if (direct) {
+      final center = _centerKey.currentContext?.findRenderObject();
+      if (center is RenderSliverMultiBoxAdaptor) {
+        final span = readerStripWindow(
+          center,
+          anchor: _anchorIndex,
+          offset: _scrollController.position.pixels,
+          viewportExtent: box.size.height,
+          readingLine: probe,
+        );
+        if (span != null && span.first >= 0 && span.last < _entries.length) {
+          visibleRows = (span.first, span.last);
+          final index = span.focus;
+          if (index != null && resolvable(index)) {
+            resolvedIndex = index;
+            resolvedEntry = _entryWithCommentsFallback(index);
+            resolvedComments = _entries[index].isSeparator;
+          }
+        }
+      }
+    }
     final cachedIndex = _lastResolvedIndex;
-    if (cachedIndex != null &&
+    if (resolvedEntry == null && cachedIndex != null &&
         cachedIndex < _entries.length &&
         resolvable(cachedIndex)) {
       final geo = extentOf(cachedIndex);
@@ -1616,7 +1769,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
     );
     _readingComments = onComments;
     if (!current.isImage) return;
-    _syncReaderLocation(current);
+    _syncReaderLocation(current, visibleRows);
+    if (_isCloudLibraryReader && !reader.showChapterCommentsAtEnd &&
+        _entries.last.isSeparator && !_entries.last.hasNext &&
+        _entries.last.chapter == reader.chapter &&
+        _itemKeyFor(reader.chapter, 0).currentContext != null &&
+        pos.extentAfter < .5 && pos.extentBefore > 0 && !isZoomedIn) {
+      reader._advanceCloud(stillAtEdge: () => mounted &&
+          _scrollController.hasClients && _scrollController.position.extentAfter < .5);
+    }
     if (seamlessChapterReading) {
       _maybeLoadAroundCurrent(current);
       _cacheAround(current);
@@ -1664,7 +1825,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // Near the end -> ensure next chapter.
     if (current.page >= chapterImages.length - _kNextChapterLeadPages) {
       final next = reader.visibleChapterFrom(current.chapter, 1);
-      if (next != null) {
+      if (next != null &&
+          !_continuousPrefetchedChapterHeads.contains(next) &&
+          !_continuousChapterLoads.containsKey(next) &&
+          !_continuousChapterErrors.containsKey(next)) {
         unawaited(
           _ensureContinuousChapterLoaded(next).then((_) {
             if (mounted) _prefetchContinuousChapterHead(next);
@@ -1683,9 +1847,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
         ? _scrollController.position
         : null;
     final movedUp = position != null && position.pixels < -0.5;
-    if (current.page <= edge + 1 && (current.page > 1 || movedUp)) {
+    final needPrevious = _isCloudLibraryReader
+        ? _scrollDirection < 0 || (movedUp && current.page == 1)
+        : current.page > 1 || movedUp;
+    if (current.page <= edge + 1 && needPrevious) {
       final prev = reader.visibleChapterFrom(current.chapter, -1);
-      if (prev != null) {
+      if (prev != null &&
+          !_continuousChapterImages.containsKey(prev) &&
+          !_continuousChapterLoads.containsKey(prev) &&
+          !_continuousChapterErrors.containsKey(prev)) {
         _ensureContinuousChapterLoaded(prev);
       }
     }
@@ -1710,15 +1880,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       pages.add(entry.page);
       final pairImageKey = entry.pairImageKey;
       if (pairImageKey != null && entry.pairPage > 0) {
-        _preDownloadImageEntry(
-          _ContinuousReaderEntry.image(
-            chapter: chapter,
-            page: entry.pairPage,
-            imageKey: pairImageKey,
-          ),
-          context,
-          priority: ImageLoadQueue.preload,
-        );
+        // _preDownloadImageEntry already includes the paired page.
         pages.add(entry.pairPage);
       }
     }
@@ -1770,11 +1932,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   void onPointerSignal(PointerSignalEvent event) {
     if (event is PointerScrollEvent) {
-      if (!_isMouseScrolling) {
-        setState(() {
-          _isMouseScrolling = true;
-        });
-      }
+      if (!scrollController.hasClients) return;
       if (isCTRLPressed) {
         return;
       }
@@ -2019,6 +2177,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   void _onAutoScrollReachedEnd() {
+    if (reader._advanceCloud()) return;
     if (seamlessChapterReading) {
       final last = _entries.lastOrNull;
       if (last == null || !last.hasNext) {
@@ -2108,6 +2267,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// Entry [_cacheAround] last ran for; the scroll listener settles every
   /// frame, and the entry list scan is wasted while the page has not moved.
   int _lastCacheAroundChapter = -1;
+  int _cloudDirection = 1;
   int _lastCacheAroundPage = -1;
 
   /// Entry index [_cacheAround] last downloaded around, used to tell a page
@@ -2123,8 +2283,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
   ///
   /// Decoding ahead *during* a fling was tried before and made seamless mode
   /// choppier (issue #260): every page the window slid over decoded mid-fling.
-  /// Gating on [AcnetUpscaler.busy] keeps the work in the gaps between flings,
-  /// which is where mihon-webdav puts its prefetch too.
+  /// Recheck the gesture after asynchronous reads, including the slow tail
+  /// and the hold between two drags.
   void _scheduleIdlePrecache(_ContinuousReaderEntry current) {
     _idlePrecacheTimer?.cancel();
     _idlePrecacheTimer = Timer(const Duration(milliseconds: 350), () {
@@ -2144,7 +2304,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final reader = context.reader;
     if (reader.mode != ReaderMode.continuousTopToBottom) return null;
     final eid =
-        reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ?? '0';
+        reader.book.chapters?.ids.elementAtOrNull(reader.chapter - 1) ?? '0';
     final diskKey = ImageDownloader.imageCacheKey(
       imageKey,
       reader.type.comicSource?.key,
@@ -2155,8 +2315,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   Future<void> _precacheAheadIdle(_ContinuousReaderEntry current) async {
-    if (!mounted) return;
-    if (AcnetUpscaler.activelyScrolling) {
+    if (!mounted || !_scrollController.hasClients) return;
+    final generation = _warmGeneration;
+    if (!_canWarm(generation)) {
       // Only an actual movement is a reason to stay off the raster thread.
       // `busy` also covers [AcnetUpscaler.holdAfterOpen], which parks the model
       // for 2.5 s after opening a chapter; treating that as busy meant the
@@ -2167,6 +2328,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       return;
     }
     final idx = _indexOfEntry(current.chapter, current.page);
+    if (idx < 0) return;
     _preDownloadAround(idx);
     // How many pages to prepare is a property of the device, not a constant:
     // a page costs one full-size texture upload on the raster thread, so a slow
@@ -2183,10 +2345,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
         : math.max(AcnetUpscaler.instance.idleWindow, 1);
     if (window <= 0) return;
     var decoded = 0;
-    for (var i = idx + 1; i < _entries.length && decoded < window; i++) {
+    final step = _isCloudLibraryReader ? _cloudDirection : 1;
+    for (var i = idx + step;
+        i >= 0 && i < _entries.length && decoded < window;
+        i += step) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
-      if (!mounted || AcnetUpscaler.activelyScrolling) return;
+      if (!_canWarm(generation)) return;
       final rawProvider = _createImageProviderFromKey(
         entry.imageKey!,
         context,
@@ -2194,19 +2359,23 @@ class _ContinuousModeState extends State<_ContinuousMode>
         chapter: entry.chapter,
         preferRaw: true,
       );
-      if (await _prepareRawPageTexture(entry, rawProvider)) {
+      if (await _prepareRawPageTexture(
+        entry,
+        rawProvider,
+        idleGeneration: generation,
+      )) {
         decoded++;
         continue;
       }
+      if (!_canWarm(generation)) return;
       final provider = await _precacheImageEntry(entry, context);
       decoded++;
       // Decoding is only half of what a cold page costs: the texture upload
       // happens on the frame the page is first *drawn*, 24~26 ms of raster work
       // on the tablet. Pay it here, while nothing is moving, instead of in the
       // middle of the next fling. See [ImageTextureWarmer].
-      if (provider == null || !mounted || AcnetUpscaler.activelyScrolling) {
-        continue;
-      }
+      if (!_canWarm(generation)) return;
+      if (provider == null) continue;
       final warmMs = await ImageTextureWarmer.warm(provider);
       if (warmMs != null) {
         Log.info('ReaderWarmup', 'page=${entry.page} upload=${warmMs}ms');
@@ -2221,79 +2390,61 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// [precacheImage] bypassed that and ran mid-fling on every page the window
   /// slid over, which is what made seamless mode feel choppier (issue #260).
   ///
-  /// The window itself is downloaded by [_precacheAheadIdle], not here. Filling
-  /// it on every page change queued a hundred requests behind the four download
-  /// slots while the reader was moving (measured: 160 waiting, a visible page
-  /// waiting 10~50 s for its turn), and the pages being queued for were ones
-  /// the fling had already gone past.
+  /// Keep a short directional window while a cloud book is moving.
+  /// [_precacheAheadIdle] fills the rest after the reader settles.
   void _cacheAround(_ContinuousReaderEntry current) {
     if (current.chapter == _lastCacheAroundChapter &&
         current.page == _lastCacheAroundPage) {
       return;
     }
     PerfProbe.mark('cacheAround');
-    // The visible page is already downloading; this listener only learns its
-    // header size so its layout height is right before the codec finishes.
-    // The visible page must not start life as a preload. `loadComicImage`
-    // deduplicates streams by cache key, so if this call grabs the slot first
-    // the reader's own provider reuses a preload-priority download and the
-    // visible page waits behind every other preload. Ask for it at page
-    // priority; the provider then reuses that stream.
+    final cloud = _isCloudLibraryReader;
+    if (cloud) {
+      final previous = _lastCacheAroundChapter == current.chapter
+          ? _lastCacheAroundPage
+          : -1;
+      if (previous > 0) _cloudDirection = current.page > previous ? 1 : -1;
+    }
+    final direction = cloud ? _cloudDirection : 1;
+    _lastCacheAroundChapter = current.chapter;
+    _lastCacheAroundPage = current.page;
+    ImageLoadQueue.noteVisible(
+      reader.book.chapters?.ids.elementAtOrNull(current.chapter - 1) ?? '0',
+      current.page,
+    );
     _preDownloadImageEntry(current, context, priority: ImageLoadQueue.page);
-    // The pages directly above and below are the ones whose reflow would move
-    // what is on screen, and they are the next to be laid out. Ask for their
-    // sizes before they enter the cache extent. `_preDownloadAround` skips the
-    // neighbours it already asked for, so this does not duplicate a request.
     final currentIndex = _indexOfEntry(current.chapter, current.page);
-    for (var step = -1; step <= 1; step += 2) {
-      for (
-        var i = currentIndex + step;
-        i >= 0 && i < _entries.length;
-        i += step
-      ) {
+    if (currentIndex < 0) return;
+    for (final step in [direction, -direction]) {
+      for (var i = currentIndex + step; i >= 0 && i < _entries.length; i += step) {
         final entry = _entries[i];
         if (!entry.isImage) continue;
-        final cacheKey = '${entry.chapter}:${entry.page}:${entry.imageKey}';
-        if (_continuousCachedImages.add(cacheKey)) {
+        final urgent = cloud ? step == direction : step < 0;
+        final fresh = _continuousCachedImages.add(
+          '${entry.chapter}:${entry.page}:${entry.imageKey}',
+        );
+        if (fresh || (cloud && urgent)) {
           _preDownloadImageEntry(
             entry,
             context,
-            priority: step < 0 ? ImageLoadQueue.page : ImageLoadQueue.preload,
+            priority: urgent ? ImageLoadQueue.page : ImageLoadQueue.preload,
           );
         }
         break;
       }
     }
-    _lastCacheAroundChapter = current.chapter;
-    _lastCacheAroundPage = current.page;
-    ImageLoadQueue.noteVisible(
-      reader.widget.chapters?.ids.elementAtOrNull(current.chapter - 1) ?? '0',
-      current.page,
-    );
     final now = DateTime.now();
     final previous = _lastCacheAroundAt;
     _lastCacheAroundAt = now;
     _scheduleIdlePrecache(current);
-    // A page turn is at least a few hundred milliseconds of reading; anything
-    // faster is a fling, and a fling wants the frame budget, not the network.
-    if (previous != null &&
-        now.difference(previous) < const Duration(milliseconds: 400)) {
-      return;
-    }
-    // Network lead, not frame budget: the pages the reader will reach next.
-    //
-    // One page of lead was not enough. A page image takes 1.4~3.1 s to fetch
-    // (measured 2026-11-24 on the tablet) and a fast auto-scroll crosses one
-    // every 1.6 s, so the texture request for the next page started while its
-    // bytes were still arriving: the decode waited on the download, the page
-    // entered as a preview, and the swap to its texture then happened on
-    // screen. Filling `preCacheCount` pages here — the same window the idle
-    // pass fills, just also while moving — keeps the download off the critical
-    // path. The requests stay at [ImageLoadQueue.preload] priority (only ±2
-    // pages of the visible one are `page`), so they can never delay the row
-    // being read, and `_continuousCachedImages` keeps each page to one request.
-    var remaining = preCacheCount.clamp(2, 6);
-    for (var i = currentIndex + 1; i < _entries.length && remaining > 0; i++) {
+    final fast = previous != null &&
+        now.difference(previous) < const Duration(milliseconds: 400);
+    if (fast && !cloud) return;
+    // Keep network reads ahead even while flinging. Decode stays idle-only.
+    var remaining = preCacheCount.clamp(2, fast ? 3 : 6);
+    for (var i = currentIndex + direction;
+        i >= 0 && i < _entries.length && remaining > 0;
+        i += direction) {
       final entry = _entries[i];
       if (!entry.isImage) continue;
       remaining--;
@@ -2304,7 +2455,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           entry,
           context,
           priority: ImageLoadQueue.priorityFor(
-            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+            reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
                 '0',
             entry.page,
           ),
@@ -2327,7 +2478,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           entry,
           context,
           priority: ImageLoadQueue.priorityFor(
-            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+            reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
                 '0',
             entry.page,
           ),
@@ -2353,7 +2504,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
           entry,
           context,
           priority: ImageLoadQueue.priorityFor(
-            reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
+            reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ??
                 '0',
             entry.page,
           ),
@@ -2380,12 +2531,16 @@ class _ContinuousModeState extends State<_ContinuousMode>
         ),
       );
     }
-    if (previousPage != null && (current - previousPage).abs() > 1) {
-      // Flinging: see [_cacheAround]. The idle timer covers the window after.
-      return;
+    final cloud = _isCloudLibraryReader;
+    final fast = previousPage != null && (current - previousPage).abs() > 1;
+    if (fast && !cloud) return;
+    if (cloud && previousPage != null) {
+      _cloudDirection = current > previousPage ? 1 : -1;
     }
-    for (int i = current + 1; i <= current + preCacheCount; i++) {
-      if (i >= 1 && i <= reader.maxPage && _cachedPages.add(i)) {
+    final limit = cloud ? preCacheCount.clamp(2, fast ? 3 : 6) : preCacheCount;
+    for (int n = 1; n <= limit; n++) {
+      final i = current + n * (cloud ? _cloudDirection : 1);
+      if (i >= 1 && i <= reader.maxPage && (_cachedPages.add(i) || (cloud && n == 1))) {
         _preDownloadImage(
           i,
           context,
@@ -2435,7 +2590,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     _ContinuousReaderEntry entry,
   ) {
     if (entry.chapter > 0 && reader.showChapterCommentsAtEnd) {
-      final chapters = reader.widget.chapters!;
+      final chapters = reader.book.chapters!;
       final vertical = reader.mode == ReaderMode.continuousTopToBottom;
       final gestures = context.readerScaffold._gestureDetectorState;
       final comments = EmbeddedChapterCommentsPage(
@@ -2443,7 +2598,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         comicId: reader.cid,
         epId: chapters.ids.elementAt(entry.chapter - 1),
         source: reader.type.comicSource!,
-        comicTitle: reader.widget.name,
+        comicTitle: reader.book.name,
         chapterTitle: _chapterTitle(entry.chapter),
         scrollWithReader: vertical,
         chapterNavigation: _buildCommentsNavigation(entry),
@@ -2458,6 +2613,31 @@ class _ContinuousModeState extends State<_ContinuousMode>
         ),
       );
     }
+    // At the end of a cloud title the join is the next real page. Its
+    // fixed extent keeps the scroll position stable during a cold fetch.
+    if (entry.chapter > 0 && !entry.hasNext && _isCloudLibraryReader) {
+      return SizedBox.fromSize(
+        key: _itemKeyFor(entry.chapter, 0),
+        size: MediaQuery.sizeOf(context),
+        child: FutureBuilder<_CloudOpening?>(
+          future: reader._warmNextBook(),
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final opening = snapshot.data;
+            if (opening != null) return opening.preview();
+            if (reader._nextOpening != null) {
+              return Center(child: Text('No next chapter'.tl));
+            }
+            return Center(child: TextButton(
+              onPressed: () => setState(() => _scrollViewCache = null),
+              child: Text('Tap to retry'.tl),
+            ));
+          },
+        ),
+      );
+    }
     // chapter == 0 means this is a "previous chapter" separator at the top
     final isPrevChapterSeparator = entry.chapter == 0;
     final title = !entry.hasNext
@@ -2467,7 +2647,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         : 'Next Chapter'.tl;
     final subtitle = entry.hasNext && entry.nextChapter != null
         ? _chapterTitle(entry.nextChapter!)
-        : reader.widget.name;
+        : reader.book.name;
     final status = entry.error != null
         ? 'Tap to retry'.tl
         : entry.isLoading
@@ -2618,7 +2798,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// for the page that actually landed, so the rest keep their built subtree.
   int _entryUpgradeStamp(_ContinuousReaderEntry entry) {
     final eid =
-        reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+        reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
     final upscaler = AcnetUpscaler.instance;
     int stamp(String? key, int page) {
       if (key == null) return 0;
@@ -2728,7 +2908,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
       return null;
     }
     final eid =
-        reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+        reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
     final diskKey = ImageDownloader.imageCacheKey(
       key,
       reader.type.comicSource?.key,
@@ -2811,7 +2991,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     Widget imageOf(String key, int page) {
       final upscaler = AcnetUpscaler.instance;
       final eid =
-          reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+          reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
       final diskKey = ImageDownloader.imageCacheKey(
         key,
         reader.type.comicSource?.key,
@@ -2939,44 +3119,66 @@ class _ContinuousModeState extends State<_ContinuousMode>
       final bands = textureSlot == null && _widePageSplit == WidePageSplit.off
           ? _enhancedBandsOf(key, page)
           : null;
-      final _SharpLayerKind? kind = textureSlot != null
-          ? _SharpLayerKind.texture
+      final ReaderSharpLayerKind? kind = textureSlot != null
+          ? ReaderSharpLayerKind.texture
           : bands != null
-          ? _SharpLayerKind.bands
+          ? ReaderSharpLayerKind.bands
           : sharpStamp != 0
-          ? _SharpLayerKind.bitmap
+          ? ReaderSharpLayerKind.bitmap
           : null;
       // Even a page that has no enhanced copy yet keeps this shape. The raw
       // image therefore stays the same element when the enhanced copy lands,
       // instead of being torn down and resolved again (which is a blank frame
       // whenever the image cache no longer holds it).
-      return _PageLayers(
+      return ReaderPageLayers(
         page: page,
         base: raw,
         sharpKind: kind,
         // A texture or band layer paints its pixels the moment it is built;
         // only the bitmap variant has to tell us when its decode finished.
-        initiallyReady: kind != null && kind != _SharpLayerKind.bitmap,
+        initiallyReady: kind != null && kind != ReaderSharpLayerKind.bitmap,
         // Changes only when the enhanced copy itself changes. Re-using the
         // same value across rebuilds is what keeps the raw layer faded out.
         sharpIdentity: (variant, textureSlot?.textureId ?? sharpStamp),
-        // A page that finishes while the view is moving must not start a
-        // full-screen 120 ms opacity animation: that is a saveLayer plus a
-        // compositing pass on every frame of the fling. Snap instead; the
-        // fade is only worth it when the reader is still.
+        // Only hold a replacement if the full raw scan is already visible.
+        // A blank or preview must be allowed to become readable immediately.
+        deferWhile: () {
+          if (!_scrollController.hasClients) return null;
+          final moving = _pageMotion(_scrollController.position);
+          if (!moving.value) return null;
+          // Only the base widget counts. The newly decoded bitmap has
+          // the same page key and is registered in imageStates as well.
+          if (raw is ComicImage) {
+            for (final state in imageStates.whereType<_ComicImageState>()) {
+              if (state.mounted && identical(state.widget, raw) &&
+                  state._imageInfo != null && state._isOnScreen()) {
+                return moving;
+              }
+            }
+          } else {
+            for (final state in rawImageStates.whereType<_RawPageImageState>()) {
+              if (state.mounted && identical(state.widget, raw) &&
+                  (state._texture != null || state._fallbackState?._imageInfo != null) &&
+                  state._isOnScreen()) {
+                return moving;
+              }
+            }
+          }
+          return null;
+        },
         snapWhen: _snapLayerReveal,
         sharpBuilder: (onReady) {
           switch (kind) {
-            case _SharpLayerKind.texture:
+            case ReaderSharpLayerKind.texture:
               return PageTextureView(slot: textureSlot!);
-            case _SharpLayerKind.bands:
+            case ReaderSharpLayerKind.bands:
               return BandedPage(
                 data: bands!,
                 width: width,
                 height: height,
                 fit: BoxFit.contain,
               );
-            case _SharpLayerKind.bitmap:
+            case ReaderSharpLayerKind.bitmap:
               return bitmap(preferRaw: false, onImageReady: onReady);
             case null:
               return null;
@@ -3061,7 +3263,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   bool _snapLayerReveal() {
     if (AcnetUpscaler.activelyScrolling) return true;
     if (!_scrollController.hasClients) return false;
-    return _scrollController.position.isScrollingNotifier.value;
+    return _pageMotion(_scrollController.position).value;
   }
 
   Widget _scaleSingleImage(Widget child) {
@@ -3099,12 +3301,17 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // which is what says whether a 13 ms build was one page or five.
     PerfProbe.hit('entry');
     if (entry.isSeparator) {
+      // Building the reverse sliver's placeholder is not a request to open
+      // an earlier cloud volume. _maybeLoadAroundCurrent handles a real turn.
       if (seamlessChapterReading &&
           entry.hasNext &&
-          entry.nextChapter != null) {
-        Future.microtask(
-          () => _ensureContinuousChapterLoaded(entry.nextChapter!),
-        );
+          entry.nextChapter != null &&
+          entry.error == null &&
+          !entry.isLoading &&
+          (entry.chapter != 0 || !_isCloudLibraryReader)) {
+        Future.microtask(() {
+          if (mounted) _ensureContinuousChapterLoaded(entry.nextChapter!);
+        });
       }
       return _buildChapterJoinPage(context, entry);
     }
@@ -3136,7 +3343,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   }
 
   ScrollPhysics get _physics {
-    if (isCTRLPressed || _isMouseScrolling || disableScroll) {
+    if (isCTRLPressed || disableScroll) {
       return const NeverScrollableScrollPhysics();
     }
     return _SnapStopScrollPhysics(
@@ -3145,11 +3352,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
           : const BouncingScrollPhysics(),
     );
   }
-
-  ScrollBehavior get _scrollBehavior => const MaterialScrollBehavior().copyWith(
-    scrollbars: false,
-    dragDevices: _kTouchLikeDeviceTypes,
-  );
 
   Axis get _axis => reader.mode == ReaderMode.continuousTopToBottom
       ? Axis.vertical
@@ -3241,7 +3443,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         scrollDirection: _axis,
         reverse: _reverse,
         physics: _physics,
-        scrollBehavior: _scrollBehavior,
+        scrollBehavior: readerScrollBehavior,
         anchor: 0.0,
         scrollCacheExtent: ScrollCacheExtent.pixels(cacheExtent),
         slivers: [
@@ -3332,7 +3534,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
     // circuit the subtree entirely.
     final media = MediaQuery.sizeOf(context);
     final viewKey =
-        '${reader._contentRevision}_${MediaQuery.devicePixelRatioOf(context)}_'
+        '${reader._contentRevision}_${isCTRLPressed || disableScroll}_${MediaQuery.devicePixelRatioOf(context)}_'
         '${_pivotGeneration}_${_entries.length}_${_anchorIndex}_'
         '${reader.mode.key}_${media.width}x${media.height}_'
         '${_effectiveBuildScreens(preCacheCount.clamp(2, 6).toDouble()).toStringAsFixed(2)}';
@@ -3369,11 +3571,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         _autoScrollEndTimer?.cancel();
         _autoScrollEndTimer = null;
         _futurePosition = null;
-        if (_isMouseScrolling) {
-          setState(() {
-            _isMouseScrolling = false;
-          });
-        }
+
       },
       onPointerUp: (event) {
         AcnetUpscaler.noteScrollDragging(false);
@@ -3458,13 +3656,15 @@ class _ContinuousModeState extends State<_ContinuousMode>
       onNotification: (notification) {
         if (notification.depth == 0) {
           if (notification is ScrollStartNotification) {
+            _warmGeneration++;
             reader._manualScroll = _autoScrollActivity == null;
           } else if (notification is ScrollEndNotification) {
             reader._manualScroll = false;
           }
         }
+        // The controller already reports every offset change. Keep the
+        // boundary signals which may have no corresponding pixel delta.
         if (notification is ScrollStartNotification ||
-            notification is ScrollUpdateNotification ||
             notification is OverscrollNotification) {
           if (AcnetUpscaler.instance.isEnabled) {
             AcnetUpscaler.notifyScrollActivity();
@@ -4135,11 +4335,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   @override
   void handleLongPressDown(Offset location) {
-    if (!reader.effectiveSetting('enableLongPressToZoom') ||
-        delayedIsScrolling) {
+    // The tap guard lingers 300 ms after a fling, longer than the 250 ms
+    // long press. A stationary hold has already stopped the scroll activity.
+    if (!reader.effectiveSetting('enableLongPressToZoom') || fingers != 1) {
       return;
     }
-    double target = photoViewController.getInitialScale!.call()! * 1.75;
+    final initial = photoViewController.getInitialScale?.call();
+    if (initial == null || photoViewController.animateScale == null) return;
+    final target = initial * 1.75;
     var size = reader.size;
     Offset zoomPosition;
     if (reader.effectiveSetting('longPressZoomPosition') != 'center') {
@@ -4157,13 +4360,11 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   @override
   void handleLongPressUp(Offset location) {
-    if (!reader.effectiveSetting('enableLongPressToZoom')) {
-      return;
-    }
-    double target = photoViewController.getInitialScale!.call()!;
+    if (!isLongPressing) return;
+    isLongPressing = false;
+    final target = photoViewController.getInitialScale?.call() ?? 1.0;
     photoViewController.animateScale?.call(target);
     onScaleUpdate(target);
-    isLongPressing = false;
   }
 
   @override
@@ -4234,6 +4435,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   Future<Uint8List?> getImageByOffset(Offset offset) async {
     var imageKey = getImageKeyByOffset(offset);
     if (imageKey == null) return null;
+    if(imageKey.startsWith(DownloadCbz.prefix)) return DownloadCbz.read(imageKey);
     if (imageKey.startsWith("file://")) {
       return await File(imageKey.substring(7)).readAsBytes();
     } else {
@@ -4405,7 +4607,97 @@ class _ProgressPainter extends CustomPainter {
 /// has actually decoded. Then only the top layer fades out (120ms), so there is
 /// no transparent frame and no second independently-sized image appearing
 /// over the first one.
-enum _SharpLayerKind { texture, bands, bitmap }
+enum ReaderSharpLayerKind { texture, bands, bitmap }
+
+double _listTouchSpeed() {
+  final value = appdata.settings.getDeviceReaderSetting('readerTouchSpeed');
+  return value is num && value.isFinite ? value.toDouble().clamp(.5, 3) : 1.5;
+}
+
+/// Vertical platform lists with their own controller (including dialogs).
+/// ReaderScrollController owns both phases itself and bypasses this scaling.
+class AppTouchPhysics extends ScrollPhysics {
+  const AppTouchPhysics({super.parent});
+  static final _speed = Expando<double>();
+
+  @override
+  AppTouchPhysics applyTo(ScrollPhysics? ancestor) =>
+      AppTouchPhysics(parent: buildParent(ancestor));
+
+  @override
+  double? get dragStartDistanceMotionThreshold => App.isAndroid
+      ? null : super.dragStartDistanceMotionThreshold;
+
+  @override
+  double applyPhysicsToUserOffset(ScrollMetrics position, double offset) =>
+      super.applyPhysicsToUserOffset(position, offset * (_speed[position] ?? 1));
+
+  @override
+  Simulation? createBallisticSimulation(ScrollMetrics position, double velocity) {
+    final speed = _speed[position];
+    if (speed == null) return super.createBallisticSimulation(position, velocity);
+    _speed[position] = null;
+    final scaled = velocity * speed;
+    if (position.outOfRange || scaled.abs() < toleranceFor(position).velocity) {
+      return super.createBallisticSimulation(position, scaled);
+    }
+    return _ListGlide(position, scaled);
+  }
+}
+
+/// Match the reader's decay and continuous low-speed stop on ordinary lists.
+class _ListGlide extends Simulation {
+  _ListGlide(ScrollMetrics position, this.velocity)
+      : start = position.pixels,
+        end = velocity > 0 ? position.maxScrollExtent : position.minScrollExtent {
+    const threshold = _SnapStopScrollPhysics.snapStopVelocity * 2;
+    final speed = velocity.abs();
+    tailSpeed = math.min(speed, threshold);
+    tailTime = math.log(speed / tailSpeed) / friction;
+    final distance = math.max((tailSpeed - threshold / 2) / friction, tailSpeed * .04);
+    duration = 2 * distance / tailSpeed;
+    tailStart = start + velocity.sign * (speed - tailSpeed) / friction;
+  }
+
+  static const friction = _PixelSnappedScrollPosition._flingFriction;
+  final double start, end, velocity;
+  late final double tailTime, tailSpeed, tailStart, duration;
+
+  @override
+  double x(double time) {
+    final target = _offset(time);
+    return velocity > 0 ? math.min(target, end) : math.max(target, end);
+  }
+
+  double _offset(double time) {
+    if (time < tailTime) return start + velocity * (1 - math.exp(-friction * time)) / friction;
+    final t = math.min(duration, time - tailTime);
+    return tailStart + velocity.sign * tailSpeed * t * (1 - .5 * t / duration);
+  }
+
+  @override
+  double dx(double time) => time < tailTime
+      ? velocity * math.exp(-friction * time)
+      : velocity.sign * tailSpeed * (1 - (time - tailTime) / duration).clamp(0, 1);
+
+  @override
+  bool isDone(double time) =>
+      time >= tailTime + duration || (_offset(time) - end) * velocity >= 0;
+}
+
+/// BouncingScrollPhysics adds another 3.5 logical pixels of dead travel
+/// after Android has already recognized a drag, including every restart
+/// after a pause. Keep the boundary spring and the existing fling curve.
+class _AndroidDragPhysics extends ScrollPhysics {
+  const _AndroidDragPhysics({required super.parent});
+
+  @override
+  _AndroidDragPhysics applyTo(ScrollPhysics? ancestor) =>
+      _AndroidDragPhysics(parent: buildParent(ancestor));
+
+  @override
+  double? get dragStartDistanceMotionThreshold => null;
+}
 
 /// Creates positions that keep the strip aligned with the display while
 /// adapting drag handling to the pointer type and the display refresh rate.
@@ -4414,6 +4706,7 @@ class ReaderScrollController extends ScrollController {
     required this.devicePixelRatio,
     required this.refreshRate,
     this.touchSpeed,
+    this.handlesWheel = false,
     required this.enabled,
     required this.redistribute,
   });
@@ -4421,6 +4714,7 @@ class ReaderScrollController extends ScrollController {
   final double Function() devicePixelRatio;
   final double Function() refreshRate;
   final double Function()? touchSpeed;
+  final bool handlesWheel;
   final bool Function() enabled;
   final bool Function() redistribute;
 
@@ -4431,7 +4725,9 @@ class ReaderScrollController extends ScrollController {
     ScrollPosition? oldPosition,
   ) {
     return _PixelSnappedScrollPosition(
-      physics: physics,
+      physics: App.isAndroid && physics.dragStartDistanceMotionThreshold != null
+          ? _AndroidDragPhysics(parent: physics)
+          : physics,
       context: context,
       initialPixels: initialScrollOffset,
       keepScrollOffset: keepScrollOffset,
@@ -4440,11 +4736,20 @@ class ReaderScrollController extends ScrollController {
       devicePixelRatio: devicePixelRatio,
       refreshRate: refreshRate,
       touchSpeed: touchSpeed,
+      handlesWheel: handlesWheel,
       enabled: enabled,
       redistribute: redistribute,
     );
   }
 }
+
+// Flutter stops reporting scrolling as soon as another finger touches a
+// coasting viewport. Keep page geometry and enhancement swaps stable until
+// that touch either becomes a drag or ends.
+ValueListenable<bool> _pageMotion(ScrollPosition position) =>
+    position is _PixelSnappedScrollPosition
+        ? position._pageMotionActive
+        : position.isScrollingNotifier;
 
 class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   _PixelSnappedScrollPosition({
@@ -4457,13 +4762,27 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     required this._devicePixelRatio,
     required this._refreshRate,
     required this._touchSpeed,
+    required this.handlesWheel,
     required this._enabled,
     required this._redistribute,
-  });
+  }) {
+    _pageMotionActive.value = _moving = activity is HoldScrollActivity ||
+        (activity?.isScrolling ?? false);
+  }
+
+  final _pageMotionActive = ValueNotifier(false);
 
   final double Function() _devicePixelRatio;
   final double Function() _refreshRate;
   final double Function()? _touchSpeed;
+  final bool handlesWheel;
+
+  // Scrollable resolves the signal after the reader Listener. Its default
+  // pointerScroll cancels the just-started speed-scaled animation.
+  @override
+  void pointerScroll(double delta) {
+    if (!handlesWheel) super.pointerScroll(delta);
+  }
   double _dragScale = 1;
   final bool Function() _enabled;
   final bool Function() _redistribute;
@@ -4507,14 +4826,49 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   /// finger is on the glass, device-pixel alignment once it is not.
   bool _moving = false;
 
+  // A cold chapter allocates compressed image buffers while the user is
+  // flicking. Keep the VM latency hint scoped to one gesture, including its
+  // coast. Never renew the deadline on each frame or during auto-scroll.
+  PerformanceModeRequestHandle? _latencyRequest;
+  Timer? _latencyLimit;
+
+  void _beginInteraction() {
+    if (_latencyRequest != null ||
+        !ReaderJitterProbe.flag('gestureLatency', fallback: true)) {
+      return;
+    }
+    const mode = ui.DartPerformanceMode.latency;
+    _latencyRequest = SchedulerBinding.instance.requestPerformanceMode(mode);
+    if (_latencyRequest == null) return;
+    // This SDK's scheduler arbitrates requests and restores balanced mode
+    // on last release. The initial request still needs dispatching to the VM.
+    ui.PlatformDispatcher.instance.requestDartPerformanceMode(mode);
+    _latencyLimit = Timer(const Duration(seconds: 3), _endInteraction);
+  }
+
+  void _endInteraction() {
+    _latencyLimit?.cancel();
+    _latencyLimit = null;
+    _latencyRequest?.dispose();
+    _latencyRequest = null;
+  }
+
   @override
   void beginActivity(ScrollActivity? newActivity) {
     if (activity is DragScrollActivity && newActivity is! _OwnFlingScrollActivity) {
       _cancelStep();
       _motion.reset();
     }
-    _moving = newActivity != null && newActivity is! IdleScrollActivity;
+    if (newActivity == null) return;
+    if (newActivity is DragScrollActivity) {
+      _beginInteraction();
+    } else if (newActivity is! _OwnFlingScrollActivity &&
+        newActivity is! HoldScrollActivity) {
+      _endInteraction();
+    }
+    _moving = newActivity is! IdleScrollActivity;
     super.beginActivity(newActivity);
+    _pageMotionActive.value = _moving;
   }
 
   @override
@@ -4540,6 +4894,15 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // into a 0 / 1 px stutter. Fast motion is the opposite case, and it is the
     // one that was making the picture breathe.
     final step = (newPixels - (hasPixels ? pixels : newPixels)).abs() * dpr;
+    if (_flingTicker != null || activity is DragScrollActivity) {
+      // A steady 2.5 px drag otherwise alternates between 2 and 3 px,
+      // then abruptly becomes smooth on release. Use the same gradual
+      // alignment for both phases and keep the resting position on-grid.
+      final amount = ((step - 4) / 5).clamp(0.0, 1.0);
+      if (amount == 0) return super.setPixels(newPixels);
+      final aligned = (newPixels * dpr).roundToDouble() / dpr;
+      return super.setPixels(newPixels + (aligned - newPixels) * amount);
+    }
     if (_moving && step < minSnapPhysical) {
       return super.setPixels(newPixels);
     }
@@ -4610,6 +4973,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _disposed = true;
     _cancelStep();
     _stopOwnFling();
+    _endInteraction();
+    _pageMotionActive.dispose();
     super.dispose();
   }
 
@@ -4644,7 +5009,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     }
     _lastStepDt = dt > 0 && dt <= 0.05 ? dt : 1 / _hz;
     final input = _motion.input;
-    final step = _motion.advance(_hz, elapsedFrames: _lastStepDt * _hz);
+    // Velocity history expires after 50 ms, but the current pointer batch
+    // still spans the real gap. Bound compensation for a suspended app.
+    final step = _motion.advance(_hz, elapsedFrames: dt.clamp(0.0, 0.1) * _hz);
     final before = pixels;
     if (step != 0) {
       // Keep the subpixel remainder from rounding an incremental position.
@@ -4718,6 +5085,10 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   int? _flingLastMicros;
   double _releaseLead = 0;
   double _flingNominalDt = 0.008;
+  double _flingDebt = 0;
+  double _tailDeceleration = 0;
+  double _tailEnd = 0;
+  double _flingPeriod = 0;
 
   /// Last fling frame displacements, oldest first, for anomaly detection.
   /// Fixed-size so the per-frame path allocates nothing. Only printed when a
@@ -4819,7 +5190,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   Drag drag(DragStartDetails details, VoidCallback dragCancelCallback) {
     _stopOwnFling();
     final speed = details.kind == PointerDeviceKind.touch
-        ? _touchSpeed?.call() ?? 1.0
+        ? _touchSpeed?.call() ?? _listTouchSpeed()
         : 1.0;
     _dragScale = speed.isFinite ? speed.clamp(0.5, 3.0) : 1.0;
     _cancelStep();
@@ -4842,6 +5213,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       return;
     }
     _flingNominalDt = 1 / _hz;
+    _flingDebt = 0;
+    _tailDeceleration = 0;
+    _flingPeriod = _flingNominalDt;
     // Convert the remaining drag distance into time at the release speed.
     // The last pointer batch can be a fraction of a frame. Treating it as
     // one whole frame used to brake the strip for 2-3 frames after lift-off.
@@ -4849,6 +5223,19 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     if (velocity.abs() >= _SnapStopScrollPhysics.snapStopVelocity &&
         _motion.remaining * velocity <= 0) {
       _releaseLead = -_motion.remaining / velocity;
+      // At a lower presentation cadence a steady drag can cover more
+      // distance per frame than velocity / refreshRate. Starting at the
+      // nominal period would brake for one frame at lift. Seed the existing
+      // period ramp from the smallest of three same-direction steps. This
+      // changes only how fast we traverse the simulation, not its endpoint.
+      if (_recentSteps.length == _recentWindow &&
+          velocity.abs() > 2 * _SnapStopScrollPhysics.snapStopVelocity) {
+        var period = 2 * _flingNominalDt;
+        for (final step in _recentSteps) {
+          period = math.min(period, step / velocity);
+        }
+        _flingPeriod = math.max(_flingNominalDt, period);
+      }
       _motion.reset();
     }
     _flingSpeed = velocity;
@@ -4869,23 +5256,20 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     var dt = last == null ? _flingNominalDt : (micros - last) / 1000000.0;
     if (dt <= 0 || dt > 0.05) dt = _flingNominalDt;
     final rawDt = dt;
-    // 4.40.26 — a missed vsync doubles the ticker interval. Measured on device:
-    //   d=[16.8,15.9,15.1,14.6,13.8,13.3,13.3,25.8]
-    //   dt=[ 6.9, 6.9, 6.9, 6.9, 6.9, 6.9, 7.0,13.9]
-    // The last step is 1.9x its neighbour because the strip was given a whole
-    // extra frame's worth of time. That is the "猛一冲" the user still felt
-    // after the position-layer bugs were fixed: `pixels` is exactly right, the
-    // *cadence* is not. Cap a single frame at a small multiple of the drag's
-    // own cadence so a skipped vsync costs a little travel instead of dumping
-    // it all into one visible step. The fling is short by that one frame; the
-    // eye reads continuity, not total distance.
-    // `rawDt` still goes to the frame recorder so the log keeps the evidence.
-    // `dtclamp=off` restores the unbounded behaviour for A/B.
+    // A single late tick must not double the visible step. Repay small
+    // timing errors over subsequent ticks, ignoring time spent suspended.
+    // A sustained cadence change (e.g. 144 -> 72 Hz) needs its own period.
     if (ReaderJitterProbe.flag('dtclamp', fallback: true)) {
-      final hi = _flingNominalDt * 1.3;
-      final lo = _flingNominalDt * 0.5;
-      if (dt > hi) dt = hi;
-      if (dt < lo) dt = lo;
+      final nominal = _flingNominalDt;
+      // A third late tick used to jump straight from 1.08x to 2x.
+      // Follow sustained cadence changes without a discontinuous switch.
+      final elapsed = dt + _flingDebt;
+      final desired = (dt + _flingDebt * 0.025).clamp(
+        nominal * 0.94, nominal * 2.5,
+      );
+      dt = desired.clamp(_flingPeriod * 0.95, _flingPeriod * 1.02);
+      _flingPeriod = dt;
+      _flingDebt = (elapsed - dt).clamp(-nominal, nominal);
     }
     final speed = _flingSpeed;
     final before = pixels;
@@ -4896,11 +5280,38 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     if (!drainDrag && speed != 0) {
       final lead = math.min(dt, _releaseLead);
       _releaseLead -= lead;
-      final decay = math.exp(-_flingFriction * (dt - lead));
-      step -= speed * (lead + (1 - decay) / _flingFriction);
-      _flingSpeed = speed * decay;
-      if (_flingSpeed.abs() < _SnapStopScrollPhysics.snapStopVelocity) {
-        _flingSpeed = 0;
+      final elapsed = dt - lead;
+      const cutoff = _SnapStopScrollPhysics.snapStopVelocity;
+      if (speed.abs() > 2 * cutoff || elapsed <= 0) {
+        final decay = math.exp(-_flingFriction * elapsed);
+        step -= speed * (lead + (1 - decay) / _flingFriction);
+        _flingSpeed = speed * decay;
+      } else {
+        // The previous exponential stopped dead at 60 logical px/s. At
+        // twice that speed a constant deceleration matches the exponential's
+        // derivative and remaining distance, yet reaches zero continuously.
+        if (_tailDeceleration == 0) {
+          final start = before - _roundingError + speed * lead;
+          final remaining = math.max(
+            (speed.abs() - cutoff) / _flingFriction,
+            speed.abs() * 0.04,
+          );
+          final end = start + speed.sign * remaining;
+          final ratio = _devicePixelRatio();
+          _tailEnd = ratio.isFinite && ratio > 0
+              ? (end * ratio).roundToDouble() / ratio
+              : end;
+          if ((_tailEnd - start) * speed <= 0) _tailEnd = end;
+          _tailDeceleration = speed * speed / (2 * (_tailEnd - start));
+        }
+        final next = speed - _tailDeceleration * elapsed;
+        if (speed * next <= 0) {
+          step = before - _roundingError - _tailEnd;
+          _flingSpeed = 0;
+        } else {
+          step -= speed * lead + (speed + next) * 0.5 * elapsed;
+          _flingSpeed = next;
+        }
       }
     }
     final target = before - (step + _roundingError);
@@ -4983,7 +5394,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     double time = 0;
     for (var i = 0; i < _recentSteps.length; i++) {
       sum += _recentSteps[i];
-      time += _recentDts[i];
+      // An isolated late drag tick has already had its distance spread
+      // across frames. Do not slow the release a second time.
+      time += _recentDts[i].clamp(0.85 / _hz, 1.12 / _hz);
     }
     if (time <= 0) return 0;
     return sum / time;
@@ -4998,7 +5411,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   /// high side is the "窜一下" at release: the eye is following a picture that
   /// moves a constant amount per frame, and then one frame moves 80 % further
   /// and the next *slows down again* as the fling decays from that inflated
-  /// start. Capping at 1.3x keeps the take-off continuous while still letting a
+  /// start. Capping near the measured speed keeps the take-off continuous while still letting a
   /// real flick carry (the filter means the picture trails the
   /// pointer slightly, so the tail of a *fast* flick reads a little low).
   ///
@@ -5011,7 +5424,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     if (picture.abs() < 80) return velocity;
     // Opposite signs mean the two disagree about direction, not about speed.
     if (velocity.sign != picture.sign) return velocity;
-    final cap = picture.abs() * 1.3 + 40;
+    final cap = picture.abs() * 1.07 + 12;
     if (velocity.abs() <= cap) return velocity;
     return velocity.sign * cap;
   }
@@ -5226,10 +5639,10 @@ class _SnapStopSimulation extends Simulation {
 ///
 /// This mirrors mihon-webdav's `setProcessedSource`: the view that is already
 /// showing the page is never re-bound, and the incoming copy is only revealed
-/// after its own ready callback. Nothing here depends on the scroll state, so a
-/// fling never rebuilds or re-binds the visible image.
-class _PageLayers extends StatefulWidget {
-  const _PageLayers({
+/// after its own ready callback. Hold an on-screen replacement until idle.
+class ReaderPageLayers extends StatefulWidget {
+  const ReaderPageLayers({
+    super.key,
     required this.page,
     required this.base,
     required this.sharpKind,
@@ -5237,11 +5650,12 @@ class _PageLayers extends StatefulWidget {
     required this.sharpIdentity,
     required this.sharpBuilder,
     this.snapWhen,
+    this.deferWhile,
   });
 
   final int page;
   final Widget base;
-  final _SharpLayerKind? sharpKind;
+  final ReaderSharpLayerKind? sharpKind;
 
   /// Texture and band layers paint their pixels as soon as they are built;
   /// the bitmap variant reports readiness through the builder's callback.
@@ -5258,17 +5672,19 @@ class _PageLayers extends StatefulWidget {
   /// continuous reader passes its scroll state here so a landing page does not
   /// start a full-screen opacity animation mid-fling.
   final bool Function()? snapWhen;
+  final ValueListenable<bool>? Function()? deferWhile;
 
   bool get hasSharp => sharpKind != null;
 
   @override
-  State<_PageLayers> createState() => _PageLayersState();
+  State<ReaderPageLayers> createState() => _PageLayersState();
 }
 
-class _PageLayersState extends State<_PageLayers> {
+class _PageLayersState extends State<ReaderPageLayers> {
   bool _baseVisible = true;
   bool _instant = true;
   int _revealRequest = 0;
+  ValueListenable<bool>? _waitingForIdle;
   void Function(List<FrameTiming>)? _revealCallback;
 
   @override
@@ -5278,7 +5694,7 @@ class _PageLayersState extends State<_PageLayers> {
   }
 
   @override
-  void didUpdateWidget(covariant _PageLayers oldWidget) {
+  void didUpdateWidget(covariant ReaderPageLayers oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!widget.hasSharp) {
       // No enhanced copy any more. Snap the raw layer back; fading here would
@@ -5306,6 +5722,8 @@ class _PageLayersState extends State<_PageLayers> {
   }
 
   void _cancelReveal() {
+    _waitingForIdle?.removeListener(_reveal);
+    _waitingForIdle = null;
     _revealRequest++;
     final callback = _revealCallback;
     if (callback != null) {
@@ -5317,6 +5735,12 @@ class _PageLayersState extends State<_PageLayers> {
   void _reveal() {
     if (!mounted || !widget.hasSharp || !_baseVisible) return;
     _cancelReveal();
+    final moving = widget.deferWhile?.call();
+    if (moving != null && moving.value) {
+      _waitingForIdle = moving;
+      moving.addListener(_reveal);
+      return;
+    }
     setState(() {
       _instant = widget.snapWhen?.call() ?? false;
       _baseVisible = false;
@@ -5381,17 +5805,24 @@ class _PageLayersState extends State<_PageLayers> {
 
   @override
   Widget build(BuildContext context) {
-    final sharp = widget.hasSharp ? widget.sharpBuilder(_onSharpReady) : null;
+    // A bitmap can post its ready callback in the same frame that the
+    // underlying slot is recycled. Only reveal the copy that scheduled it.
+    final request = _revealRequest;
+    final sharp = widget.hasSharp
+        ? widget.sharpBuilder(() {
+            if (request == _revealRequest) _onSharpReady();
+          })
+        : null;
     if (!_baseVisible && sharp != null && ReaderJitterProbe.flag('sharpTrace', fallback: false)) {
       final slot = sharp is PageTextureView ? sharp.slot : null;
       Log.info('ReaderSharp', 'shown page=${widget.page} kind=${widget.sharpKind?.name} '
           'texture=${slot?.width}x${slot?.height}');
     }
-    // Nothing to cross-fade yet: keep the raw page as a plain child instead of
-    // wrapping every built (but not enhanced) page in an extra opacity layer.
-    // The sliver keeps several screens alive, so this is one less compositing
-    // node per page during a scroll.
-    if (sharp == null) {
+    // Gallery pages can be replaced by a fully decoded final bitmap.
+    // In a continuous strip keep the raw element under the same parents
+    // across arrivals and evictions. Reparenting it discards its texture,
+    // image stream and any pending row-height correction.
+    if (sharp == null && widget.deferWhile == null) {
       // `noclip=on` A/B: is the per-page ClipRect worth a layer?
       if (ReaderJitterProbe.flag('noclip', fallback: false)) return widget.base;
       return ClipRect(child: widget.base);
@@ -5400,7 +5831,7 @@ class _PageLayersState extends State<_PageLayers> {
       child: Stack(
         alignment: Alignment.topCenter,
         children: [
-          Positioned.fill(child: IgnorePointer(child: sharp)),
+          if (sharp != null) Positioned.fill(child: IgnorePointer(child: sharp)),
           AnimatedOpacity(
             opacity: _baseVisible ? 1 : 0,
             duration: _instant

@@ -1,6 +1,7 @@
 library;
 
 import 'dart:async';
+import 'package:venera/foundation/download_cbz.dart';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show FramePhase;
@@ -66,6 +67,7 @@ import 'package:venera/features/webdav_library/webdav_library_source.dart';
 import 'package:venera/network/download.dart';
 import 'package:venera/network/image_load_queue.dart';
 import 'package:venera/network/images.dart';
+import 'package:venera/pages/comic_details_page/comic_page.dart';
 import 'package:venera/pages/reader/auto_page_turning_button.dart';
 import 'package:venera/pages/reader/auto_scroll_activity.dart';
 import 'package:venera/pages/reader/continuous_page_turn_coordinator.dart';
@@ -103,6 +105,7 @@ part 'remote_size_prefetch.dart';
 part 'raw_page_image.dart';
 
 part 'loading.dart';
+part 'cloud_continuation.dart';
 
 part 'chapters.dart';
 
@@ -220,6 +223,23 @@ class _ReaderState extends State<Reader>
         _AutoPageTurner,
         WidgetsBindingObserver,
         RouteAware {
+  // Keep one route, window and reading session across cloud titles.
+  Reader? _continuedBook;
+  Reader get book => _continuedBook ?? widget;
+  Future<_CloudOpening?>? _nextOpening;
+  _CloudOpening? _openingCover;
+  bool _switchingBook = false;
+
+  @override
+  bool toNextChapter() {
+    if (visibleChapterFrom(chapter, 1) == null) return _advanceCloud();
+    return super.toNextChapter();
+  }
+
+  @override
+  bool toNextPage() => super.toNextPage() ||
+      (page >= totalPages && _advanceCloud());
+
   dynamic effectiveSetting(String key) =>
       appdata.settings.getReaderSetting(cid, type.sourceKey, key);
 
@@ -256,7 +276,7 @@ class _ReaderState extends State<Reader>
   /// Whether the current page is the chapter comments page.
   @override
   bool get isOnChapterCommentsPage {
-    return _shouldShowChapterCommentsAtEnd && _page > maxPage;
+    return _shouldShowChapterCommentsAtEnd && page > maxPage;
   }
 
   bool get _shouldShowChapterCommentsAtEnd {
@@ -268,7 +288,7 @@ class _ReaderState extends State<Reader>
   }
 
   bool get showChapterCommentsAtEnd {
-    if (widget.chapters == null) return false;
+    if (book.chapters == null) return false;
     var source = ComicSource.find(type.sourceKey);
     if (source?.chapterCommentsLoader == null) return false;
     return effectiveSetting('showChapterComments') == true &&
@@ -277,13 +297,13 @@ class _ReaderState extends State<Reader>
   }
 
   @override
-  ComicType get type => widget.type;
+  ComicType get type => book.type;
 
   @override
-  String get cid => widget.cid;
+  String get cid => book.cid;
 
   @override
-  String get eid => widget.chapters?.ids.elementAtOrNull(chapter - 1) ?? '0';
+  String get eid => book.chapters?.ids.elementAtOrNull(chapter - 1) ?? '0';
 
   @override
   List<String>? images;
@@ -355,6 +375,7 @@ class _ReaderState extends State<Reader>
   PageRoute<dynamic>? _readingRoute;
   @override
   bool _readerRouteVisible = false;
+  late int _enhancementSession;
   bool _appIsForeground = true;
   bool _readingStatisticsChanged = false;
 
@@ -546,6 +567,7 @@ class _ReaderState extends State<Reader>
 
   @override
   void initState() {
+    DownloadCbz.readers[this]=()=>(cid,type);
     HistoryManager.readerActive = true;
     WidgetsBinding.instance.addObserver(this);
     // Phase timing for the frame log: a transient callback marks the frame's
@@ -574,7 +596,7 @@ class _ReaderState extends State<Reader>
     // An enhanced page lands asynchronously; rebuilding swaps in the sharp
     // copy through the provider key (see ReaderImageProvider.enhanceStamp).
     AcnetUpscaler.instance.landingTick.addListener(_onPageEnhanced);
-    AcnetUpscaler.instance.resetSession();
+    _enhancementSession = AcnetUpscaler.instance.beginReaderSession();
     // Page-size memory is per reader session: a reused image key from an old
     // reader must not decide the new reader's grouping before it decodes.
     ComicImage.clear();
@@ -594,6 +616,10 @@ class _ReaderState extends State<Reader>
       final view = WidgetsBinding.instance.platformDispatcher.views.first;
       final pageWidth = view.physicalSize.width.round();
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !AcnetUpscaler.instance.ownsSession(_enhancementSession)) {
+          return;
+        }
         unawaited(
           AcnetUpscaler.instance.preparePageTextures(
             pageWidth,
@@ -615,30 +641,40 @@ class _ReaderState extends State<Reader>
     _appIsForeground =
         WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-    page = widget.initialPage ?? 1;
+    page = book.initialPage ?? 1;
     if (page < 1) {
       page = 1;
     }
-    chapter = widget.initialChapter ?? 0;
+    chapter = book.initialChapter ?? 0;
+    final group = book.initialChapterGroup;
+    final chapters = book.chapters;
     if (chapter < 1) {
       chapter = chapterOrder.firstOrNull ?? 1;
-    } else if (widget.initialChapterGroup != null) {
-      for (int i = 0; i < (widget.initialChapterGroup! - 1); i++) {
-        chapter += widget.chapters!.getGroupByIndex(i).length;
+    } else if (group != null && chapters != null && group > 1 && group <= chapters.groupCount) {
+      for (int i = 0; i < group - 1; i++) {
+        chapter += chapters.getGroupByIndex(i).length;
       }
     }
-    if (widget.initialPage != null) {
-      page = widget.initialPage!;
-      if (page < 1) {
-        page = 1;
-      }
+    // History may outlive a source's grouping or even its last few chapters.
+    if (chapter > maxChapter) {
+      chapter = chapterOrder.firstOrNull ?? 1;
+      page = 1;
     }
     _openingImage = page;
     // mode = ReaderMode.fromKey(appdata.settings['readerMode']);
     mode = ReaderMode.fromKey(
       appdata.settings.getReaderSetting(cid, type.sourceKey, 'readerMode'),
     );
-    history = widget.history;
+    history = book.history;
+    _applyBookSettings();
+    setImageCacheSize();
+    ImageTranslationService.instance.addListener(_onPageTranslated);
+    super.initState();
+  }
+
+  void _applyBookSettings() {
+    final cid = this.cid;
+    final type = this.type;
     final showSystemStatusBar =
         appdata.settings.getReaderSetting(
           cid,
@@ -654,7 +690,6 @@ class _ReaderState extends State<Reader>
     )) {
       handleVolumeEvent();
     }
-    setImageCacheSize();
     Future.delayed(const Duration(milliseconds: 200), () {
       LocalFavoritesManager().onRead(cid, type);
       // Opening the reader is the point the comic stops being "later" — history
@@ -664,8 +699,6 @@ class _ReaderState extends State<Reader>
         ReadLaterManager().remove(cid, type);
       }
     });
-    ImageTranslationService.instance.addListener(_onPageTranslated);
-    super.initState();
   }
 
   /// When on, the reader shows original (untranslated) images even though
@@ -706,7 +739,7 @@ class _ReaderState extends State<Reader>
       _syncAutoTurn();
     }
     if (!_isInitialized) {
-      initImagesPerPage(widget.initialPage ?? 1);
+      initImagesPerPage(book.initialPage ?? 1);
       _isInitialized = true;
     } else {
       // For orientation changed
@@ -718,7 +751,7 @@ class _ReaderState extends State<Reader>
   void setImageCacheSize() async {
     int maxImageCacheSize;
     var availableRAM = await MemoryInfo.getFreePhysicalMemorySize();
-    if (availableRAM == null) return;
+    if (availableRAM == null || !mounted) return;
     if (AcnetUpscaler.instance.isEnabled) {
       // Super resolution roughly triples the pixels of every page, and the
       // enhanced page is a different image (different cache key) than the raw
@@ -759,8 +792,8 @@ class _ReaderState extends State<Reader>
 
   @override
   void deactivate() {
-    // Disposing the child scaffold resumes inference and can publish a
-    // landing before the parent is disposed. Its MediaQuery is gone then.
+    // An outstanding page can finish while the route is being removed.
+    // Its MediaQuery is no longer available to rebuild the reader.
     AcnetUpscaler.instance.landingTick.removeListener(_onPageEnhanced);
     super.deactivate();
   }
@@ -786,6 +819,8 @@ class _ReaderState extends State<Reader>
 
   @override
   void dispose() {
+    AcnetUpscaler.instance.endReaderSession(_enhancementSession);
+    DownloadCbz.readers.remove(this);
     HistoryManager.readerActive = false;
     ReadingWidgetService.instance.setReaderVisible(this, false);
     if (_uiWatchTimer != null) {
@@ -843,6 +878,10 @@ class _ReaderState extends State<Reader>
   @override
   void didPopNext() {
     _readerRouteVisible = true;
+    if (!AcnetUpscaler.instance.ownsSession(_enhancementSession)) {
+      _enhancementSession = AcnetUpscaler.instance.beginReaderSession();
+      update();
+    }
     _syncReadingTimer();
     _syncAutoTurn();
   }
@@ -857,6 +896,7 @@ class _ReaderState extends State<Reader>
 
   @override
   void didPop() {
+    AcnetUpscaler.instance.endReaderSession(_enhancementSession);
     _readerRouteVisible = false;
     ReadingWidgetService.instance.setReaderVisible(this, false);
     _stopReadingTimer();
@@ -886,11 +926,11 @@ class _ReaderState extends State<Reader>
   void _recordReadingSlice(ReadingTimeSlice? slice) {
     if (slice == null || slice.duration <= Duration.zero) return;
     HistoryManager().recordReadingDuration(
-      id: widget.cid,
-      type: widget.type,
-      title: widget.name,
-      subtitle: widget.author,
-      cover: widget.history.cover,
+      id: book.cid,
+      type: book.type,
+      title: book.name,
+      subtitle: book.author,
+      cover: book.history.cover,
       startedAt: slice.startedAt,
       duration: slice.duration,
     );
@@ -911,6 +951,7 @@ class _ReaderState extends State<Reader>
       autofocus: true,
       onKeyEvent: onKeyEvent,
       child: Overlay(
+        key: ValueKey(cid),
         initialEntries: [
           OverlayEntry(
             builder: (context) {
@@ -991,25 +1032,27 @@ class _ReaderState extends State<Reader>
   }
 
   @override
-  int get maxChapter => widget.chapters?.length ?? 1;
+  int get maxChapter => book.chapters?.length ?? 1;
 
   /// Keep the reading order stable while chapter images are loaded.
   @override
-  late final List<int> chapterOrder = widget.chapters == null
+  late List<int> chapterOrder = _chapterSequence(book);
+
+  List<int> _chapterSequence(Reader book) => book.chapters == null
       ? const [1]
       : ChapterOrderPrefs.orderedIndices(
-          widget.chapters!,
-          cid,
-          type.sourceKey,
+          book.chapters!,
+          book.cid,
+          book.type.sourceKey,
         ).map((index) => index + 1).toList();
 
   /// 1-based chapters collapsed by this comic's "hide duplicate chapters"
   /// switch. Computed once: the switch lives on the details page, so it cannot
   /// change while the reader is open.
-  late final Set<int> _hiddenChapters = _computeHiddenChapters();
+  late Set<int> _hiddenChapters = _computeHiddenChapters();
 
   Set<int> _computeHiddenChapters() {
-    final chapters = widget.chapters;
+    final chapters = book.chapters;
     if (chapters == null ||
         !ChapterDuplicatePrefs.isHidden(cid, type.sourceKey)) {
       return const {};
@@ -1055,6 +1098,9 @@ class _ReaderState extends State<Reader>
 
   void updateHistory() {
     if (history != null) {
+      if (images != null && page >= maxPage - 2 && _canContinueCloud) {
+        _warmNextBook();
+      }
       // page >= maxPage handles both last image page and chapter comments page
       if (page >= maxPage) {
         /// Record the last image of chapter
@@ -1064,11 +1110,11 @@ class _ReaderState extends State<Reader>
         history!.page = galleryLayout.imagesOf(page).$1 + 1;
       }
       history!.maxPage = images?.length ?? 1;
-      if (widget.chapters?.isGrouped ?? false) {
+      if (book.chapters?.isGrouped ?? false) {
         int g = 0;
         int c = chapter;
-        while (c > widget.chapters!.getGroupByIndex(g).length) {
-          c -= widget.chapters!.getGroupByIndex(g).length;
+        while (c > book.chapters!.getGroupByIndex(g).length) {
+          c -= book.chapters!.getGroupByIndex(g).length;
           g++;
         }
         history!.readEpisode.add('${g + 1}-$c');
@@ -1088,7 +1134,7 @@ class _ReaderState extends State<Reader>
   /// comic isn't grouped.
   @override
   int groupIndexOfChapter(int c) {
-    final chapters = widget.chapters;
+    final chapters = book.chapters;
     if (chapters == null || !chapters.isGrouped) return 0;
     var remaining = c;
     var g = 0;
@@ -1499,7 +1545,6 @@ abstract mixin class _VolumeListener {
 }
 
 abstract mixin class _ReaderLocation {
-  int _page = 1;
   int? _pendingPage;
 
   /// Flag to indicate that the page should jump to the last page after images are loaded.
@@ -1513,10 +1558,10 @@ abstract mixin class _ReaderLocation {
   /// page or into the previous chapter.
   bool _turnedBack = false;
 
-  int get page => _page;
+  int get page => _pageNotifier.value;
 
   set page(int value) {
-    _page = value;
+    _pageNotifier.value = value;
     onPageChanged();
   }
 
@@ -1569,9 +1614,8 @@ abstract mixin class _ReaderLocation {
     if (_animationCount > 0 && _pendingPage != null && page != _pendingPage) {
       return;
     }
-    _turnedBack = page < _page;
+    _turnedBack = page < this.page;
     this.page = page;
-    _pageNotifier.value = page;
   }
 
   /// The page number, for the widgets that display it and nothing else.
@@ -1584,9 +1628,9 @@ abstract mixin class _ReaderLocation {
   /// entirely was measured at 18 % fewer over-budget build frames; a notifier
   /// keeps the number live for one `ValueListenableBuilder` instead.
   ///
-  /// `late` so it starts at whatever page `initState` settled on, which is where
-  /// the comments page and the two-images-per-page modes are resolved.
-  late final ValueNotifier<int> _pageNotifier = ValueNotifier<int>(page);
+  /// Chapter jumps and opening-image placement bypass setPage, so keep
+  /// the position itself here instead of mirroring just scroll updates.
+  final ValueNotifier<int> _pageNotifier = ValueNotifier<int>(1);
 
 
   bool _validatePage(int page) {

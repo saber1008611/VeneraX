@@ -316,7 +316,7 @@ class _FavoritesOverviewState extends State<_FavoritesOverview> {
             ),
           ),
         ],
-        SliverPadding(padding: EdgeInsets.only(bottom: context.padding.bottom)),
+
       ],
     );
   }

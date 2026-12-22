@@ -247,3 +247,64 @@ class _SliverGridComics extends StatelessWidget {
     );
   }
 }
+
+/// This list grows only by appending. Refresh, re-filter and jump replace
+/// the list object. Keep just the recent tiles, never their decoded images.
+class _FolderGrid extends StatefulWidget {
+  const _FolderGrid({super.key, required this.comics, required this.onEnd});
+
+  final List<Comic> comics;
+  final VoidCallback onEnd;
+
+  @override
+  State<_FolderGrid> createState() => _FolderGridState();
+}
+
+class _FolderGridState extends State<_FolderGrid> {
+  final _tiles = <int, ComicTile>{};
+  late final _changes = Listenable.merge([
+    HistoryManager(),
+    LocalFavoritesManager(),
+    ReadLaterManager(),
+  ]);
+
+  @override
+  void initState() {
+    super.initState();
+    _changes.addListener(_invalidate);
+  }
+
+  @override
+  void dispose() {
+    _changes.removeListener(_invalidate);
+    super.dispose();
+  }
+
+  void _invalidate() => setState(_tiles.clear);
+
+  @override
+  void didUpdateWidget(_FolderGrid oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.comics, oldWidget.comics)) _tiles.clear();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = widget.comics.length;
+    return SliverGrid.builder(
+      gridDelegate: SliverGridDelegateWithComics(),
+      itemCount: count,
+      itemBuilder: (context, index) {
+        if (index == count - 1) widget.onEnd();
+        final cached = _tiles[index];
+        if (cached != null) return cached;
+        if (_tiles.length >= 160) _tiles.remove(_tiles.keys.first);
+        return _tiles[index] = ComicTile(
+          titleOnCover: true,
+          comic: widget.comics[index],
+          heroID: Object.hash(this, index),
+        );
+      },
+    );
+  }
+}

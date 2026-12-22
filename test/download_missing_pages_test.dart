@@ -8,6 +8,7 @@ import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/js_engine.dart';
 import 'package:venera/foundation/local.dart';
+import 'package:venera/foundation/download_cbz.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/network/download.dart';
 import 'package:venera/network/images.dart';
@@ -146,6 +147,21 @@ void main() {
 
   bool pageSaved(ImagesDownloadTask task, int index) =>
       File('${task.path}/$index.png').existsSync();
+
+  test('managed download publishes a readable single CBZ',() async{
+    final previous=LocalManager().path;
+    LocalManager().path=root.path;
+    addTearDown((){LocalManager().path=previous;});
+    final task=await start('managed',['good0','good1']);
+    await _until(()=>task.isError || LocalManager().find('managed',task.comicType)!=null);
+    expect(task.isError,isFalse,reason:task.message);
+    final comic=LocalManager().find('managed',task.comicType)!;
+    expect(comic.directory,'managed.cbz');
+    final images=await LocalManager().getImages(comic.id,comic.comicType,1,direct:true);
+    expect(images,hasLength(2));
+    expect(await DownloadCbz.read(images.last),_png);
+    await _until(()=>!pageSaved(task,0));
+  });
 
   test('a failing page is skipped, then filled in on retry', () async {
     final task = await start('retry', ['good0', 'bad1', 'good2']);

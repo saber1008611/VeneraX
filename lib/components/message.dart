@@ -167,6 +167,7 @@ Future<void> showConfirmDialog({
       actions: [
         FilledButton(
           onPressed: () {
+            if (ModalRoute.of(context)?.isCurrent != true) return;
             context.pop();
             onConfirm();
           },
@@ -327,13 +328,13 @@ class ContentDialog extends StatelessWidget {
         children: [
           title != null
               ? Appbar(
-            leading: IconButton(
-              icon: const Icon(Icons.close),
-              onPressed: dismissible ? context.pop : null,
-            ),
-            title: Text(title!),
-            backgroundColor: Colors.transparent,
-          )
+                  leading: IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: dismissible ? context.pop : null,
+                  ),
+                  title: Text(title!),
+                  backgroundColor: Colors.transparent,
+                )
               : const SizedBox.shrink(),
           this.content.paddingHorizontal(16),
           const SizedBox(height: 16),
@@ -346,32 +347,29 @@ class ContentDialog extends StatelessWidget {
       ),
     );
     return Dialog(
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: context.brightness == Brightness.dark
-            ? BorderSide(color: context.colorScheme.outlineVariant)
-            : BorderSide.none,
-      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       insetPadding: context.width < 400
           ? const EdgeInsets.symmetric(horizontal: 4)
           : const EdgeInsets.symmetric(horizontal: 16),
-      elevation: 2,
-      shadowColor: context.colorScheme.shadow,
-      backgroundColor: context.colorScheme.surface,
-      child: AnimatedSize(
-        duration: const Duration(milliseconds: 200),
-        alignment: Alignment.topCenter,
-        child: IntrinsicWidth(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: 600,
-              minWidth: math.min(400, context.width - 16),
-            ),
-            child: MediaQuery.removePadding(
-              removeTop: true,
-              removeBottom: true,
-              context: context,
-              child: content,
+      elevation: 0,
+      backgroundColor: Colors.transparent,
+      child: GlassPanel(
+        radius: BorderRadius.circular(24),
+        child: AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          alignment: Alignment.topCenter,
+          child: IntrinsicWidth(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 600,
+                minWidth: math.min(400, context.width - 16),
+              ),
+              child: MediaQuery.removePadding(
+                removeTop: true,
+                removeBottom: true,
+                context: context,
+                child: content,
+              ),
             ),
           ),
         ),

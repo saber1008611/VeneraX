@@ -112,7 +112,8 @@ class _LeftBarState extends State<_LeftBar> {
               key: const ValueKey('favorite_folder_list'),
               padding: widget.inDrawer
                   ? EdgeInsets.zero
-                  : EdgeInsets.only(top: context.padding.top),
+                  : EdgeInsets.only(top: context.padding.top,
+                      bottom: NaviPane.scrollBottom(context)),
               itemCount: local.length + networkFolders.length + 3,
               itemBuilder: (context, index) {
                 if (index == 0) return buildLocalTitle();

@@ -193,8 +193,10 @@ class AcnetNcnn {
   /// paged readers stop outright.
   void setContinuous(bool continuous) => _setContinuous(continuous ? 1 : 0);
 
-  /// Asks the running pass to stop; the next [upscale] clears the flag.
   void requestAbort() => _abort(1);
+
+  /// A queued reader pass clears this flag before leaving the UI isolate.
+  void clearAbort() => _abort(0);
 
   /// Runs one page and returns RGBA pixels, or throws [AcnetException] when the
   /// native pass fails (the caller then falls back to ONNX Runtime).
@@ -220,7 +222,9 @@ class AcnetNcnn {
         ? height * 2
         : (height * outWidth / width).round();
 
-    _abort(0);
+    // A token belongs to an already dispatched pass. Do not undo a Back
+    // cancellation that arrived while this job was waiting to run.
+    if (token == 0) clearAbort();
     if (token != 0) {
       _setPageToken(token);
     }

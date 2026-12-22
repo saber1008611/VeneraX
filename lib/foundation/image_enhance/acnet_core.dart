@@ -444,6 +444,11 @@ class AcnetWorker {
     final completer = Completer<AcnetUpscaleResult>();
     _pending[id] = completer;
     if (onProgress != null) _progress[id] = onProgress;
+    // Arm this pass on the caller before dispatch. The worker may still be
+    // waiting for the UI when the reader requests cancellation.
+    if (job.ncnnParamPath != null && job.token != 0) {
+      AcnetNcnn.instance?.clearAbort();
+    }
     _toWorker.send(_WorkRequest(id, job));
     return completer.future;
   }

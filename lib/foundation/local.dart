@@ -21,13 +21,21 @@ import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
 import 'app.dart';
+import 'download_cbz.dart';
+import 'download_uploads.dart';
+import 'package:path/path.dart' as p;
 
 /// UI-facing guard for the four download entry points. Ensures the download
 /// directory is writable, prompting for storage permission on Android when it
 /// isn't (#89). Shows a message and returns false when downloads must not
 /// proceed, so callers can simply `if (!await ensureDownloadStorageWritable())
 /// return;`. Always true off Android.
-Future<bool> ensureDownloadStorageWritable() async {
+Future<bool>? _checkingStorage;
+
+Future<bool> ensureDownloadStorageWritable() =>
+    _checkingStorage ??= _checkStorage().whenComplete(() => _checkingStorage = null);
+
+Future<bool> _checkStorage() async {
   if (await LocalManager().ensureDownloadWritable()) {
     return true;
   }
@@ -104,7 +112,7 @@ class LocalComic with HistoryMixin implements Comic {
       createdAt = DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int),
       description = (row['description'] as String?) ?? "";
 
-  File get coverFile => File(FilePath.join(baseDir, cover));
+  File get coverFile => isSingleCbz ? singlePreview : File(FilePath.join(baseDir, cover));
 
   String get baseDir => (directory.contains('/') || directory.contains('\\'))
       ? directory
@@ -115,10 +123,10 @@ class LocalComic with HistoryMixin implements Comic {
     final times = <String, DateTime>{};
     for (final id in ids.toSet()) {
       try {
-        final stat = await Directory(
+        final stat = await (cbzFile(id) ?? Directory(
           FilePath.join(baseDir, LocalManager.getChapterDirectoryName(id)),
-        ).stat();
-        if (stat.type == FileSystemEntityType.directory &&
+        ) as FileSystemEntity).stat();
+        if ((stat.type == FileSystemEntityType.directory || stat.type == FileSystemEntityType.file) &&
             stat.modified.millisecondsSinceEpoch > 0) {
           times[id] = stat.modified;
         }
@@ -135,6 +143,7 @@ class LocalComic with HistoryMixin implements Comic {
     if (LocalManager().isDownloading(id, comicType)) {
       return LocalComicStatus.downloading;
     }
+    if(isSingleCbz) return File(baseDir).existsSync() ? LocalComicStatus.downloaded : LocalComicStatus.notDownloaded;
     final dir = Directory(baseDir);
     if (!dir.existsSync()) return LocalComicStatus.notDownloaded;
     try {
@@ -506,22 +515,10 @@ class LocalManager with ChangeNotifier {
     notifyListeners();
   }
 
-  /// Resume downloads that were genuinely running when the app was last closed,
-  /// up to the configured parallelism. Tasks the user manually paused stay
-  /// paused (wasRunning was persisted as false for them).
+  // Restored queued work shares the same per-source limits and network
+  // guard as newly added work. Manual pauses survive a restart.
   void _autoResumeDownloads() {
-    final limit = _maxParallelDownloads;
-    var started = 0;
-    for (final t in downloadingTasks) {
-      if (started >= limit) break;
-      if (t.wasRunning && !t.isError && !t.userPaused) {
-        t.resume();
-        started++;
-      }
-    }
-    if (started > 0) {
-      DownloadKeepAlive.instance.refresh();
-    }
+    if (isInitialized && !App.isBackgroundTask && downloadingTasks.isNotEmpty) _advanceQueue();
   }
 
   /// Ids are never handed out twice. History, favorites and the domain mirror
@@ -770,16 +767,19 @@ class LocalManager with ChangeNotifier {
     return res.map((row) => LocalComic.fromRow(row)).toList();
   }
 
-  Future<List<String>> getImages(String id, ComicType type, Object ep) async {
+  Future<List<String>> getImages(String id, ComicType type, Object ep,{bool direct=false}) async {
     var comic = find(id, type) ?? (throw "Comic Not Found");
-    return getImagesForComic(comic, ep);
+    return getImagesForComic(comic, ep,direct:direct);
   }
 
   /// Lists local pages without looking the comic up again in the database.
-  Future<List<String>> getImagesForComic(LocalComic comic, Object ep) async {
+  Future<List<String>> getImagesForComic(LocalComic comic, Object ep,{bool direct=false}) async {
     if (ep is! String && ep is! int) {
       throw "Invalid ep";
     }
+    final key = comic.hasChapters ? (ep is int ? comic.chapters!.ids.elementAt(ep-1) : ep as String) : '';
+    final archive=comic.cbzFile(key);
+    if(archive!=null) return DownloadCbz.pages(archive,direct:direct);
     var directory = Directory(comic.baseDir);
     if (comic.hasChapters) {
       var cid = ep is int
@@ -823,6 +823,8 @@ class LocalManager with ChangeNotifier {
     var comic = find(id, type);
     if (comic == null) return false;
     if (comic.chapters == null || ep == null) return true;
+    // A single-chapter placeholder may resolve to a stored multichapter book.
+    if (ep <= 0) return false;
     if (chapters != null) {
       if (comic.chapters?.length != chapters.length) {
         // update
@@ -862,20 +864,57 @@ class LocalManager with ChangeNotifier {
     String name,
   ) async {
     var comic = find(id, type);
-    if (comic != null) {
+    if (comic != null && !comic.isSingleCbz) {
+      if(!safeDownloadName(comic.directory)) throw const FormatException('Invalid download directory');
       return Directory(FilePath.join(path, comic.directory));
     }
+    if (comic!=null && File(comic.baseDir).existsSync()) {
+      throw const FileSystemException('CBZ already downloaded');
+    }
+    if(name.toLowerCase().endsWith('.cbz')) name=name.substring(0,name.length-4);
+    if(!safeDownloadName(name)) name=downloadName(name);
     const comicDirectoryMaxLength = 80;
     if (name.length > comicDirectoryMaxLength) {
       name = name.substring(0, comicDirectoryMaxLength);
     }
-    var dir = findValidDirectoryName(path, name);
-    return Directory(FilePath.join(path, dir)).create().then((value) => value);
+    var dir = sanitizeFileName(name);
+    if(!safeDownloadName(dir)) throw const FormatException('Invalid download name');
+    var i=1;
+    while(Directory(FilePath.join(path,dir)).existsSync() ||
+        File(FilePath.join(path,'$dir.cbz')).existsSync() ||
+        File(FilePath.join(path,dir)).existsSync()){
+      dir=sanitizeFileName('$name (${i++})');
+    }
+    final result=Directory(FilePath.join(path,dir));
+    result.createSync();
+    return result;
+  }
+
+  Future<void> completePackedTask(DownloadTask task, Map<String,int>? counts, bool Function() current) async {
+    final comic=task.toLocalComic();
+    // Imported or externally managed directories retain the old layout.
+    if(task.path==null || !p.equals(task.path!,comic.baseDir)){
+      completeTask(task);
+      return;
+    }
+    final root=path;
+    final packed=await DownloadCbz.pack(comic,counts);
+    if(!current() || path!=root) return;
+    await add(packed.comic);
+    DownloadUploads.instance.enqueue(packed);
+    _finishDownload(task);
+    await saveCurrentDownloadingTasks();
+    await packed.cleanStaging();
   }
 
   void completeTask(DownloadTask task) {
-    final finishedTitle = task.title;
     add(task.toLocalComic());
+    _finishDownload(task);
+  }
+
+  void _finishDownload(DownloadTask task){
+    _retryRequested.remove(task);
+    final finishedTitle = task.title;
     downloadingTasks.remove(task);
     notifyListeners();
     saveCurrentDownloadingTasks();
@@ -890,6 +929,7 @@ class LocalManager with ChangeNotifier {
   }
 
   void removeTask(DownloadTask task) {
+    _retryRequested.remove(task);
     downloadingTasks.remove(task);
     notifyListeners();
     saveCurrentDownloadingTasks();
@@ -898,24 +938,15 @@ class LocalManager with ChangeNotifier {
   }
 
   void moveToFirst(DownloadTask task) {
-    if (downloadingTasks.first != task) {
-      var shouldResume = !downloadingTasks.first.isPaused;
-      downloadingTasks.first.pause();
-      downloadingTasks.remove(task);
-      downloadingTasks.insert(0, task);
-      notifyListeners();
-      saveCurrentDownloadingTasks();
-      if (shouldResume) {
-        downloadingTasks.first.resume();
-      }
-      DownloadKeepAlive.instance.refresh();
-    }
+    final index = downloadingTasks.indexOf(task);
+    if (index > 0) reorderTask(index, 0);
   }
 
   /// User-initiated pause of a single task. Marks it [DownloadTask.userPaused]
   /// so the queue won't auto-resume it, then lets the queue fill the freed slot
   /// with the next runnable task (#9).
   void pauseTask(DownloadTask task) {
+    _retryRequested.remove(task);
     task.userPaused = true;
     task.pause();
     notifyListeners();
@@ -925,16 +956,19 @@ class LocalManager with ChangeNotifier {
   /// User-initiated resume/retry of a single task. Clears [userPaused] and the
   /// auto-retry budget so an errored task gets a fresh start (#9 retry).
   void resumeTask(DownloadTask task) {
+    if (!downloadingTasks.contains(task)) return;
     task.userPaused = false;
     task.autoRetryCount = 0;
-    task.resume();
+    if (task.isError) _retryRequested.add(task);
+    _advanceQueue();
+    saveCurrentDownloadingTasks();
     notifyListeners();
-    DownloadKeepAlive.instance.refresh();
   }
 
   /// Pause every task and remember that the user did so, so nothing auto-resumes
   /// until the user explicitly resumes (#9).
   void pauseAll() {
+    _retryRequested.clear();
     for (final t in downloadingTasks) {
       t.userPaused = true;
       if (!t.isPaused) t.pause();
@@ -950,14 +984,17 @@ class LocalManager with ChangeNotifier {
     for (final t in downloadingTasks) {
       t.userPaused = false;
       t.autoRetryCount = 0;
+      if (t.isError) _retryRequested.add(t);
     }
-    notifyListeners();
     _advanceQueue();
+    saveCurrentDownloadingTasks();
+    notifyListeners();
   }
 
   /// Cancel every queued/active download (#9). Iterates over a copy because
   /// [DownloadTask.cancel] mutates [downloadingTasks].
   void cancelAll() {
+    pauseAll();
     for (final t in downloadingTasks.toList()) {
       t.cancel();
     }
@@ -978,7 +1015,7 @@ class LocalManager with ChangeNotifier {
     // Pause non-user-paused running tasks so _advanceQueue re-picks from the
     // top of the new order rather than leaving a lower-priority task running.
     for (final t in downloadingTasks) {
-      if (!t.userPaused && !t.isPaused && !t.isError) t.pause();
+      if (t.comicType == task.comicType && !t.userPaused && !t.isPaused && !t.isError) t.pause();
     }
     notifyListeners();
     saveCurrentDownloadingTasks();
@@ -998,6 +1035,7 @@ class LocalManager with ChangeNotifier {
   void setNetworkBlocked(bool blocked) {
     if (_networkBlocked == blocked) return;
     _networkBlocked = blocked;
+    DownloadUploads.instance.setBlocked(blocked);
     if (blocked) {
       for (final t in downloadingTasks) {
         if (!t.isPaused && !t.isError) t.pause();
@@ -1025,16 +1063,26 @@ class LocalManager with ChangeNotifier {
     _advanceQueue();
   }
 
-  /// How many comics may download at once. Default 1 keeps the historical
-  /// serial behavior; the user can opt into 2–3 (#3).
+  /// Concurrent comics per source.
   int get _maxParallelDownloads {
     final v = (appdata.settings["maxParallelDownloads"] as num?)?.toInt() ?? 1;
     return v.clamp(1, 3);
   }
 
-  /// Ensure up to [_maxParallelDownloads] non-error tasks are downloading,
-  /// resuming queued ones in order. If every task has errored, fall back to a
-  /// bounded delayed auto-retry of the least-tried task (#7).
+  final _retryRequested = Set<DownloadTask>.identity();
+  final _retryPending = Set<DownloadTask>.identity();
+
+  void updateDownloadLimit() {
+    final counts = <ComicType, int>{};
+    for (final t in downloadingTasks) {
+      if (t.isPaused || t.isError) continue;
+      final n = counts.update(t.comicType, (n) => n + 1, ifAbsent: () => 1);
+      if (n > _maxParallelDownloads) t.pause();
+    }
+    _advanceQueue();
+    notifyListeners();
+  }
+
   void _advanceQueue() {
     if (downloadingTasks.isEmpty) {
       DownloadKeepAlive.instance.refresh();
@@ -1050,46 +1098,47 @@ class LocalManager with ChangeNotifier {
       return;
     }
     final limit = _maxParallelDownloads;
-    for (final t in downloadingTasks) {
-      final running =
-          downloadingTasks.where((x) => !x.isPaused && !x.isError).length;
-      if (running >= limit) break;
-      // A user-paused task waits for the user; only auto-resume tasks that are
-      // merely queued (paused but not user-paused) and not in error.
-      if (!t.isError && t.isPaused && !t.userPaused) {
-        t.resume();
+    final running = <ComicType, int>{};
+    for (final task in downloadingTasks) {
+      if (!task.isPaused && !task.isError) {
+        running.update(task.comicType, (n) => n + 1, ifAbsent: () => 1);
       }
+    }
+    final failed = <ComicType, DownloadTask>{};
+    for (final task in downloadingTasks.toList()) {
+      final source = task.comicType;
+      if (task.userPaused) continue;
+      if (task.isError && !_retryRequested.contains(task)) {
+        final best = failed[source];
+        if (best == null || task.autoRetryCount < best.autoRetryCount) {
+          failed[source] = task;
+        }
+        continue;
+      }
+      final count = running[source] ?? 0;
+      if (count >= limit || (!task.isPaused && !task.isError)) continue;
+      running[source] = count + 1;
+      _retryRequested.remove(task);
+      task.resume();
+    }
+    for (final entry in failed.entries) {
+      if (!running.containsKey(entry.key)) _scheduleErrorAutoRetry(entry.value);
     }
     DownloadKeepAlive.instance.refresh();
-    // Only fall back to error auto-retry when nothing is runnable AND the user
-    // hasn't deliberately paused everything.
-    final anyRunning = downloadingTasks.any((t) => !t.isPaused && !t.isError);
-    final anyQueued =
-        downloadingTasks.any((t) => t.isPaused && !t.userPaused && !t.isError);
-    if (!anyRunning && !anyQueued) {
-      _scheduleErrorAutoRetry();
-    }
   }
 
-  /// All tasks have errored: give the least-tried one a delayed auto-retry,
-  /// up to [_maxAutoRetry] attempts, then leave it for the user.
-  void _scheduleErrorAutoRetry() {
-    DownloadTask? candidate;
-    for (final t in downloadingTasks) {
-      if (t.autoRetryCount >= _maxAutoRetry) continue;
-      if (candidate == null || t.autoRetryCount < candidate.autoRetryCount) {
-        candidate = t;
+  void _scheduleErrorAutoRetry(DownloadTask task) {
+    if (task.autoRetryCount >= _maxAutoRetry || !_retryPending.add(task)) return;
+    final attempt = task.autoRetryCount;
+    Future.delayed(Duration(seconds: 15 * (attempt + 1)), () {
+      _retryPending.remove(task);
+      if (!downloadingTasks.any((t) => identical(t, task)) ||
+          !task.isError || task.userPaused || _networkBlocked) {
+        return;
       }
-    }
-    if (candidate == null) return; // gave up; the user can retry manually
-    final task = candidate;
-    task.autoRetryCount++;
-    final delay = Duration(seconds: 15 * task.autoRetryCount); // 15s/30s/45s
-    Future.delayed(delay, () {
-      if (!downloadingTasks.contains(task) || !task.isError) return;
-      if (downloadingTasks.any((t) => !t.isPaused && !t.isError)) return;
-      task.resume();
-      DownloadKeepAlive.instance.refresh();
+      task.autoRetryCount++;
+      _retryRequested.add(task);
+      _advanceQueue();
     });
   }
 
@@ -1149,9 +1198,14 @@ class LocalManager with ChangeNotifier {
       try {
         var tasks = jsonDecode(file.readAsStringSync());
         for (var e in tasks) {
-          var task = DownloadTask.fromJson(e);
-          if (task != null) {
-            downloadingTasks.add(task);
+          try {
+            final task = DownloadTask.fromJson(e);
+            if (task != null && !isDownloading(task.id, task.comicType)) {
+              downloadingTasks.add(task);
+            }
+          } catch (error) {
+            // One removed source must not discard jobs belonging to other sites.
+            Log.warning('LocalManager', 'Skipped unavailable download: ${error.runtimeType}');
           }
         }
       } catch (e) {
@@ -1199,12 +1253,7 @@ class LocalManager with ChangeNotifier {
     return await StoragePermission.ensureGranted(path);
   }
 
-  void addTask(DownloadTask task) {
-    downloadingTasks.add(task);
-    notifyListeners();
-    saveCurrentDownloadingTasks();
-    _advanceQueue();
-  }
+  void addTask(DownloadTask task) => addTasks([task]);
 
   /// Enqueue several tasks at once with a single persistence write and a single
   /// queue advance, instead of paying both costs per comic. Used by batch
@@ -1212,7 +1261,9 @@ class LocalManager with ChangeNotifier {
   /// serializations (#17).
   void addTasks(Iterable<DownloadTask> tasks) {
     var added = false;
+    final seen = downloadingTasks.map((t) => (t.comicType, t.id)).toSet();
     for (final task in tasks) {
+      if (!seen.add((task.comicType, task.id))) continue;
       downloadingTasks.add(task);
       added = true;
     }
@@ -1222,8 +1273,24 @@ class LocalManager with ChangeNotifier {
     _advanceQueue();
   }
 
+  // Called only after full remote and local byte verification. Never use the
+  // recursive comic deletion path here, even for the final chapter.
+  void forgetUploadedChapter(LocalComic c,String chapter) {
+    final remaining=c.downloadedChapters.where((id)=>id!=chapter).toList();
+    if(remaining.isEmpty || c.isSingleCbz){
+      remove(c.id,c.comicType);
+      if(c.isSingleCbz) c.singlePreview.deleteIgnoreError();
+    }else{
+      _writeComic(c,c.id,remaining);
+    }
+    notifyListeners();
+  }
+
   void deleteComic(LocalComic c, [bool removeFileOnDisk = true]) {
-    if (removeFileOnDisk) {
+    if (removeFileOnDisk && c.isSingleCbz){
+      File(c.baseDir).deleteIgnoreError();
+      c.singlePreview.deleteIgnoreError();
+    } else if (removeFileOnDisk) {
       var dir = Directory(FilePath.join(path, c.directory));
       dir.deleteIgnoreError(recursive: true);
     }
@@ -1265,6 +1332,13 @@ class LocalManager with ChangeNotifier {
     }
     var shouldRemovedDirs = <Directory>[];
     for (var chapter in chapters) {
+      final archive=c.cbzFile(chapter);
+      if(archive!=null){
+        archive.deleteIgnoreError();
+        if(c.isSingleCbz) c.singlePreview.deleteIgnoreError();
+        continue;
+      }
+      if(!safeDownloadName(getChapterDirectoryName(chapter))) continue;
       var dir = Directory(
         FilePath.join(c.baseDir, getChapterDirectoryName(chapter)),
       );
@@ -1291,7 +1365,10 @@ class LocalManager with ChangeNotifier {
     _db.execute('BEGIN TRANSACTION;');
     try {
       for (var c in comics) {
-        if (removeFileOnDisk) {
+        if (removeFileOnDisk && c.isSingleCbz){
+          File(c.baseDir).deleteIgnoreError();
+          c.singlePreview.deleteIgnoreError();
+        } else if (removeFileOnDisk) {
           var dir = Directory(FilePath.join(path, c.directory));
           if (dir.existsSync()) {
             shouldRemovedDirs.add(dir);

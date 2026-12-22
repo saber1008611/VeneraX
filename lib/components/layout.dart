@@ -85,38 +85,44 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
   /// count from the window width and the tile size slider.
   final int? columns = App.isDesktop
       ? null
-      : ((appdata.settings['comicGridColumns'] as num?)?.toInt() ?? 3)
-          .clamp(2, 10);
+      : ((appdata.settings['comicGridColumns'] as num?)?.toInt() ?? 3).clamp(
+          2,
+          10,
+        );
 
   @override
   SliverGridLayout getLayout(SliverConstraints constraints) {
-    return getBriefModeLayout(constraints, scale);
+    return layoutForWidth(
+      constraints.crossAxisExtent,
+      reverse: axisDirectionIsReversed(constraints.crossAxisDirection),
+    );
   }
 
-  SliverGridLayout getBriefModeLayout(
-    SliverConstraints constraints,
-    double scale,
-  ) {
+  int columnsForWidth(double width) {
+    // Mobile uses the configured count; a desktop window keeps the adaptive
+    // layout (192dp base tile scaled by the slider).
+    int crossAxisCount = columns ?? (width / (192.0 * scale)).ceil();
+    // Never ask for more columns than the window can give a pixel each; a
+    // zero-width viewport would otherwise produce an infinite extent below.
+    if (width > 0) {
+      crossAxisCount = math.min(crossAxisCount, math.max(1, width ~/ 24));
+    }
+    crossAxisCount = math.max(1, crossAxisCount);
+    return crossAxisCount;
+  }
+
+  SliverGridRegularTileLayout layoutForWidth(
+    double width, {
+    bool reverse = false,
+  }) {
     // The tile size slider stretches the card instead of the column count:
     // smaller cards are shorter, bigger cards taller.
     final childAspectRatio = 0.64 / scale;
     const crossAxisSpacing = 0.0;
-    // Mobile uses the configured count; a desktop window keeps the adaptive
-    // layout (192dp base tile scaled by the slider).
-    int crossAxisCount = columns ??
-        (constraints.crossAxisExtent / (192.0 * scale)).ceil();
-    // Never ask for more columns than the window can give a pixel each; a
-    // zero-width viewport would otherwise produce an infinite extent below.
-    if (constraints.crossAxisExtent > 0) {
-      crossAxisCount = math.min(
-        crossAxisCount,
-        math.max(1, constraints.crossAxisExtent ~/ 24),
-      );
-    }
-    crossAxisCount = math.max(1, crossAxisCount);
+    final crossAxisCount = columnsForWidth(width);
     final double usableCrossAxisExtent = math.max(
       0.0,
-      constraints.crossAxisExtent - crossAxisSpacing * (crossAxisCount - 1),
+      width - crossAxisSpacing * (crossAxisCount - 1),
     );
     final double childCrossAxisExtent = usableCrossAxisExtent / crossAxisCount;
     // Reserve the title and padding separately on narrow grids. Otherwise
@@ -131,7 +137,7 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
       crossAxisStride: childCrossAxisExtent + crossAxisSpacing,
       childMainAxisExtent: childMainAxisExtent,
       childCrossAxisExtent: childCrossAxisExtent,
-      reverseCrossAxis: axisDirectionIsReversed(constraints.crossAxisDirection),
+      reverseCrossAxis: reverse,
     );
   }
 

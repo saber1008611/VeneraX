@@ -38,7 +38,7 @@ class _ChaptersViewState extends State<_ChaptersView> {
 
   @override
   Widget build(BuildContext context) {
-    var chapters = widget.reader.widget.chapters!;
+    var chapters = widget.reader.book.chapters!;
     var current = widget.reader.chapter - 1;
     // Flat 0-based indices still shown after "hide duplicate chapters". The
     // current chapter is kept even when hidden, so a history entry pointing at
@@ -106,7 +106,7 @@ class _GroupedChaptersView extends StatefulWidget {
 
 class _GroupedChaptersViewState extends State<_GroupedChaptersView>
     with SingleTickerProviderStateMixin {
-  ComicChapters get chapters => widget.reader.widget.chapters!;
+  ComicChapters get chapters => widget.reader.book.chapters!;
 
   late final TabController tabController;
 

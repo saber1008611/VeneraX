@@ -66,6 +66,44 @@ class RemoteArchiveComic {
   /// MOBI/AZW3 image records in reading order, encoded as `<offset>:<length>`.
   final List<String>? mobiPages;
 
+  // Assign contiguous small records the same range in both directions. The
+  // account cache coalesces simultaneous requests for siblings in a group.
+  late final _mobiWindows = _groupMobiRecords();
+  (int, int) mobiWindow((int, int) page) => _mobiWindows[page] ?? page;
+
+  Map<(int, int), (int, int)> _groupMobiRecords() {
+    final groups = <(int, int), (int, int)>{};
+    final group = <(int, int)>[];
+    var length = 0;
+    void flush() {
+      if (group.length > 1) {
+        for (final item in group) {
+          groups[item] = (group.first.$1, length);
+        }
+      }
+      length = 0;
+      group.clear();
+    }
+
+    for (final key in mobiPages ?? const <String>[]) {
+      final page = RemoteMobiIndex.parsePage(key);
+      if (page == null || page.$1 + page.$2 > size) {
+        flush();
+        continue;
+      }
+      if (group.isNotEmpty &&
+          (group.length >= 3 ||
+              group.first.$1 + length != page.$1 ||
+              length + page.$2 > 512 * 1024)) {
+        flush();
+      }
+      group.add(page);
+      length += page.$2;
+    }
+    flush();
+    return groups;
+  }
+
   /// A MOBI book has no archive fingerprint either; refreshes must not reuse
   /// bytes from a previous same-size file.
   final String? mobiReadId;

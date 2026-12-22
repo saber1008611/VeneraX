@@ -26,6 +26,14 @@ class _SelectDownloadChapter extends StatefulWidget {
 
 class _SelectDownloadChapterState extends State<_SelectDownloadChapter> {
   List<int> selected = [];
+  bool _submitted = false;
+
+  void _submit(List<int> chapters) {
+    if (_submitted || ModalRoute.of(context)?.isCurrent != true) return;
+    _submitted = true;
+    if (chapters.isNotEmpty) widget.finishSelect(chapters);
+    context.pop();
+  }
 
   /// Original indices into [widget.eps] that are rendered, in list order.
   List<int> get _visible => [
@@ -88,8 +96,7 @@ class _SelectDownloadChapterState extends State<_SelectDownloadChapter> {
                           res.add(i);
                         }
                       }
-                      widget.finishSelect(res);
-                      context.pop();
+                      _submit(res);
                     },
                     child: Text("Download All".tl),
                   ),
@@ -100,10 +107,7 @@ class _SelectDownloadChapterState extends State<_SelectDownloadChapter> {
                     onPressed: selected.isEmpty
                         ? null
                         : () {
-                            widget.finishSelect(
-                              visible.where(selected.contains).toList(),
-                            );
-                            context.pop();
+                            _submit(visible.where(selected.contains).toList());
                           },
                     child: Text("Download Selected".tl),
                   ),

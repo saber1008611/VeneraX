@@ -77,10 +77,14 @@ class _AppbarState extends State<Appbar> {
 
   @override
   Widget build(BuildContext context) {
+    final moving = _scrolledUnder && GlassMotion.moving(context);
     var content = Container(
       decoration: BoxDecoration(
         color:
             widget.backgroundColor ??
+            (moving
+                ? context.colorScheme.surface.withValues(alpha: .93)
+                : null) ??
             Theme.of(context).appBarTheme.backgroundColor ??
             context.colorScheme.surface.toOpacity(0.86),
       ),
@@ -88,14 +92,7 @@ class _AppbarState extends State<Appbar> {
       child: Row(
         children: [
           const SizedBox(width: 8),
-          widget.leading ??
-              Tooltip(
-                message: "Back".tl,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: () => Navigator.maybePop(context),
-                ),
-              ),
+          widget.leading ?? _toolbarBack(context),
           const SizedBox(width: 16),
           Expanded(
             child: DefaultTextStyle(
@@ -105,7 +102,7 @@ class _AppbarState extends State<Appbar> {
               child: widget.title,
             ),
           ),
-          ...?widget.actions,
+          ..._toolbarActions(context, widget.actions),
           const SizedBox(width: 8),
         ],
       ).paddingTop(context.padding.top),
@@ -120,12 +117,41 @@ class _AppbarState extends State<Appbar> {
         child: content,
       );
     } else {
-      return BlurEffect(blur: _scrolledUnder ? 15 : 0, child: content);
+      return BlurEffect(
+        blur: _scrolledUnder && !moving ? GlassStyle.of(context).sigma : 0,
+        child: content,
+      );
     }
   }
 }
 
 enum AppbarStyle { blur, shadow }
+
+Widget _toolbarBack(BuildContext context) {
+  final ios = useWorkspaceFrame(context);
+  final button = IconButton(
+    tooltip: 'Back'.tl,
+    icon: Icon(
+      ios ? Icons.arrow_back_ios_new_rounded : Icons.arrow_back,
+      size: ios ? 20 : null,
+    ),
+    onPressed: () => Navigator.maybePop(context),
+  );
+  return ios ? ToolbarCapsule(child: button) : button;
+}
+
+List<Widget> _toolbarActions(BuildContext context, List<Widget>? actions) {
+  if (actions == null || actions.isEmpty) return const [];
+  if (!useWorkspaceFrame(context) ||
+      actions.any((a) => a is Expanded || a is Flexible || a is Spacer)) {
+    return actions;
+  }
+  return [
+    ToolbarCapsule(
+      child: Row(mainAxisSize: MainAxisSize.min, children: actions),
+    ),
+  ];
+}
 
 class SliverAppbar extends StatelessWidget {
   const SliverAppbar({
@@ -198,13 +224,7 @@ class _MySliverAppBarDelegate extends SliverPersistentHeaderDelegate {
         const SizedBox(width: 8),
         leading ??
             (Navigator.of(context).canPop()
-                ? Tooltip(
-                    message: "Back".tl,
-                    child: IconButton(
-                      icon: const Icon(Icons.arrow_back),
-                      onPressed: () => Navigator.maybePop(context),
-                    ),
-                  )
+                ? _toolbarBack(context)
                 : const SizedBox()),
         const SizedBox(width: 16),
         Expanded(
@@ -215,17 +235,21 @@ class _MySliverAppBarDelegate extends SliverPersistentHeaderDelegate {
             child: title,
           ),
         ),
-        ...?actions,
+        ..._toolbarActions(context, actions),
         const SizedBox(width: 8),
       ],
     ).paddingTop(topPadding);
 
     if (style == AppbarStyle.blur) {
+      final moving = overlapsContent && GlassMotion.moving(context);
       return SizedBox.expand(
         child: BlurEffect(
-          blur: 15,
+          blur: overlapsContent && !moving ? GlassStyle.of(context).sigma : 0,
           child: Material(
             color:
+                (moving
+                    ? context.colorScheme.surface.withValues(alpha: .93)
+                    : null) ??
                 Theme.of(context).appBarTheme.backgroundColor ??
                 context.colorScheme.surface.toOpacity(0.86),
             elevation: 0,
@@ -1083,57 +1107,62 @@ class _SliverSearchBarDelegate extends SliverPersistentHeaderDelegate {
     double shrinkOffset,
     bool overlapsContent,
   ) {
-    return Container(
-      height: _kAppBarHeight + topPadding,
-      width: double.infinity,
-      padding: EdgeInsets.only(top: topPadding),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        border: Border(
-          bottom: BorderSide(
-            color: Theme.of(context).colorScheme.outlineVariant,
-          ),
-        ),
-      ),
-      child: Row(
-        children: [
-          const SizedBox(width: 8),
-          const BackButton(),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: TextField(
-                focusNode: focusNode,
-                controller: editingController,
-                decoration: InputDecoration(
-                  hintText: "Search".tl,
-                  border: InputBorder.none,
-                ),
-                onSubmitted: (text) {
-                  controller.onSearch?.call(text);
-                },
-                onChanged: onChanged,
-              ),
+    return GlassSurface(
+      radius: BorderRadius.zero,
+      edge: false,
+      blur: overlapsContent,
+      floating: true,
+      child: Container(
+        height: _kAppBarHeight + topPadding,
+        width: double.infinity,
+        padding: EdgeInsets.only(top: topPadding),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: Theme.of(context).colorScheme.outlineVariant,
             ),
           ),
-          ListenableBuilder(
-            listenable: editingController,
-            builder: (context, child) {
-              return editingController.text.isEmpty
-                  ? const SizedBox()
-                  : IconButton(
-                      iconSize: 20,
-                      icon: const Icon(Icons.clear),
-                      onPressed: () {
-                        editingController.clear();
-                        onChanged?.call("");
-                      },
-                    );
-            },
-          ),
-          if (action != null) action!,
-          const SizedBox(width: 8),
-        ],
+        ),
+        child: Row(
+          children: [
+            const SizedBox(width: 8),
+            const BackButton(),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: TextField(
+                  focusNode: focusNode,
+                  controller: editingController,
+                  decoration: InputDecoration(
+                    hintText: "Search".tl,
+                    border: InputBorder.none,
+                  ),
+                  onSubmitted: (text) {
+                    controller.onSearch?.call(text);
+                  },
+                  onChanged: onChanged,
+                ),
+              ),
+            ),
+            ListenableBuilder(
+              listenable: editingController,
+              builder: (context, child) {
+                return editingController.text.isEmpty
+                    ? const SizedBox()
+                    : IconButton(
+                        iconSize: 20,
+                        icon: const Icon(Icons.clear),
+                        onPressed: () {
+                          editingController.clear();
+                          onChanged?.call("");
+                        },
+                      );
+              },
+            ),
+            if (action != null) action!,
+            const SizedBox(width: 8),
+          ],
+        ),
       ),
     );
   }

@@ -15,49 +15,18 @@ Future<void> _createPdfFromComic({
   required String savePath,
   required String localPath,
   required DecodeImage decodeImage,
+  List<String>? preparedPages,
 }) async {
-  var images = <String>[];
-
-  var baseDir = comic.directory.contains('/') || comic.directory.contains('\\')
-      ? comic.directory
-      : FilePath.join(localPath, comic.directory);
-
-  // add cover
-  images.add(FilePath.join(baseDir, comic.cover));
-
-  bool multiChapters = comic.chapters != null;
-
-  void reorderFiles(List<FileSystemEntity> files) {
-    files.removeWhere(
-        (element) => element is! File || element.path.startsWith('cover'));
-    files.sort((a, b) {
-      var aName = (a as File).basenameWithoutExt;
-      var bName = (b as File).basenameWithoutExt;
-      var aNumber = int.tryParse(aName);
-      var bNumber = int.tryParse(bName);
-      if (aNumber != null && bNumber != null) {
-        return aNumber.compareTo(bNumber);
-      }
-      return a.name.compareTo(b.name);
-    });
-  }
-
-  if (!multiChapters) {
-    var files = Directory(baseDir).listSync();
-    reorderFiles(files);
-
-    for (var file in files) {
-      images.add(file.path);
-    }
-  } else {
-    for (var chapter in comic.downloadedChapters) {
-      var files = Directory(FilePath.join(baseDir, chapter)).listSync();
-      reorderFiles(files);
-      for (var file in files) {
-        images.add(file.path);
-      }
+  final images = preparedPages ?? <String>[];
+  if (preparedPages == null) {
+    LocalManager().path = localPath;
+    images.add(comic.coverFile.path);
+    for (final chapter in comic.hasChapters ? comic.downloadedChapters : ['']) {
+      final pages = await LocalManager().getImagesForComic(comic, chapter);
+      images.addAll(pages.map((e) => e.substring(7)));
     }
   }
+  if (images.isEmpty) throw const FormatException('No comic pages');
 
   var generator = PdfGenerator(
     title: comic.title,
@@ -74,11 +43,16 @@ Future<Isolate> _runIsolate(
   String savePath,
   SendPort sendPort,
   SendPort exitPort,
+  List<String>? preparedPages,
 ) {
   var localPath = LocalManager().path;
+  final dataPath=App.dataPath;
+  final cachePath=App.cachePath;
   return Isolate.spawn<SendPort>(
     (sendPort) => overrideIO(
       () async {
+        App.dataPath=dataPath;
+        App.cachePath=cachePath;
         if (App.isAndroid) {
           await SAFTaskWorker().init();
         }
@@ -119,6 +93,7 @@ Future<Isolate> _runIsolate(
             savePath: savePath,
             localPath: localPath,
             decodeImage: decodeImage,
+            preparedPages: preparedPages,
           );
 
           sendPort.send(true);
@@ -134,7 +109,7 @@ Future<Isolate> _runIsolate(
   );
 }
 
-Future<File> createPdfFromComicIsolate(LocalComic comic, String savePath) async {
+Future<File> createPdfFromComicIsolate(LocalComic comic, String savePath, {List<String>? preparedPages}) async {
   final receivePort = ReceivePort();
   final exitPort = ReceivePort();
   final exited = Completer<void>();
@@ -149,6 +124,7 @@ Future<File> createPdfFromComicIsolate(LocalComic comic, String savePath) async 
       savePath,
       receivePort.sendPort,
       exitPort.sendPort,
+      preparedPages,
     );
     SendPort? sendPort;
     await for (final message in receivePort) {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:venera/pages/download_upload_page.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/download_keepalive.dart';
@@ -74,10 +75,13 @@ class _DownloadingPageState extends State<DownloadingPage> {
 
   @override
   Widget build(BuildContext context) {
-    final tasks = LocalManager().downloadingTasks;
+    // A completion can mutate the live queue between build and sliver layout.
+    final tasks = List<DownloadTask>.of(LocalManager().downloadingTasks);
     return PopUpWidgetScaffold(
       title: "Downloading".tl,
       tailing: [
+        IconButton(tooltip:'WebDAV auto-upload'.tl,icon:const Icon(Icons.cloud_upload_outlined),
+          onPressed:()=>DownloadUploadPage.open(context)),
         MenuButton(
           entries: [
             MenuEntry(
@@ -118,12 +122,16 @@ class _DownloadingPageState extends State<DownloadingPage> {
                 : ReorderableListView.builder(
                     itemCount: tasks.length,
                     onReorderItem: (oldIndex, newIndex) {
+                      final current = LocalManager().downloadingTasks;
+                      if (current.length != tasks.length ||
+                          oldIndex<0 || oldIndex>=tasks.length ||
+                          !identical(current[oldIndex], tasks[oldIndex])) {return;}
                       LocalManager().reorderTask(oldIndex, newIndex);
                     },
                     itemBuilder: (context, i) {
                       final task = tasks[i];
                       return _DownloadTaskTile(
-                        key: ValueKey(task),
+                        key: ObjectKey(task),
                         task: task,
                       );
                     },
@@ -380,7 +388,8 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
                 ),
                 const SizedBox(height: 4),
                 LinearProgressIndicator(
-                  value: t.progress == 0 ? null : t.progress,
+                  value: !t.progress.isFinite || t.progress <= 0
+                      ? null : t.progress.clamp(0.0, 1.0),
                 ),
                 const SizedBox(height: 8),
               ],

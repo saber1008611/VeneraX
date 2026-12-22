@@ -148,16 +148,146 @@ ImageProvider? findImageProvider(Comic comic) {
   return image;
 }
 
+// Sample the scaled cover directly into its rounded rectangle. This avoids
+// pushing an antialiased clip for every visible book on a dense shelf.
+class _ShelfImage extends RawImage {
+  _ShelfImage(RawImage child)
+    : super(
+        image: child.image,
+        width: child.width,
+        height: child.height,
+        fit: BoxFit.cover,
+        filterQuality: child.filterQuality,
+      );
+
+  @override
+  RenderImage createRenderObject(BuildContext context) => _RenderShelfImage(
+    image: image?.clone(),
+    width: width,
+    height: height,
+    filterQuality: filterQuality,
+  );
+}
+
+class _RenderShelfImage extends RenderImage {
+  _RenderShelfImage({
+    super.image,
+    super.width,
+    super.height,
+    super.filterQuality,
+  }) : super(fit: BoxFit.cover);
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final frame = image;
+    if (frame == null || size.isEmpty) return;
+    final factor = math.max(
+      size.width / frame.width,
+      size.height / frame.height,
+    );
+    final matrix = Matrix4.identity()
+      ..setEntry(0, 0, factor)
+      ..setEntry(1, 1, factor)
+      ..setEntry(0, 3, offset.dx + (size.width - frame.width * factor) / 2)
+      ..setEntry(1, 3, offset.dy + (size.height - frame.height * factor) / 2);
+    final shader = ui.ImageShader(
+      frame,
+      TileMode.clamp,
+      TileMode.clamp,
+      matrix.storage,
+      filterQuality: filterQuality,
+    );
+    try {
+      context.canvas.drawRRect(
+        RRect.fromRectAndRadius(offset & size, const Radius.circular(8)),
+        Paint()..shader = shader,
+      );
+    } finally {
+      shader.dispose();
+    }
+  }
+}
+
+Widget comicCoverImage(ImageProvider? image, {bool shelf = false}) {
+  Widget clip(Widget child) => shelf
+      ? ClipRRect(borderRadius: BorderRadius.circular(8), child: child)
+      : child;
+  if (image == null) return clip(const ComicCoverPlaceholder());
+  return LayoutBuilder(
+    builder: (context, constraints) {
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final size = constraints.biggest;
+      return Image(
+        image: image is GridCover && size.isFinite && !size.isEmpty
+            ? (image as GridCover).forCover(
+                (size.width * dpr).ceil(),
+                (size.height * dpr).ceil(),
+              )
+            : image,
+        fit: BoxFit.cover,
+        width: double.infinity,
+        height: double.infinity,
+        filterQuality: FilterQuality.low,
+        excludeFromSemantics: shelf,
+        frameBuilder: (_, child, frame, _) {
+          if (frame == null) return clip(const ComicCoverPlaceholder());
+          if (!shelf) return child;
+          return Semantics(
+            image: true,
+            child: child is RawImage && !child.invertColors
+                ? _ShelfImage(child)
+                : clip(child),
+          );
+        },
+        errorBuilder: (_, _, _) =>
+            clip(const ComicCoverPlaceholder(error: true)),
+      );
+    },
+  );
+}
+
+class ComicCoverPlaceholder extends StatelessWidget {
+  const ComicCoverPlaceholder({super.key, this.error = false});
+
+  final bool error;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color.lerp(colors.surface, colors.primary, .24)!,
+            Color.lerp(colors.surface, colors.tertiary, .12)!,
+          ],
+        ),
+      ),
+      child: Center(
+        child: Icon(
+          error ? Icons.broken_image_outlined : Icons.auto_stories_rounded,
+          color: colors.primary.withValues(alpha: .65),
+        ),
+      ),
+    );
+  }
+}
+
 class ComicTile extends StatelessWidget {
   const ComicTile({
     super.key,
     required this.comic,
     this.enableLongPressed = true,
     this.enableContextMenu = true,
+    this.coverOverlay,
+    this.titleOnCover = false,
     this.badge,
     this.menuOptions,
     this.onTap,
     this.onLongPressed,
+    this.onSecondaryPressed,
     this.heroID,
   });
 
@@ -166,6 +296,8 @@ class ComicTile extends StatelessWidget {
   final bool enableLongPressed;
 
   final bool enableContextMenu;
+  final Widget? coverOverlay;
+  final bool titleOnCover;
 
   final String? badge;
 
@@ -174,6 +306,7 @@ class ComicTile extends StatelessWidget {
   final VoidCallback? onTap;
 
   final VoidCallback? onLongPressed;
+  final VoidCallback? onSecondaryPressed;
 
   final int? heroID;
 
@@ -224,6 +357,17 @@ class ComicTile extends StatelessWidget {
       onTap!();
       return;
     }
+    if (WebDavLibrarySource.isCloudLibrarySourceKey(comic.sourceKey)) {
+      App.mainNavigatorKey?.currentContext?.toReader(
+        () => ReaderWithLoading(
+          id: comic.id,
+          sourceKey: comic.sourceKey,
+          detailsIfMultiple: true,
+          listCover: comic.cover,
+        ),
+      );
+      return;
+    }
     App.mainNavigatorKey?.currentContext?.to(
       () => ComicPage(
         id: comic.id,
@@ -253,6 +397,10 @@ class ComicTile extends StatelessWidget {
   }
 
   void onSecondaryTap(TapDownDetails details, BuildContext context) {
+    if (onSecondaryPressed != null) {
+      onSecondaryPressed!();
+      return;
+    }
     showMenu(details.globalPosition, context);
   }
 
@@ -452,10 +600,11 @@ class ComicTile extends StatelessWidget {
         ? HistoryManager().find(comic.id, comicType)
         : null;
     final tileHistory = showHistoryOnTile ? history : null;
-    final chapterProgress = const ComicStateRepository().chapterProgressFor(
-      comic,
-      history,
-    );
+    // A tile without history never displays the episode badge. Avoid
+    // looking up its chapter list while a row is entering the viewport.
+    final chapterProgress = history == null
+        ? const ComicChapterProgressInfo()
+        : const ComicStateRepository().chapterProgressFor(comic, history);
     if (tileHistory?.page == 0) {
       tileHistory!.page = 1;
     }
@@ -522,7 +671,6 @@ class ComicTile extends StatelessWidget {
       ],
     );
   }
-
 
   Widget _buildEpisodeBadge(
     BuildContext context,
@@ -664,16 +812,8 @@ class ComicTile extends StatelessWidget {
   }
 
   Widget _buildImageNow(BuildContext context) {
-    var image = findImageProvider(comic);
-    if (image == null) {
-      return const SizedBox();
-    }
-    return AnimatedImage(
-      image: image,
-      fit: BoxFit.cover,
-      width: double.infinity,
-      height: double.infinity,
-    );
+    final image = findImageProvider(comic);
+    return comicCoverImage(image);
   }
 
   Widget _buildBriefMode(
@@ -683,24 +823,48 @@ class ComicTile extends StatelessWidget {
   ) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        Widget image = Container(
-          decoration: BoxDecoration(
-            color: context.colorScheme.secondaryContainer,
-            borderRadius: BorderRadius.circular(8),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.toOpacity(0.2),
-                blurRadius: 2,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: buildImage(context),
-        );
+        final shelf =
+            comic is History ||
+            comic is LocalComic ||
+            WebDavLibrarySource.isCloudLibrarySourceKey(comic.sourceKey);
+        Widget image = shelf && !_isCollection
+            ? comicCoverImage(findImageProvider(comic), shelf: true)
+            : ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: buildImage(context),
+              );
 
         if (heroID != null) {
           image = Hero(tag: "cover$heroID", child: image);
+        }
+
+        final overlayTitle = titleOnCover && useWorkspaceFrame(context) && constraints.maxWidth >= 85;
+        if (overlayTitle) {
+          image = DecoratedBox(
+            decoration: const BoxDecoration(
+              color: Color(0xff787883),
+              borderRadius: BorderRadius.all(Radius.circular(8)),
+              boxShadow: [BoxShadow(color: Color(0x35000000), blurRadius: 7, offset: Offset(0, 4))],
+            ),
+            child: Stack(fit: StackFit.expand, children: [
+              image,
+              const DecoratedBox(decoration: BoxDecoration(
+                borderRadius: BorderRadius.all(Radius.circular(8)),
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter, end: Alignment.bottomCenter,
+                  stops: [.52, .8, 1],
+                  colors: [Color(0x00000000), Color(0x57000000), Color(0xD9000000)],
+                ),
+              )),
+              Positioned(
+                left: 8, right: 8, bottom: history == null ? 9 : 25,
+                child: Text(comic.title.replaceAll('\n', ' '), maxLines: 2, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: constraints.maxWidth < 125 ? 12 : 14,
+                    color: Colors.white, height: 1.22, fontWeight: FontWeight.w600,
+                    shadows: const [Shadow(color: Colors.black54, blurRadius: 3)])),
+              ),
+            ]),
+          );
         }
 
         return InkWell(
@@ -733,7 +897,7 @@ class ComicTile extends StatelessWidget {
                           size: constraints.maxWidth < 80 ? 10 : 13,
                         ),
                       ),
-                    Align(
+                    if (!overlayTitle) Align(
                       alignment: Alignment.bottomRight,
                       child: (() {
                         final subtitle = comic.subtitle
@@ -816,17 +980,17 @@ class ComicTile extends StatelessWidget {
                       bottom: 2,
                       child: _buildEpisodeBadge(
                         context,
-                        history == null
-                            ? const ComicChapterProgressInfo()
-                            : chapterProgress,
+                        chapterProgress,
                         constraints.maxWidth * 0.72,
                         history,
                       ),
                     ),
+                    if (coverOverlay != null)
+                      Positioned.fill(child: IgnorePointer(child: coverOverlay)),
                   ],
                 ),
               ),
-              Padding(
+              if (!overlayTitle) Padding(
                 padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
                 child: Text(
                   comic.title.replaceAll('\n', ''),
@@ -854,6 +1018,12 @@ class ComicTile extends StatelessWidget {
       subtitle: comic.subtitle,
       tags: knownTags.isEmpty ? (comic.tags ?? const []) : knownTags,
       onBlocked: () {
+        if (!comicTileContext.mounted) return;
+        final list = comicTileContext.findAncestorStateOfType<ComicListState>();
+        if (list != null && list._continuous) {
+          list._refilter();
+          return;
+        }
         comicTileContext
             .findAncestorStateOfType<_SliverGridComicsState>()
             ?.update();

@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:venera/components/glass.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 
@@ -91,7 +92,7 @@ class AppPageRoute<T> extends PageRoute<T> with _AppRouteTransitionMixin {
   Widget buildContent(BuildContext context) {
     var widget = builder(context);
     label = widget.runtimeType.toString();
-    return widget;
+    return instantTransition ? widget : GlassBackground(child: widget);
   }
 
   @override
@@ -180,6 +181,66 @@ mixin _AppRouteTransitionMixin<T> on PageRoute<T> {
       nav = host.navigator;
     }
     return false;
+  }
+
+  // Android's predictive gesture locks the whole nested Navigator. A shell
+  // action or a second back can pop the page before Android sends its terminal
+  // event. The observer then disappears, leaving every pane ignoring touches.
+  // Own exactly one start/stop pair for our zero-duration Android routes.
+  NavigatorState? _backOwner;
+
+  @override
+  void handleStartBackGesture({double progress = 0}) {
+    if (!App.isAndroid) {
+      super.handleStartBackGesture(progress: progress);
+      return;
+    }
+    if (!isCurrent || _backOwner != null) return;
+    _backOwner = navigator;
+    super.handleStartBackGesture(progress: progress);
+  }
+
+  @override
+  void handleUpdateBackGestureProgress({required double progress}) {
+    if (App.isAndroid && _backOwner == null) return;
+    super.handleUpdateBackGestureProgress(progress: progress);
+  }
+
+  void _finishBack() {
+    final owner = _backOwner;
+    _backOwner = null;
+    if (owner != null && owner.mounted && owner.userGestureInProgress) {
+      owner.didStopUserGesture();
+    }
+  }
+
+  @override
+  void handleCancelBackGesture() {
+    if (!App.isAndroid) return super.handleCancelBackGesture();
+    if (_backOwner == null) return;
+    if (isCurrent) controller?.value = 1;
+    _finishBack();
+  }
+
+  @override
+  void handleCommitBackGesture() {
+    if (!App.isAndroid) return super.handleCommitBackGesture();
+    if (_backOwner == null) return;
+    _finishBack();
+    if (isCurrent) navigator?.pop();
+  }
+
+  @override
+  bool didPop(T? result) {
+    _finishBack();
+    return super.didPop(result);
+  }
+
+  @override
+  void dispose() {
+    // removeRoute and replacement can bypass didPop.
+    _finishBack();
+    super.dispose();
   }
 
   Widget? _child;

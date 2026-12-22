@@ -55,7 +55,6 @@ class _SettingsSearchEntry {
     'Center page after turning' ||
     'Spacing between pages' ||
     'Mouse scroll speed' ||
-    'Touch scroll speed' ||
     'Auto page turning mode' => 'Reading mode',
     // Only one of the two shows at a time, by auto turning mode.
     'Auto scroll speed' => 'Auto page turning interval',
@@ -71,7 +70,10 @@ class _SettingsSearchEntry {
   String? get section {
     if (category == 0) {
       return switch (title) {
-        'Theme Mode' || 'Theme Color' || 'Language' => 'Appearance',
+        'Theme Mode' ||
+        'Glass effect' ||
+        'Theme Color' ||
+        'Language' => 'Appearance',
         _ => 'Layout and navigation',
       };
     }
@@ -232,6 +234,7 @@ class _SettingsSearchEntry {
     }
     if (category == 9) {
       return switch (title) {
+        'WebDAV auto-upload' ||
         'Download Threads' ||
         'Parallel Downloads' ||
         'Download on WiFi Only' => 'Downloads',
@@ -346,7 +349,11 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   ),
   _SettingsSearchEntry("Show single image on first page", 1),
   _SettingsSearchEntry("Fill screen", 1),
-  _SettingsSearchEntry('Split wide pages', 1, keywords: ['split', 'merge', '合并双页', '合併雙頁']),
+  _SettingsSearchEntry(
+    'Split wide pages',
+    1,
+    keywords: ['split', 'merge', '合并双页', '合併雙頁'],
+  ),
   _SettingsSearchEntry('Center page after turning', 1),
   _SettingsSearchEntry('Spacing between pages', 1),
   _SettingsSearchEntry(
@@ -368,10 +375,22 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   _SettingsSearchEntry("Auto page turning interval", 1, keywords: ["auto"]),
   _SettingsSearchEntry("Auto scroll speed", 1, keywords: ["auto", "scroll"]),
   _SettingsSearchEntry("Mouse scroll speed", 1, keywords: ["scroll"]),
-  _SettingsSearchEntry("Touch scroll speed", 1, keywords: ["touch", "drag", "fling", "滑动速度", "惯性"]),
-  _SettingsSearchEntry("AI super-resolution (ACNet 2×)", 1, keywords: ["acnet", "超分"]),
+  _SettingsSearchEntry(
+    "Touch scroll speed",
+    1,
+    keywords: ["touch", "drag", "fling", "滑动速度", "惯性"],
+  ),
+  _SettingsSearchEntry(
+    "AI super-resolution (ACNet 2×)",
+    1,
+    keywords: ["acnet", "超分"],
+  ),
   _SettingsSearchEntry("超分画质", 1, keywords: ["acnet", "quality"]),
-  _SettingsSearchEntry("Super-resolution cache", 1, keywords: ["acnet", "超分缓存"]),
+  _SettingsSearchEntry(
+    "Super-resolution cache",
+    1,
+    keywords: ["acnet", "超分缓存"],
+  ),
   _SettingsSearchEntry("Number of images preloaded", 1, keywords: ["preload"]),
   _SettingsSearchEntry("Double tap to zoom", 1, keywords: ["gesture", "zoom"]),
   _SettingsSearchEntry("Long press to zoom", 1, keywords: ["gesture", "zoom"]),
@@ -491,6 +510,11 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
 
   // --- 0: App / Appearance ---
   _SettingsSearchEntry("Theme Mode", 0, keywords: ["dark", "light"]),
+  _SettingsSearchEntry(
+    "Glass effect",
+    0,
+    keywords: ["glass", "blur", "毛玻璃", "透明", "柔雾", "高透", "浓雾"],
+  ),
   _SettingsSearchEntry("Theme Color", 0, keywords: ["accent", "color"]),
   _SettingsSearchEntry(
     "Predictive Back Animation",
@@ -522,11 +546,14 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   ),
 
   // --- 9: Downloads & storage ---
+  _SettingsSearchEntry("WebDAV auto-upload", 9, keywords:["cbz","webdav","upload"]),
   _SettingsSearchEntry("Storage Path for local comics", 9, keywords: ["path"]),
   _SettingsSearchEntry("Set New Storage Path", 9, keywords: ["path"]),
   _SettingsSearchEntry("Cache Size", 9, keywords: ["cache"]),
   _SettingsSearchEntry("Comic cache directory", 9, keywords: ["cache", "path"]),
   _SettingsSearchEntry("Clear Cache", 9, keywords: ["cache"]),
+  _SettingsSearchEntry("Cover cache size", 9, keywords: ["cover", "cache"]),
+  _SettingsSearchEntry("Clear cover cache", 9, keywords: ["cover", "cache"]),
   _SettingsSearchEntry("Cache Limit", 9, keywords: ["cache"]),
   _SettingsSearchEntry("Download Threads", 9, keywords: ["download"]),
   _SettingsSearchEntry("Parallel Downloads", 9, keywords: ["download"]),
@@ -695,7 +722,7 @@ Widget _buildSettingsSearchResults(
     ).paddingTop(32);
   }
   return ListView.builder(
-    padding: EdgeInsets.zero,
+    padding: EdgeInsets.only(bottom: NaviPane.scrollBottom(context)),
     itemCount: results.length,
     itemBuilder: (context, index) {
       final e = results[index];

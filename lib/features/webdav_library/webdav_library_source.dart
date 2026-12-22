@@ -904,9 +904,8 @@ class WebDavLibrarySource {
   static const sourceKey = 'webdav_library';
 
   /// Whether [key] names a cloud library source. Their page lists come from the
-  /// archive index, and a big PDF only reports its page count once the whole
-  /// volume has been mirrored, so loading them legitimately takes much longer
-  /// than a network source's small JSON response.
+  /// archive index. PDF page counts can require several successive range
+  /// requests, so allow longer than for a small JSON response.
   static bool isCloudLibrarySourceKey(String? key) =>
       key != null && (key == sourceKey || key.startsWith('remote_library_'));
 
@@ -928,6 +927,14 @@ class WebDavLibrarySource {
   static const pageSize = 20;
   static const _dirListingFreshMs = 10 * 60 * 1000;
   static const _coverKeyPrefix = 'webdav-cover:';
+
+  /// Encoded cover and archive keys are resolved by the thumbnail loader.
+  /// They are not relative file names, even when they contain no slash.
+  static bool isEncodedImageKey(String key) =>
+      key.startsWith(_coverKeyPrefix) ||
+      key.startsWith(remoteArchiveImagePrefix) ||
+      key.startsWith(remoteComicWorkImagePrefix);
+
   static const rootChapterId = '__root__';
   static const rootChapterTitle = 'Images';
   static const _metadataFileName = 'metadata.json';
@@ -975,6 +982,10 @@ class WebDavLibrarySource {
       _state.metadataPendingVersion;
   static final _cache = WebDavLibraryCache.instance;
   static final _dirListings = <String, _WebDavDirListing>{};
+  // Retain only the most recently paged folder. Background refresh replaces
+  // the listing object, so its previous order cannot leak into fresh results.
+  static ({String source, _WebDavDirListing listing, List<Comic> comics})?
+      _sortedFolder;
   static final _dirListingInFlight =
       <String, Future<List<WebDavLibraryEntry>>>{};
   static final _dirReadLimiter = _AsyncLimiter(4);
@@ -1104,6 +1115,7 @@ class WebDavLibrarySource {
     _snapshotInFlight.clear();
     _state.snapshotContexts.clear();
     _state.workVolumeLoads.clear();
+    _sortedFolder = null;
     _dirListings.clear();
     _coverCache.clear();
   }
@@ -1291,10 +1303,37 @@ class WebDavLibrarySource {
   static Future<Res<List<Comic>>> loadComicsInRoot(String root, int page) =>
       _loadComics(page, [root]);
 
+  /// Resolve a neighbour in the same order and with the same root mapping
+  /// as the library grid. Do not enumerate chapters or decode other covers.
+  static Future<Comic?> nextComic(String source, String id) {
+    final engine = WebDavLibraryEngines.find(source);
+    if (engine != null) return engine.nextComic(id);
+    if (source != sourceKey) return Future.value();
+    return _after(id, (page) => _loadComics(page, null));
+  }
+
+  static Future<Comic?> _after(
+    String id,
+    Future<Res<List<Comic>>> Function(int) load,
+  ) async {
+    var found = false;
+    for (var page = 1; ; page++) {
+      final result = await load(page);
+      for (final comic in result.data) {
+        if (found && comic.id != id) return comic;
+        if (comic.id == id) found = true;
+      }
+      if (result.data.isEmpty || page >= (result.subData as int? ?? 1)) break;
+    }
+    if (!found) throw StateError('Comic not found in library');
+    return null;
+  }
+
   static Future<Res<List<Comic>>> _loadComics(
     int page,
-    List<String>? roots,
-  ) async {
+    List<String>? roots, {
+    bool recheckEmpty = false,
+  }) async {
     final config = WebDavLibraryConfig.fromSettings();
     if (!config.isValid) {
       return const Res.error('Invalid WebDAV comic library configuration');
@@ -1302,7 +1341,8 @@ class WebDavLibrarySource {
     try {
       if (page < 1) return const Res([], subData: 1);
       if (isLiveMode) {
-        return await _loadLiveComics(config, page, roots);
+        return await _loadLiveComics(config, page, roots,
+            recheckEmpty: recheckEmpty && page == 1);
       }
       final indexResult = await _ensureIndex(config);
       if (indexResult.error) {
@@ -1346,7 +1386,7 @@ class WebDavLibrarySource {
           )
           .toList();
       if (!_isEngineContext) checkForAutomaticSync();
-      return Res(comics, subData: maxPage);
+      return LibraryComicPage(comics, maxPage, count);
     } catch (e) {
       return Res.error(e.toString());
     }
@@ -1359,17 +1399,32 @@ class WebDavLibrarySource {
   static Future<Res<List<Comic>>> _loadLiveComics(
     WebDavLibraryConfig config,
     int page,
-    List<String>? roots,
-  ) async {
+    List<String>? roots, {
+    required bool recheckEmpty,
+  }) async {
     final effectiveRoots = roots ?? config.directories;
     final byId = <String, Comic>{};
     final rootById = <String, String>{};
+    _WebDavDirListing? singleListing;
     Object? firstError;
     var succeeded = 0;
     for (final root in effectiveRoots) {
       try {
-        final entries = await _readDirCached(config, root);
+        final entries = await _readDirCached(config, root,
+            recheckEmpty: recheckEmpty);
         succeeded++;
+        if (effectiveRoots.length == 1) {
+          final listing = _dirListings[_dirListingKey(config, root)];
+          if (listing != null && identical(listing.entries, entries)) {
+            singleListing = listing;
+            final previous = _sortedFolder;
+            if (previous != null &&
+                previous.source == _activeSourceKey &&
+                identical(previous.listing, listing)) {
+              return _livePage(config, previous.comics, page, (_) => root);
+            }
+          }
+        }
         for (final entry in _liveListingEntries(entries)) {
           final path = entry.isDirectory
               ? config.childDirectoryPathFrom(root, entry.name)
@@ -1410,6 +1465,22 @@ class WebDavLibrarySource {
         final byTitle = compareComicFileNames(a.title, b.title);
         return byTitle != 0 ? byTitle : compareComicFileNames(a.id, b.id);
       });
+    if (singleListing != null) {
+      _sortedFolder = (
+        source: _activeSourceKey,
+        listing: singleListing,
+        comics: comics,
+      );
+    }
+    return _livePage(config, comics, page, (id) => rootById[id]!);
+  }
+
+  static Res<List<Comic>> _livePage(
+    WebDavLibraryConfig config,
+    List<Comic> comics,
+    int page,
+    String Function(String) rootFor,
+  ) {
     final maxPage = comics.isEmpty
         ? 1
         : (comics.length + pageSize - 1) ~/ pageSize;
@@ -1417,17 +1488,11 @@ class WebDavLibrarySource {
     final offset = (page - 1) * pageSize;
     final slice = comics.skip(offset).take(pageSize).toList(growable: false);
     if (config.remoteLibrary != null) {
-      for (final comic in slice) {
-        final root = rootById[comic.id];
-        if (root != null) {
-          _cache.addRootMembership(config.cacheKey, root, comic.id);
-        }
-      }
+      _cache.addPageMemberships(config.cacheKey, {
+        for (final comic in slice) comic.id: rootFor(comic.id),
+      });
     }
-    return Res(
-      slice,
-      subData: maxPage,
-    );
+    return LibraryComicPage(slice, maxPage, comics.length);
   }
 
   static Iterable<WebDavLibraryEntry> _liveListingEntries(
@@ -1454,11 +1519,23 @@ class WebDavLibrarySource {
     bool force = false,
     bool allowStale = true,
     bool backgroundRefresh = true,
+    bool recheckEmpty = false,
   }) async {
     final key = _dirListingKey(config, path);
+    // A transient empty response must not trap a folder on a blank page for
+    // ten minutes. Only explicit opens/retries ask for a fresh directory.
+    bool needsRefresh(List<WebDavLibraryEntry> entries) =>
+        recheckEmpty && !entries.any((entry) => entry.isDirectory
+            ? !_isIgnoredEntry(entry.name)
+            : entry.size != 0 &&
+                !isIgnoredComicStorageEntry(entry.name) &&
+                isRemoteComicArchive(entry.name));
     final now = DateTime.now().millisecondsSinceEpoch;
     final memory = _dirListings[key];
     if (!force && memory != null) {
+      if (needsRefresh(memory.entries)) {
+        return _fetchDirListing(config, path, key, allowStale: false);
+      }
       if (now - memory.fetchedAt <= _dirListingFreshMs) return memory.entries;
       if (backgroundRefresh) _refreshDirInBackground(config, path, key);
       if (allowStale) return memory.entries;
@@ -1468,6 +1545,9 @@ class WebDavLibrarySource {
       if (disk != null) {
         final entries = _decodeDirEntries(disk.payload);
         _dirListings[key] = _WebDavDirListing(entries, disk.fetchedAt);
+        if (needsRefresh(entries)) {
+          return _fetchDirListing(config, path, key, allowStale: false);
+        }
         if (now - disk.fetchedAt <= _dirListingFreshMs) return entries;
         if (backgroundRefresh) _refreshDirInBackground(config, path, key);
         if (allowStale) return entries;
@@ -1606,6 +1686,7 @@ class WebDavLibrarySource {
     WebDavLibraryConfig config, {
     String? path,
   }) {
+    _sortedFolder = null;
     _dirListings.removeWhere((key, _) {
       try {
         final value = jsonDecode(key);
@@ -2580,6 +2661,7 @@ class WebDavLibrarySource {
         size: archive.size,
         scheduler: account.scheduler,
         cache: account.cache,
+        readOnly: true,
         cacheKey: jsonEncode([archive.path, archive.version]),
         link: () async => config.remoteStore != null
             ? config.remoteStore!.link(archive.path)
@@ -3183,15 +3265,12 @@ class WebDavLibrarySource {
         if (range == null) {
           throw const FormatException('MOBI page is missing');
         }
-        return await reader.read(
-          range.$1,
-          range.$2,
-          cancelToken: token,
-        );
+        final window = archive.mobiWindow(range);
+        final bytes = await reader.read(window.$1, window.$2, cancelToken: token);
+        final start = range.$1 - window.$1;
+        return Uint8List.sublistView(bytes, start, start + range.$2);
       }
-      final entry = archive.index!.entries.firstWhereOrNull(
-        (entry) => entry.name == entryName,
-      );
+      final entry = archive.index!.entryNamed(entryName);
       if (entry == null) {
         throw const FormatException('Archive image entry is missing');
       }
@@ -4976,6 +5055,14 @@ class WebDavLibrarySource {
   }
 }
 
+/// Keep the exact item count alongside the existing page count. The last
+/// page can be partial, so multiplying page count by page size overstates it.
+class LibraryComicPage extends Res<List<Comic>> {
+  const LibraryComicPage(List<Comic> comics, int pages, this.total)
+      : super(comics, subData: pages);
+  final int total;
+}
+
 /// Per-library owner for the established directory/metadata engine.  The
 /// legacy static API remains a facade over its implicit legacy state, while
 /// each remote library has isolated synchronization, snapshot and write tails.
@@ -5036,8 +5123,13 @@ class WebDavLibraryEngine {
   );
 
   /// 列出该漫画库中某个目录下的漫画（主页的文件夹入口使用）。
-  Future<Res<List<Comic>>> loadComicsInRoot(String root, int page) =>
-      _runFor(root, () => WebDavLibrarySource.loadComicsInRoot(root, page));
+  Future<Res<List<Comic>>> loadComicsInRoot(
+    String root,
+    int page, {
+    bool recheckEmpty = false,
+  }) => _runFor(root, () => WebDavLibrarySource._loadComics(
+    page, [root], recheckEmpty: recheckEmpty,
+  ));
 
   ValueNotifier<int> get contentVersion => _context.state.contentVersion;
   ValueNotifier<WebDavLibrarySyncStatus> get syncStatus =>
@@ -5197,6 +5289,25 @@ class WebDavLibraryEngine {
       }
     }
     return _context.config.remotePath;
+  }
+
+  Future<Comic?> nextComic(String id) async {
+    final root = _rootForComic(id);
+    final next = await WebDavLibrarySource._after(
+      id, (page) => loadComicsInRoot(root, page),
+    );
+    if (next != null || _cancelled) return _cancelled ? null : next;
+    final roots = library.directories;
+    final index = roots.indexOf(root);
+    if (index < 0) return null;
+    for (final following in roots.skip(index + 1)) {
+      if (_cancelled) return null;
+      final result = await loadComicsInRoot(following, 1);
+      for (final comic in result.data) {
+        if (comic.id != id) return comic;
+      }
+    }
+    return null;
   }
 
   Future<Res<ComicDetails>> _comicInfo(String id) =>

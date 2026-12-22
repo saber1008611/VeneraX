@@ -96,6 +96,7 @@ ImageProvider comicDetailCoverProvider({
   required String id,
   required String cover,
   required LocalComic? localComic,
+  String? listCover,
 }) {
   if (ComicCollectionStore.isCollectionSourceKey(sourceKey)) {
     final current = ComicCollectionStore.find(id)?.displayCover;
@@ -108,7 +109,12 @@ ImageProvider comicDetailCoverProvider({
   if (localComic != null && localComic.comicType == ComicType.local) {
     return LocalComicImageProvider(localComic);
   }
-  return CachedImageProvider(cover, sourceKey: sourceKey, cid: id);
+  return CachedImageProvider(
+    cover.trim().isEmpty ? listCover ?? '' : cover,
+    sourceKey: sourceKey,
+    cid: id,
+    listCover: listCover,
+  );
 }
 
 class ComicPage extends StatefulWidget {
@@ -119,8 +125,10 @@ class ComicPage extends StatefulWidget {
     this.cover,
     this.title,
     this.heroID,
+    this.initialDetails,
   });
 
+  final ComicDetails? initialDetails;
   final String id;
 
   final String sourceKey;
@@ -159,7 +167,15 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   int _coverRefreshVersion = 0;
 
   String get _coverUrl =>
-      comic.cover.isNotEmpty ? comic.cover : widget.cover ?? '';
+      comic.cover.trim().isNotEmpty ? comic.cover : widget.cover ?? '';
+
+  ImageProvider get _displayCover => comicDetailCoverProvider(
+    sourceKey: widget.sourceKey,
+    id: widget.id,
+    cover: _coverUrl,
+    localComic: _localComic,
+    listCover: _coverRefreshVersion == 0 ? widget.cover ?? history?.cover ?? '' : '',
+  );
 
   @override
   bool get isDetailsLoading => _detailsRefreshing;
@@ -583,6 +599,11 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     if (comicSource == null || comicSource.loadComicInfo == null) {
       detailsLoadError = 'Comic source not found';
       return Res(_fallbackDetails(state));
+    }
+    final initial = widget.initialDetails;
+    if (initial != null && data == null) {
+      ComicDetailsCache().update(widget.sourceKey, widget.id, initial);
+      return Res(initial);
     }
     // Return local data immediately, fetch network data in background
     scheduleMicrotask(() => _refreshNetworkDetails(comicSource));
@@ -1056,12 +1077,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
             key: ValueKey(
               'details-cover-page-background-$_coverRefreshVersion',
             ),
-            image: comicDetailCoverProvider(
-              sourceKey: comic.sourceKey,
-              id: comic.id,
-              cover: _coverUrl,
-              localComic: _localComic,
-            ),
+            image: _displayCover,
             fit: BoxFit.cover,
             filterQuality: App.isWindows
                 ? FilterQuality.low
@@ -1158,12 +1174,8 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   Widget _buildDetailsCover(double width) {
     Widget cover = AnimatedImage(
       key: ValueKey(_coverRefreshVersion),
-      image: comicDetailCoverProvider(
-        sourceKey: comic.sourceKey,
-        id: comic.id,
-        cover: _coverUrl,
-        localComic: _localComic,
-      ),
+      image: _displayCover,
+      gaplessPlayback: true,
       fit: BoxFit.cover,
       width: double.infinity,
       height: double.infinity,
@@ -2250,14 +2262,15 @@ class _ComicPageLoadingPlaceHolder extends StatelessWidget {
           sourceKey: sourceKey,
           id: cid,
           cover: cover!,
-          localComic: LocalManager().find(cid, ComicType.local),
+          listCover: cover,
+          localComic: LocalManager().find(cid, ComicType.fromKey(sourceKey)),
         ),
         width: double.infinity,
         height: double.infinity,
         fit: BoxFit.cover,
       );
     } else {
-      child = const SizedBox();
+      child = const ComicCoverPlaceholder();
     }
 
     return Hero(

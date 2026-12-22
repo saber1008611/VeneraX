@@ -40,7 +40,7 @@ class _MainPageState extends State<MainPage> {
     _navigatorKey = GlobalKey();
     App.mainNavigatorKey = _navigatorKey;
     index = int.tryParse(appdata.settings['initialPage'].toString()) ?? 0;
-    if (index >= 5) index = 0;
+    if (index < 0 || index >= _pages.length) index = 0;
     super.initState();
   }
 
@@ -59,47 +59,51 @@ class _MainPageState extends State<MainPage> {
 
   @override
   Widget build(BuildContext context) {
-    return NaviPane(
-      initialPage: index,
-      observer: _observer,
-      navigatorKey: _navigatorKey!,
-      paneItems: [
-        PaneItemEntry(
-          label: 'Home'.tl,
-          icon: Icons.home_outlined,
-          activeIcon: Icons.home,
-        ),
-        PaneItemEntry(
-          label: 'Favorites'.tl,
-          icon: Icons.local_activity_outlined,
-          activeIcon: Icons.local_activity,
-        ),
-        PaneItemEntry(
-          label: 'Explore'.tl,
-          icon: Icons.explore_outlined,
-          activeIcon: Icons.explore,
-        ),
-        PaneItemEntry(
-          label: 'Search'.tl,
-          // search_outlined is too thin to read at 35px; use the filled glyph
-          // for both states so the icon is always clearly visible.
-          icon: Icons.search,
-          activeIcon: Icons.search,
-        ),
-        PaneItemEntry(
-          label: 'Settings'.tl,
-          icon: Icons.settings_outlined,
-          activeIcon: Icons.settings,
-        ),
-      ],
-      onPageChanged: (i) {
-        setState(() {
-          index = i;
-        });
-      },
-      pageBuilder: (index) {
-        return _pages[index];
-      },
+    return WorkspaceFrame(
+      enabled: App.isMobile && MediaQuery.sizeOf(context).shortestSide >= 600,
+      child: NaviPane(
+        initialPage: index,
+        observer: _observer,
+        navigatorKey: _navigatorKey!,
+        paneItems: [
+          PaneItemEntry(
+            label: 'Home'.tl,
+            icon: Icons.home_outlined,
+            activeIcon: Icons.home,
+          ),
+          PaneItemEntry(
+            label: 'Favorites'.tl,
+            icon: Icons.local_activity_outlined,
+            activeIcon: Icons.local_activity,
+          ),
+          PaneItemEntry(
+            label: 'Explore'.tl,
+            hasPageChip: true,
+            icon: Icons.explore_outlined,
+            activeIcon: Icons.explore,
+          ),
+          PaneItemEntry(
+            label: 'Search'.tl,
+            // search_outlined is too thin to read at 35px; use the filled glyph
+            // for both states so the icon is always clearly visible.
+            icon: Icons.search,
+            activeIcon: Icons.search,
+          ),
+          PaneItemEntry(
+            label: 'Settings'.tl,
+            icon: Icons.settings_outlined,
+            activeIcon: Icons.settings,
+          ),
+        ],
+        onPageChanged: (i) {
+          setState(() {
+            index = i;
+          });
+        },
+        pageBuilder: (index) {
+          return _pages[index];
+        },
+      ),
     );
   }
 }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +21,10 @@ import 'package:venera/foundation/res.dart';
 import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/utils/translations.dart';
+
+import 'package:venera/features/webdav_library/webdav_library_source.dart';
+import 'package:venera/network/remote_storage/remote_storage.dart';
+import 'fake_library_store.dart';
 
 const _sourceKey = 'continuous_chapter_jump_test';
 const _comicId = 'sample-comic';
@@ -148,6 +153,7 @@ void main() {
     appdata.settings['adaptiveReading'] = adaptive;
     appdata.settings['adaptivePagedMode'] = 'galleryRightToLeft';
     appdata.settings['showChapterComments'] = false;
+    appdata.settings['showPageNumberInReader'] = true;
     appdata.settings['enableContinuousChapterReading'] = true;
     appdata.settings['enableClockAndBatteryInfoInReader'] = false;
     appdata.settings['enableTurnPageByVolumeKey'] = false;
@@ -281,10 +287,40 @@ void main() {
     }))!;
   }
 
+  Future<void> checkFirstHoldAfterFling(WidgetTester tester) async {
+    final pending = Completer<void>();
+    final history = await openReader(tester, 'continuousTopToBottom', pending, []);
+    try {
+      appdata.settings['enableLongPressToZoom'] = true;
+      final dynamic strip = tester.state(find.byWidgetPredicate(
+        (w) => w.runtimeType.toString() == '_ContinuousMode',
+      ));
+      await tester.flingFrom(
+        const Offset(215, 680), const Offset(0, -220), 1200,
+      );
+      await tester.pump(const Duration(milliseconds: 320));
+      const center = Offset(215, 450);
+      final hold = await tester.startGesture(center);
+      await tester.pump(const Duration(milliseconds: 255));
+      expect(strip.isLongPressing, isTrue);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(strip.photoViewController.scale, closeTo(1.75, .02));
+      await hold.up();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(strip.isLongPressing, isFalse);
+      expect(strip.photoViewController.scale, closeTo(1, .02));
+    } finally {
+      pending.complete();
+      await closeReader(tester, history);
+    }
+  }
+
   testWidgets('reader modes and chapter jumps preserve artwork and position', (
     tester,
   ) async {
     // Keep the native history worker in one widget-test clock.
+    await checkFirstHoldAfterFling(tester);
     for (final mode in [
       'continuousLeftToRight',
       'continuousRightToLeft',
@@ -303,6 +339,35 @@ void main() {
         expect(reader.chapter, 2, reason: mode);
         expect(requests, containsAll(['ep1', 'ep2', 'ep3']), reason: mode);
         expect(await centerPixel(tester), _colors[1], reason: mode);
+        if (mode == 'continuousTopToBottom') {
+          final view = tester.widget<CustomScrollView>(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is CustomScrollView &&
+                  w.controller is ReaderScrollController,
+            ),
+          );
+          final position = view.controller!.position;
+          Future<double> wheel(double speed) async {
+            appdata.settings['readerScrollSpeed'] = speed;
+            final before = position.pixels;
+            await tester.sendEventToBinding(
+              const PointerScrollEvent(
+                position: Offset(215, 450),
+                scrollDelta: Offset(0, 80),
+              ),
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 200));
+            return position.pixels - before;
+          }
+
+          expect(await wheel(.5), closeTo(40, 1));
+          expect(await wheel(2), closeTo(160, 1));
+          appdata.settings['readerScrollSpeed'] = 1.0;
+          position.jumpTo(0);
+          await tester.pump();
+        }
         scaffold.openOrClose();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
@@ -342,6 +407,22 @@ void main() {
         expect(history.ep, 1, reason: mode);
         expect(history.page, 2, reason: mode);
         expect(history.maxPage, 2, reason: mode);
+        // The status pill paints the page number once, without a second outline.
+        final row = find.byKey(const ValueKey('reader-status-row'));
+        expect(row, findsOneWidget);
+        expect(
+          find.descendant(of: row, matching: find.textContaining(' : 2/2')),
+          findsOneWidget,
+          reason: mode,
+        );
+        expect(reader.toNextChapter(), isTrue, reason: mode);
+        await tester.pumpAndSettle();
+        expect(reader.page, 1, reason: mode);
+        expect(
+          find.descendant(of: row, matching: find.textContaining(' : 1/3')),
+          findsOneWidget,
+          reason: mode,
+        );
         expect(requests, hasLength(3), reason: 'Loaded chapters stay cached');
         expect(tester.takeException(), isNull, reason: mode);
       } finally {
@@ -453,6 +534,107 @@ void main() {
           ? _PageFile(path, files[path]!)
           : platformFiles.createFile(path),
     );
+    // Exercise a real cloud directory listing and the reader handoff, with
+    // different pixel colours for the two works and no external network.
+    const key = 'remote_library_transition_test';
+    final engine = WebDavLibraryEngine(
+      library: const RemoteLibrary(
+        id: 'fixture',
+        sourceKey: key,
+        accountId: 'fake-account',
+        directories: ['/root/'],
+        name: 'Test',
+        autoRefresh: false,
+      ),
+      store: FakeLibraryStore({
+        '/root/': [
+          for (final title in ['A', 'B'])
+            RemoteEntry(name: title, path: '/root/$title/', isDirectory: true),
+        ],
+        for (final title in ['A', 'B'])
+          '/root/$title/': [
+            RemoteEntry(
+              name: '1.png',
+              path: '/root/$title/1.png',
+              isDirectory: false,
+              size: 50,
+            ),
+          ],
+      }),
+    );
+    WebDavLibrarySource.coverPrefetchEnabled = false;
+    WebDavLibraryEngines.replace(engine);
+    final source = engine.create();
+    ComicSourceManager().add(source);
+    final works = (await engine.loadComicsInRoot('/root/', 1)).data;
+    appdata.settings['adaptiveReading'] = false;
+    appdata.settings['readerMode'] = 'continuousTopToBottom';
+    for (var i = 0; i < 2; i++) {
+      final work = works[i];
+      final images = (await source.loadComicPages!(work.id, null)).data;
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawColor(_colors[i], ui.BlendMode.src);
+      final picture = recorder.endRecording();
+      final pixels = await tester.runAsync(() => picture.toImage(430, 900));
+      picture.dispose();
+      final provider = ReaderImageProvider(
+        images.first,
+        key,
+        work.id,
+        '0',
+        1,
+        enableResize: true,
+        preferRaw: true,
+        decodeMaxWidth: 430,
+      );
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        provider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture(ImageInfo(image: pixels!)),
+        ),
+      );
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: App.rootNavigatorKey,
+        home: Scaffold(
+          body: RepaintBoundary(
+            key: const ValueKey('chapter-jump-paint'),
+            child: ReaderWithLoading(
+              id: works.first.id,
+              sourceKey: key,
+              detailsIfMultiple: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    final dynamic cloud = tester.state(find.byType(Reader));
+    expect(cloud.cid, works.first.id);
+    expect(await centerPixel(tester), _colors[0]);
+    final oldHistory = cloud.history as History;
+    final strip = tester.widget<CustomScrollView>(
+      find.byWidgetPredicate(
+        (w) => w is CustomScrollView && w.controller is ReaderScrollController,
+      ),
+    );
+    strip.controller!.jumpTo(strip.controller!.position.maxScrollExtent);
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(cloud.cid, works.last.id);
+    expect(cloud.history.id, works.last.id);
+    expect(oldHistory.id, works.first.id);
+    expect(await centerPixel(tester), _colors[1]);
+    await closeReader(tester, cloud.history as History);
+    ComicSourceManager().remove(key);
+    WebDavLibraryEngines.remove(key);
+    WebDavLibrarySource.resetCacheForTesting();
+    WebDavLibrarySource.coverPrefetchEnabled = true;
+
     final pending = Completer<void>();
     final history = await openReader(
       tester,

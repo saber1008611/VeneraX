@@ -55,9 +55,7 @@ void main() {
     },
   );
 
-  testWidgets('a page over the main navigator is closed first', (
-    tester,
-  ) async {
+  testWidgets('a page over the main navigator is closed first', (tester) async {
     final mainNavigatorKey = await _pumpMainPage(tester);
     _pushRoot('reader');
     await tester.pumpAndSettle();
@@ -69,6 +67,35 @@ void main() {
     expect(find.byType(DownloadingPage), findsOneWidget);
     expect(mainNavigatorKey.currentState!.canPop(), isTrue);
     expect(App.rootNavigatorKey.currentState!.canPop(), isFalse);
+  });
+
+  testWidgets('duplicate notifications do not leave a hidden extra route', (
+    tester,
+  ) async {
+    final key = await _pumpMainPage(tester);
+    await openNotificationRoute('downloading');
+    await openNotificationRoute('downloading');
+    await tester.pumpAndSettle();
+    await openNotificationRoute('downloading');
+    await tester.pumpAndSettle();
+    expect(find.byType(DownloadingPage, skipOffstage: false), findsOneWidget);
+    key.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('main-home'), findsOneWidget);
+    expect(key.currentState!.canPop(), isFalse);
+  });
+
+  testWidgets('notification waits until a back gesture ends', (tester) async {
+    final key = await _pumpMainPage(tester);
+    key.currentState!.didStartUserGesture();
+    final pending = openNotificationRoute('downloading');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(DownloadingPage), findsNothing);
+    key.currentState!.didStopUserGesture();
+    await tester.pump(const Duration(milliseconds: 150));
+    await pending;
+    await tester.pumpAndSettle();
+    expect(find.byType(DownloadingPage), findsOneWidget);
   });
 
   testWidgets('a cold-start tap waits for the main navigator', (tester) async {

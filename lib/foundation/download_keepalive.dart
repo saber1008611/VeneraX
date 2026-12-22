@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:venera/foundation/download_uploads.dart';
 
 import 'package:flutter/services.dart';
 import 'package:venera/foundation/app.dart';
@@ -56,7 +57,8 @@ class DownloadKeepAlive {
   /// 队列结构变化、或应用回到前台时调用，把服务状态校正到与队列一致。
   void refresh() {
     if (!_supported) return;
-    if (activeDownload(LocalManager().downloadingTasks) == null) {
+    if (activeDownload(LocalManager().downloadingTasks) == null &&
+        DownloadUploads.instance.active == null) {
       _teardown();
     } else {
       _ticker ??= Timer.periodic(const Duration(seconds: 1), (_) => _tick());
@@ -90,7 +92,8 @@ class DownloadKeepAlive {
     if (_ticking) return; // 避免上一次 _tick（如正在等通知权限弹窗）尚未结束时重入
     _ticking = true;
     try {
-      if (activeDownload(LocalManager().downloadingTasks) == null) {
+      if (activeDownload(LocalManager().downloadingTasks) == null &&
+          DownloadUploads.instance.active == null) {
         _teardown();
         return;
       }
@@ -101,15 +104,18 @@ class DownloadKeepAlive {
       // 异步间隙后重新确认仍有任务在跑（期间可能已完成/暂停并触发 teardown）
       final tasks = LocalManager().downloadingTasks;
       final task = activeDownload(tasks);
-      if (task == null) {
+      final upload = DownloadUploads.instance.active;
+      if (task == null && upload == null) {
         _teardown();
         return;
       }
-      var status = formatDownloadStatus(
-        title: task.title,
-        message: task.message,
-        speed: task.speed,
-      );
+      var status = task == null
+          ? 'WebDAV · ${upload!.title} · ${(DownloadUploads.instance.progress * 100).floor()}%'
+          : formatDownloadStatus(
+              title: task.title,
+              message: task.message,
+              speed: task.speed,
+            );
       if (tasks.length > 1) {
         status = '@a and @b more'.tlParams({
           'a': status,
@@ -117,7 +123,9 @@ class DownloadKeepAlive {
         });
       }
       // 文案没变就不再打扰系统，省下重复的通道往返与通知刷新。
-      final progress = task.progress.isFinite
+      final progress = task == null
+          ? (DownloadUploads.instance.progress * 100).floor()
+          : task.progress.isFinite
           ? (task.progress.clamp(0.0, 1.0) * 100).floor()
           : 0;
       if (_serviceUp &&
@@ -131,7 +139,8 @@ class DownloadKeepAlive {
       });
       // start 是异步的，期间下载可能已结束并 teardown；此时撤销本次启动，
       // 避免留下一个没有对应下载的常驻通知。
-      if (activeDownload(LocalManager().downloadingTasks) == null) {
+      if (activeDownload(LocalManager().downloadingTasks) == null &&
+          DownloadUploads.instance.active == null) {
         if (ok == true) _invoke('stop');
         _serviceUp = false;
         _lastStatus = null;

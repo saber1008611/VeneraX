@@ -7,7 +7,10 @@ import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
+import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/image_provider/cached_image.dart';
+import 'package:venera/foundation/image_provider/history_image_provider.dart';
 import 'package:venera/foundation/home_layout.dart';
 import 'package:venera/foundation/read_later.dart';
 import 'package:venera/pages/home_page.dart';
@@ -16,6 +19,7 @@ import 'package:venera/utils/translations.dart';
 void main() {
   late Directory directory;
   late String originalDataPath;
+  late String originalCachePath;
 
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -23,14 +27,20 @@ void main() {
     directory = Directory.systemTemp.createTempSync('venera-home-hero-');
     originalDataPath = App.dataPath;
     App.dataPath = directory.path;
+    originalCachePath = App.cachePath;
+    App.cachePath = '${directory.path}/cache';
+    await CacheManager().ready;
     await HistoryManager().init();
     await ReadLaterManager().init();
   });
 
-  tearDownAll(() {
+  tearDownAll(() async {
+    await CacheManager.instance?.close();
+    CacheManager.instance = null;
     ReadLaterManager().close();
     HistoryManager().close();
     App.dataPath = originalDataPath;
+    App.cachePath = originalCachePath;
     directory.deleteSync(recursive: true);
   });
 
@@ -51,6 +61,64 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
   });
 
+  testWidgets('history rows share the page scroll and discover tile geometry', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(800, 900);
+    addTearDown(tester.view.reset);
+    final layout = SliverGridDelegateWithComics().layoutForWidth(800);
+    expect(layout.crossAxisCount, 3);
+    final pixels = await tester.runAsync(
+      () => createTestImage(width: 20, height: 30),
+    );
+    for (var i = 0; i < 14; i++) {
+      final entry = History.fromMap({
+        'id': 'preview-$i',
+        'type': 123,
+        'title': 'Book $i',
+        'cover': 'https://example.invalid/$i.png',
+        'time': 1000 + i,
+        'ep': 1,
+        'page': 1,
+      });
+      HistoryManager().addHistory(entry);
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        HistoryImageProvider(entry).forCover(255, 377),
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture(ImageInfo(image: pixels!.clone())),
+        ),
+      );
+    }
+    pixels!.dispose();
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: HomePage())),
+    );
+    await tester.pumpAndSettle();
+    final tiles = find.byType(ComicTile, skipOffstage: false);
+    expect(tiles, findsNWidgets(12));
+    expect(
+      find.ancestor(of: tiles.first, matching: find.byType(Scrollable)),
+      findsOneWidget,
+    );
+    final first = tester.getTopLeft(tiles.first);
+    for (var i = 0; i < 12; i++) {
+      final tile = tiles.at(i);
+      expect(
+        tester.getSize(tile).width,
+        closeTo(layout.childCrossAxisExtent, .01),
+      );
+      expect(
+        tester.getTopLeft(tile).dy,
+        closeTo(first.dy + (i ~/ 3) * layout.mainAxisStride, .01),
+      );
+    }
+    await tester.drag(tiles.first, const Offset(0, -240));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(tiles.first).dy, lessThan(first.dy));
+    expect(tester.takeException(), isNull);
+  });
+
   for (final sourceTypes in [
     [123],
     [123, 456],
@@ -58,6 +126,10 @@ void main() {
     testWidgets(
       'home covers survive navigation with ${sourceTypes.length} sources',
       (tester) async {
+        // Both rows must be on screen after History adopts the full grid width.
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(800, 1100);
+        addTearDown(tester.view.reset);
         final histories = [
           for (final type in sourceTypes)
             History.fromMap({
@@ -89,6 +161,17 @@ void main() {
           final pixels = await tester.runAsync(
             () => createTestImage(width: 20, height: 30),
           );
+          if (provider is CachedImageProvider ||
+              provider is HistoryImageProvider) {
+            PaintingBinding.instance.imageCache.putIfAbsent(
+              provider is HistoryImageProvider
+                  ? provider.forCover(255, 377)
+                  : (provider as CachedImageProvider).forCover(98, 136),
+              () => OneFrameImageStreamCompleter(
+                SynchronousFuture(ImageInfo(image: pixels!.clone())),
+              ),
+            );
+          }
           PaintingBinding.instance.imageCache.putIfAbsent(
             provider,
             () => OneFrameImageStreamCompleter(
@@ -136,10 +219,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
           expect(
-            find.descendant(
-              of: tiles,
-              matching: find.byType(RawImage),
-            ),
+            find.descendant(of: tiles, matching: find.bySubtype<RawImage>()),
             findsNWidgets(histories.length * 2),
           );
         }

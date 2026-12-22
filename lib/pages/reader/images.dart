@@ -35,7 +35,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
 
   late _ReaderState reader;
 
-  late final List<String>? _loadedImages;
+  List<String>? _loadedImages;
 
   bool _probingLayout = false;
 
@@ -55,10 +55,23 @@ class _ReaderImagesState extends State<_ReaderImages> {
     final revision = '${reader._contentRevision}:$key';
     if (_modeWidget != null && _modeWidgetKey == revision) return _modeWidget!;
     _modeWidgetKey = revision;
-    return _modeWidget = build();
+    final view = build();
+    if (!App.isWindows) return _modeWidget = view;
+    // Keep a stable Windows accessibility node as the virtualized slivers
+    // move/reparent pages. The reader toolbar and dialogs remain separate.
+    return _modeWidget = Semantics(
+      container: true,
+      excludeSemantics: true,
+      label: reader.book.name,
+      image: true,
+      onIncrease: reader.toNextPage,
+      onDecrease: reader.toPrevPage,
+      child: view,
+    );
   }
 
   Future<void> _prepareImages(List<String> images) async {
+    if (images.isEmpty) throw 'This chapter has no readable pages'.tl;
     reader.images = images;
     reader._syncLayoutChapter();
     // Measure the pages that are already on disk before anything lays them
@@ -71,8 +84,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
     if (reader.type != ComicType.local && reader._preferredMode.isContinuous) {
       final sourceKey = reader.type.comicSource?.key;
       final eid =
-          reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ??
-          '0';
+          reader.book.chapters?.ids.elementAtOrNull(reader.chapter - 1) ?? '0';
       unawaited(
         ComicImage.measureChapterFromCache(
           images,
@@ -152,54 +164,36 @@ class _ReaderImagesState extends State<_ReaderImages> {
     final opening = reader._openingImage;
     reader._openingImage = null;
     if (reader._jumpToLastPageOnLoad) {
-      reader._page = reader.totalPages;
+      reader._pageNotifier.value = reader.totalPages;
       reader._jumpToLastPageOnLoad = false;
     } else if (opening != null && reader.images!.isNotEmpty) {
-      reader._page = reader.galleryLayout.screenOf(opening - 1);
+      reader._pageNotifier.value = reader.galleryLayout.screenOf(opening - 1);
     }
   }
 
   void load() async {
     if (!mounted || inProgress) return;
     inProgress = true;
-    if (reader.type == ComicType.local ||
-        (LocalManager().isDownloaded(
-          reader.cid,
-          reader.type,
-          reader.chapter,
-          reader.widget.chapters,
-        ))) {
-      try {
+    try {
+      if (reader.type == ComicType.local ||
+          (LocalManager().isDownloaded(
+            reader.cid,
+            reader.type,
+            reader.chapter,
+            reader.book.chapters,
+          ))) {
         var images =
             _loadedImages ??
             await LocalManager().getImages(
               reader.cid,
               reader.type,
               reader.chapter,
+              direct: true,
             );
         if (!mounted) return;
         await _prepareImages(images);
-        if (!mounted) return;
-        setState(() {
-          reader.isLoading = false;
-          inProgress = false;
-          Future.microtask(() {
-            reader.updateHistory();
-          });
-        });
-      } catch (e) {
-        if (!mounted) return;
-        setState(() {
-          error = e.toString();
-          reader.isLoading = false;
-          inProgress = false;
-        });
-      }
-    } else {
-      try {
-        var cp = reader.widget.chapters?.ids.elementAtOrNull(
-          reader.chapter - 1,
-        );
+      } else {
+        var cp = reader.book.chapters?.ids.elementAtOrNull(reader.chapter - 1);
         final pageLoadTimeout =
             WebDavLibrarySource.isCloudLibrarySourceKey(reader.type.sourceKey)
             ? _readerCloudLibraryPageLoadTimeout
@@ -212,7 +206,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
                 () => reader
                     .type
                     .comicSource!
-                    .loadComicPages!(reader.widget.cid, cp)
+                    .loadComicPages!(reader.book.cid, cp)
                     .timeout(
                       pageLoadTimeout,
                       onTimeout: () {
@@ -227,33 +221,26 @@ class _ReaderImagesState extends State<_ReaderImages> {
                     ),
               );
         if (!mounted) return;
-        if (res.error) {
-          setState(() {
-            error = res.errorMessage;
-            reader.isLoading = false;
-            inProgress = false;
-          });
-        } else {
-          await _prepareImages(res.data);
-          if (!mounted) return;
-          setState(() {
-            reader.isLoading = false;
-            inProgress = false;
-            Future.microtask(() {
-              reader.updateHistory();
-            });
-          });
-        }
-      } catch (e) {
-        if (!mounted) return;
-        setState(() {
-          error = e.toString();
-          reader.isLoading = false;
-          inProgress = false;
-        });
+        if (res.error) throw res.errorMessage ?? 'Network error'.tl;
+        await _prepareImages(res.data);
       }
+    } catch (e, stack) {
+      if (!mounted) return;
+      _loadedImages = null;
+      error = e.toString();
+      Log.error('Reader chapter', e, stack);
     }
     if (!mounted) return;
+    setState(() {
+      reader.isLoading = false;
+      inProgress = false;
+    });
+    if (error == null) {
+      Future.microtask(() {
+        if (mounted) reader.updateHistory();
+      });
+    }
+    reader._openingCover = null;
     if (error == null) {
       reader._onChapterImagesLoaded();
     } else {
@@ -267,11 +254,12 @@ class _ReaderImagesState extends State<_ReaderImages> {
     if (reader.isLoading) {
       // Finish the old view's cancellation before starting this one's loads.
       Future.microtask(load);
+      final opening = reader._openingCover;
+      if (opening != null) return opening.preview();
       if (!WebDavLibrarySource.isCloudLibrarySourceKey(reader.type.sourceKey)) {
         return const Center(child: CircularProgressIndicator());
       }
-      // A big PDF only reports its page count once the volume is mirrored, which
-      // takes a while on the first open: say so instead of a bare spinner.
+      // Reading a remote archive index can take several requests.
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -281,7 +269,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 32),
               child: Text(
-                "正在准备云盘文献，大体积 PDF 首次打开需要先下载整卷…".tl,
+                'Reading the cloud file index…'.tl,
                 textAlign: TextAlign.center,
               ),
             ),
@@ -323,13 +311,9 @@ class _ReaderImagesState extends State<_ReaderImages> {
             true;
         final key =
             '${reader.mode.key}_${reader.imagesPerPage}_${showComments}_${showCommentsAtEnd}_${reader.galleryWidePageSplit.name}';
-        return _buildModeWidget(
-          key,
-          () => _GalleryMode(key: Key(key)),
-        );
+        return _buildModeWidget(key, () => _GalleryMode(key: Key(key)));
       } else {
-        final key =
-            '${reader.mode.key}_${reader.showChapterCommentsAtEnd}';
+        final key = '${reader.mode.key}_${reader.showChapterCommentsAtEnd}';
         return _buildModeWidget(key, () => _ContinuousMode(key: Key(key)));
       }
     }
@@ -392,7 +376,7 @@ ReaderImageProvider _createImageProviderFromKey(
   var reader = context.reader;
   final chapterNumber = chapter ?? reader.chapter;
   final eid =
-      reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
+      reader.book.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
   String? translationKey;
   String? legacyTranslationKey;
   TranslationConfig? translationConfig;
@@ -444,7 +428,8 @@ ReaderImageProvider _createImageProviderFromKey(
   final stableStamp = !screenPreview && reader.mode.isGallery
       ? AcnetUpscaler.instance.upgradeStamp(diskCacheKey)
       : 0;
-  final enhanceStamp = (preferRaw || screenPreview || !AcnetUpscaler.instance.isEnabled)
+  final enhanceStamp =
+      (preferRaw || screenPreview || !AcnetUpscaler.instance.isEnabled)
       ? 0
       : (stableStamp != 0 ? stableStamp : admittedStamp);
   return ReaderImageProvider(
@@ -453,10 +438,13 @@ ReaderImageProvider _createImageProviderFromKey(
     reader.cid,
     eid,
     page,
+    enhancementSession: reader._enhancementSession,
     enhanceStamp: enhanceStamp,
     queueEnhancement: queueEnhancement,
-    enhancementVariant: AcnetUpscaler.instance.isEnabled &&
-            (!preferRaw || queueEnhancement) && !screenPreview
+    enhancementVariant:
+        AcnetUpscaler.instance.isEnabled &&
+            (!preferRaw || queueEnhancement) &&
+            !screenPreview
         ? AcnetUpscaler.instance.cacheKeyOf(diskCacheKey)
         : '',
     preferRaw: preferRaw || screenPreview,
@@ -464,7 +452,8 @@ ReaderImageProvider _createImageProviderFromKey(
     // its whole job is to decode faster than the full page.
     // The model already enforces the output budget. Keep cached enhanced
     // pages at the same resolution as a fresh in-memory result.
-    enableResize: screenPreview || (reader.mode.isContinuous && enhanceStamp == 0),
+    enableResize:
+        screenPreview || (reader.mode.isContinuous && enhanceStamp == 0),
     decodeMaxWidth: screenPreview
         ? _previewWidthFor(context)
         : _decodeWidthFor(context),
@@ -473,11 +462,11 @@ ReaderImageProvider _createImageProviderFromKey(
     legacyTranslationKey: legacyTranslationKey,
     translationConfig: translationConfig,
     translated: translated,
-    comicTitle: reader.widget.name,
-    comicCover: reader.widget.history.cover,
+    comicTitle: reader.book.name,
+    comicCover: reader.book.history.cover,
     chapterTitle:
-        reader.widget.chapters?.titles.elementAtOrNull(chapterNumber - 1) ??
-        reader.widget.name,
+        reader.book.chapters?.titles.elementAtOrNull(chapterNumber - 1) ??
+        reader.book.name,
   );
 }
 
@@ -499,7 +488,7 @@ PageTextureSlot? _pageTextureFromKey(
   if (!AcnetUpscaler.instance.isEnabled) return null;
   final chapterNumber = chapter ?? reader.chapter;
   final eid =
-      reader.widget.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
+      reader.book.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
   final diskKey = ImageDownloader.imageCacheKey(
     imageKey,
     reader.type.comicSource?.key,
@@ -550,8 +539,7 @@ void _precacheImage(int page, BuildContext context) {
   unawaited(() async {
     if (AcnetUpscaler.instance.isEnabled && reader.mode.isGallery) {
       final eid =
-          reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1) ??
-          '0';
+          reader.book.chapters?.ids.elementAtOrNull(reader.chapter - 1) ?? '0';
       final diskKey = ImageDownloader.imageCacheKey(
         imageKey,
         reader.type.comicSource?.key,
@@ -586,7 +574,8 @@ void _preDownloadImage(
   }
   var reader = context.reader;
   var imageKey = reader.images![page - 1];
-  if (imageKey.startsWith("file://")) {
+  if (imageKey.startsWith(DownloadCbz.prefix) ||
+      imageKey.startsWith("file://")) {
     return;
   }
   var cid = reader.cid;
@@ -601,19 +590,38 @@ void _preDownloadImageEntry(
   int priority = ImageLoadQueue.preload,
 }) {
   final imageKey = entry.imageKey;
-  if (imageKey == null || imageKey.startsWith("file://")) {
+  if (imageKey == null ||
+      imageKey.startsWith(DownloadCbz.prefix) ||
+      imageKey.startsWith("file://")) {
     return;
   }
   final reader = context.reader;
   final eid =
-      reader.widget.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
-  unawaited(_preloadReaderPage(
-    imageKey,
-    reader.type.comicSource?.key,
-    reader.cid,
-    eid,
-    priority,
-  ));
+      reader.book.chapters?.ids.elementAtOrNull(entry.chapter - 1) ?? '0';
+  unawaited(
+    _preloadReaderPage(
+      imageKey,
+      reader.type.comicSource?.key,
+      reader.cid,
+      eid,
+      priority,
+    ),
+  );
+  final pair = entry.pairImageKey;
+  if (pair != null &&
+      pair != imageKey &&
+      !pair.startsWith(DownloadCbz.prefix) &&
+      !pair.startsWith("file://")) {
+    unawaited(
+      _preloadReaderPage(
+        pair,
+        reader.type.comicSource?.key,
+        reader.cid,
+        eid,
+        priority,
+      ),
+    );
+  }
 }
 
 /// On a cache hit the decoder owns the full file read. Prefetch only needs
@@ -626,7 +634,12 @@ Future<void> _preloadReaderPage(
   int priority,
 ) async {
   try {
-    final diskKey = ImageDownloader.imageCacheKey(imageKey, sourceKey, cid, eid);
+    final diskKey = ImageDownloader.imageCacheKey(
+      imageKey,
+      sourceKey,
+      cid,
+      eid,
+    );
     final file = await CacheManager().findCache(diskKey);
     if (file != null) {
       await ComicImage.measureFromCache(imageKey, diskKey, cachedFile: file);

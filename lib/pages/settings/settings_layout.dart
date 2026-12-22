@@ -62,6 +62,7 @@ class _SettingsPageView extends StatelessWidget {
     final theme = Theme.of(context);
     final titleStyle = theme.textTheme.bodyMedium?.copyWith(fontSize: 14);
     final body = SmoothCustomScrollView(
+      preciseDrag: GlassPanel.inside(context),
       scrollbarTopPadding: 0,
       slivers: [
         SliverToBoxAdapter(
@@ -78,32 +79,33 @@ class _SettingsPageView extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      (detail?.title ?? title).tl,
-                      style: theme.textTheme.headlineMedium?.copyWith(
-                        fontSize: 27,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if ((detail?.subtitle ?? description)
-                        case final String text)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          text.tl,
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: colors.onSurfaceVariant,
-                          ),
+                    if (showHeader || detail != null) ...[
+                      Text(
+                        (detail?.title ?? title).tl,
+                        style: theme.textTheme.headlineMedium?.copyWith(
+                          fontSize: 27,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
-                    const SizedBox(height: 24),
+                      if ((detail?.subtitle ?? description)
+                          case final String text)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            text.tl,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 24),
+                    ],
                     if (intro != null) ...[intro!, const SizedBox(height: 24)],
                     if (detail != null)
                       _SettingsGroup(children: detail.children)
                     else
                       _overview(spacious),
-                    SizedBox(height: MediaQuery.paddingOf(context).bottom),
                   ],
                 ),
               ),
@@ -130,11 +132,15 @@ class _SettingsPageView extends StatelessWidget {
         dividerTheme: theme.dividerTheme.copyWith(
           space: 1,
           thickness: 0.6,
-          color: colors.outlineVariant,
+          color: colors.outline.withValues(alpha: .23),
         ),
       ),
       child: Material(
-        color: wide ? colors.surface : colors.surfaceContainerLow,
+        color: GlassStyle.of(context) != GlassStyle.off
+            ? Colors.transparent
+            : wide
+            ? colors.surface
+            : colors.surfaceContainerLow,
         child: Column(
           children: [
             if (showHeader && Navigator.of(context).canPop())
@@ -143,11 +149,9 @@ class _SettingsPageView extends StatelessWidget {
                   (detail == null ? 'Settings' : title).tl,
                   style: const TextStyle(fontSize: 14),
                 ),
-                backgroundColor: wide
-                    ? colors.surface
-                    : colors.surfaceContainerLow,
+                backgroundColor: Colors.transparent,
               ),
-            Expanded(child: body),
+            Expanded(child: RepaintBoundary(child: body)),
           ],
         ),
       ),
@@ -213,16 +217,9 @@ class _SettingsGroup extends StatelessWidget {
                 style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
               ),
             ),
-          Material(
-            color: colors.surface,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(
-                color: colors.outlineVariant.withValues(alpha: 0.65),
-                width: 0.7,
-              ),
-            ),
-            clipBehavior: Clip.antiAlias,
+          GlassSurface(
+            blur: false,
+            fallback: colors.surface,
             child: Column(
               children: [
                 for (var i = 0; i < children.length; i += columns) ...[

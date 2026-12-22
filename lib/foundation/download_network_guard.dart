@@ -26,6 +26,7 @@ class DownloadNetworkGuard {
       _onChanged,
       onError: (_) {},
     );
+    if(appdata.settings['downloadWifiOnly']==true) {LocalManager().setNetworkBlocked(true);}
     unawaited(_evaluate());
   }
 

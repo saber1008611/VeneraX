@@ -299,27 +299,31 @@ abstract class LoadingState<T extends StatefulWidget, S extends Object>
   }
 
   void retry() {
+    if (isLoading || !mounted) return;
     setState(() {
       isLoading = true;
       error = null;
     });
-    loadDataWithRetry().then((value) async {
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    if (!mounted) return;
+    try {
+      final result = await loadDataWithRetry();
       if (!mounted) return;
-      if (value.success) {
-        data = value.data;
+      if (result.success) {
+        data = result.data;
         await onDataLoaded();
-        if (!mounted) return;
-        setState(() {
-          isLoading = false;
-        });
       } else {
-        if (!mounted) return;
-        setState(() {
-          isLoading = false;
-          error = value.errorMessage!;
-        });
+        error = result.errorMessage ?? 'Network Error'.tl;
       }
-    });
+    } catch (e, stack) {
+      error = e.toString();
+      Log.error('Loading', e, stack);
+    } finally {
+      if (mounted) setState(() => isLoading = false);
+    }
   }
 
   Widget buildError() {
@@ -330,24 +334,7 @@ abstract class LoadingState<T extends StatefulWidget, S extends Object>
   @mustCallSuper
   void initState() {
     isLoading = true;
-    Future.microtask(() {
-      loadDataWithRetry().then((value) async {
-        if (!mounted) return;
-        if (value.success) {
-          data = value.data;
-          await onDataLoaded();
-          if (!mounted) return;
-          setState(() {
-            isLoading = false;
-          });
-        } else {
-          setState(() {
-            isLoading = false;
-            error = value.errorMessage!;
-          });
-        }
-      });
-    });
+    Future.microtask(_load);
     super.initState();
   }
 
@@ -393,11 +380,25 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
 
   bool get haveNextPage => _maxPage == null || _page <= _maxPage!;
 
+  int _generation = 0;
+
+  Future<Res<List<S>>> _fetch(int page) async {
+    try {
+      return await loadData(page);
+    } catch (e, stack) {
+      Log.error('Pagination', e, stack);
+      return Res.error(e.toString());
+    }
+  }
+
   void nextPage() {
+    if (_isFirstLoading || data == null) return;
+    final generation = _generation;
     if (_maxPage != null && _page > _maxPage!) return;
     if (_isLoading) return;
     _isLoading = true;
-    loadData(_page).then((value) {
+    _fetch(_page).then((value) {
+      if (generation != _generation || !mounted) return;
       _isLoading = false;
       if (mounted) {
         if (value.success) {
@@ -426,14 +427,17 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
       data = null;
       _error = null;
       _page = 1;
+      _maxPage = null;
     });
     firstLoad();
   }
 
   void firstLoad() {
+    final generation = ++_generation;
     Future.microtask(() {
-      loadData(_page).then((value) {
-        if (!mounted) return;
+      if (generation != _generation || !mounted) return;
+      _fetch(_page).then((value) {
+        if (generation != _generation || !mounted) return;
         if (value.success) {
           _page++;
           if (value.subData is int) {
@@ -441,7 +445,7 @@ abstract class MultiPageLoadingState<T extends StatefulWidget, S extends Object>
           }
           setState(() {
             _isFirstLoading = false;
-            data = value.data;
+            data = List.of(value.data);
           });
         } else {
           setState(() {

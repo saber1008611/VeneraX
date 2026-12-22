@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:venera/components/glass.dart';
 import 'package:intl/intl.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -6,12 +7,11 @@ import 'package:venera/utils/translations.dart';
 Future<T?> showReadingStatisticsSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
-}) => showModalBottomSheet<T>(
+}) => showGlassBottomSheet<T>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
   barrierColor: const Color(0x480A111A),
-  backgroundColor: Theme.of(context).colorScheme.surface,
   constraints: BoxConstraints(
     maxWidth: 600,
     maxHeight:
@@ -19,10 +19,6 @@ Future<T?> showReadingStatisticsSheet<T>({
         MediaQuery.paddingOf(context).top -
         24,
   ),
-  shape: const RoundedRectangleBorder(
-    borderRadius: BorderRadius.vertical(top: Radius.circular(25)),
-  ),
-  clipBehavior: Clip.antiAlias,
   builder: (context) => SafeArea(
     top: false,
     child: SingleChildScrollView(

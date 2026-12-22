@@ -1,19 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/image_provider/reader_image.dart';
+import 'package:venera/foundation/reader_raw_texture.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
+import 'package:venera/network/image_load_queue.dart';
 import 'package:venera/network/images.dart';
+import 'package:venera/network/remote_storage/remote_read_scheduler.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Directory root;
   const sourceKey = 'stream_diagnostic_source';
+
+  ComicImageBytesLoader? loader;
 
   ComicSource buildSource() {
     return ComicSource(
@@ -29,10 +36,12 @@ void main() {
       null,
       null,
       null,
-      (image, cid, eid) => Future<Map<String, dynamic>>.delayed(
-        const Duration(days: 1),
-        () => <String, dynamic>{},
-      ),
+      (image, cid, eid) => loader != null
+          ? Future.value(<String, dynamic>{'loadBytes': loader})
+          : Future<Map<String, dynamic>>.delayed(
+              const Duration(days: 1),
+              () => <String, dynamic>{},
+            ),
       null,
       'stream_diagnostic.js',
       '',
@@ -57,6 +66,7 @@ void main() {
   }
 
   setUp(() async {
+    loader = null;
     root = await Directory.systemTemp.createTemp('venera_image_stream_test');
     App.dataPath = root.path;
     App.cachePath = root.path;
@@ -74,6 +84,61 @@ void main() {
     CacheManager.instance = null;
     await root.delete(recursive: true);
   });
+
+  test('cold raw page completes without waiting for a progress subscriber', () async {
+    var reads = 0;
+    loader = (token) async {
+      reads++;
+      return Uint8List.fromList([1, 2, 3, 4]);
+    };
+    const provider = ReaderImageProvider(
+      'remote-zip:uncached', sourceKey, 'cid', 'eid', 1, preferRaw: true,
+    );
+    expect(await resolveReaderRawFile(provider), isNull);
+    final path = await resolveReaderRawFile(
+      provider, download: true,
+    ).timeout(const Duration(seconds: 2));
+    expect(await File(path!).readAsBytes(), [1, 2, 3, 4]);
+    expect(await resolveReaderRawFile(provider), path);
+    expect(reads, 1);
+  });
+
+  test(
+    'visible archive page promotes the in-flight range without fetching twice',
+    () async {
+      final started = Completer<RemoteReadContext>();
+      final complete = Completer<Uint8List>();
+      var calls = 0;
+      loader = (token) {
+        calls++;
+        started.complete(RemoteReadContext.current);
+        return complete.future;
+      };
+      const key = 'remote-zip:page';
+      final prefetch = ImageDownloader.loadComicImage(
+        key,
+        sourceKey,
+        'cid',
+        'eid',
+        priority: ImageLoadQueue.preload,
+      ).firstWhere((p) => p.imageBytes != null);
+      final request = await started.future.timeout(const Duration(seconds: 3));
+      expect(request.priority, RemoteReadPriority.preload);
+      final page = ImageDownloader.loadComicImage(
+        key,
+        sourceKey,
+        'cid',
+        'eid',
+      ).firstWhere((p) => p.imageBytes != null);
+      expect(request.priority, RemoteReadPriority.foreground);
+      expect(ImageLoadQueue.runningPage, 1);
+      complete.complete(Uint8List.fromList([4, 5, 6]));
+      for (final result in await Future.wait([prefetch, page])) {
+        expect(result.imageBytes, [4, 5, 6]);
+      }
+      expect(calls, 1);
+    },
+  );
 
   test('immediate subscriber receives a cached image', () async {
     const imageKey = 'immediate-image';
@@ -108,8 +173,10 @@ void main() {
     const cacheKey = '$imageKey@$sourceKey@cid@eid';
     await CacheManager().writeCache(
       cacheKey,
-      utf8.encode('<html><body>Too many requests, slow down</body></html>'
-          '${' ' * 64}'),
+      utf8.encode(
+        '<html><body>Too many requests, slow down</body></html>'
+        '${' ' * 64}',
+      ),
     );
 
     final events = <ImageDownloadProgress>[];

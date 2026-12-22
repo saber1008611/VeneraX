@@ -1,57 +1,11 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/features/webdav_library/webdav_library_source.dart';
 import 'package:venera/foundation/app.dart';
-import 'package:venera/network/remote_storage/remote_file_store.dart';
 import 'package:venera/network/remote_storage/remote_storage.dart';
 
-class _FakeStore extends RemoteFileStore {
-  _FakeStore(this.files);
-
-  final Map<String, List<RemoteEntry>> files;
-  final requests = <String>[];
-
-  @override
-  StorageAccount get account => const StorageAccount(
-    id: 'fake-account',
-    backend: StorageBackend.webdav,
-    driver: 'webdav',
-    name: 'Fake',
-    authorization: {},
-  );
-
-  @override
-  Future<void> test() async {}
-
-  @override
-  Future<List<RemoteEntry>> list(String directory) async {
-    requests.add(directory);
-    return files[directory] ?? const [];
-  }
-
-  @override
-  Future<RemoteEntry> stat(String path) async {
-    for (final entries in files.values) {
-      for (final entry in entries) {
-        if (entry.path == path) return entry;
-      }
-    }
-    throw StateError('Missing remote file: $path');
-  }
-
-  @override
-  Future<RemoteLink> link(String path) async =>
-      RemoteLink(url: 'https://fake.invalid$path');
-
-  @override
-  Future<RemoteTextFile> readText(String path) async =>
-      throw StateError('Missing metadata: $path');
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
+import 'fake_library_store.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -75,7 +29,7 @@ void main() {
     tempDir.deleteSync(recursive: true);
   });
 
-  WebDavLibraryEngine engineFor(_FakeStore store) => WebDavLibraryEngine(
+  WebDavLibraryEngine engineFor(FakeLibraryStore store) => WebDavLibraryEngine(
     library: const RemoteLibrary(
       id: 'live-test',
       sourceKey: 'remote_library_live_test',
@@ -88,7 +42,7 @@ void main() {
   );
 
   test('live listing reads only the configured root and skips discovery', () async {
-    final store = _FakeStore({
+    final store = FakeLibraryStore({
       '/root/': [
         const RemoteEntry(
           name: 'Series',
@@ -129,8 +83,83 @@ void main() {
     expect(store.requests, ['/root/']);
   });
 
+  test('an explicit open retries an empty root and keeps nonempty hits', () async {
+    final store = FakeLibraryStore({'/root/': []});
+    final engine = engineFor(store);
+    expect((await engine.loadComicsInRoot('/root/', 1)).data, isEmpty);
+    store.files['/root/'] = [
+      const RemoteEntry(
+        name: 'Book.cbz', path: '/root/Book.cbz', isDirectory: false, size: 123,
+      ),
+    ];
+    for (var i = 0; i < 2; i++) {
+      final result = await engine.loadComicsInRoot('/root/', 1, recheckEmpty: true);
+      expect(result.data.single.title, 'Book');
+    }
+    expect(store.requests, ['/root/', '/root/']);
+  });
+
+  test('cloud pages reuse the sorted listing only for the same root', () async {
+    final store = FakeLibraryStore({
+      '/root/': [
+        for (var i = 42; i >= 1; i--)
+          RemoteEntry(name: 'Book $i', path: '/root/Book $i/', isDirectory: true),
+      ],
+    });
+    final engine = engineFor(store);
+    final first = await engine.loadComicsInRoot('/root/', 1);
+    final middle = await engine.loadComicsInRoot('/root/', 2);
+    final last = await engine.loadComicsInRoot('/root/', 3);
+    expect(first.subData, 3);
+    expect((await engine.nextComic(first.data.last.id))?.title, 'Book 21');
+    expect(await engine.nextComic(last.data.last.id), isNull);
+    expect(middle.data.first.title, 'Book 21');
+    expect(last.data, hasLength(2));
+    expect(last.data.last.title, 'Book 42');
+    final again = await engine.loadComicsInRoot('/root/', 1);
+    expect(again.data.first, same(first.data.first));
+    expect(store.requests, ['/root/']);
+    expect((await engine.loadComicsInRoot('/other/', 1)).data, isEmpty);
+  });
+
+  test('continuation follows mixed formats and skips empty roots without wrapping', () async {
+    const formats = ['zip', 'cbz', 'epub', 'pdf', 'mobi', 'azw', 'azw3', 'prc'];
+    final store = FakeLibraryStore({
+      '/root/': [
+        const RemoteEntry(name: '0', path: '/root/0/', isDirectory: true),
+        for (final (i, ext) in formats.indexed)
+          RemoteEntry(
+            name: '${i + 1}.$ext',
+            path: '/root/${i + 1}.$ext',
+            isDirectory: false,
+            size: 100,
+          ),
+      ],
+      '/next/': [
+        const RemoteEntry(name: 'Last', path: '/next/Last/', isDirectory: true),
+      ],
+    });
+    final engine = WebDavLibraryEngine(
+      library: const RemoteLibrary(
+        id: 'multi', sourceKey: 'remote_library_multi', accountId: 'fake-account',
+        directories: ['/root/', '/empty/', '/next/'],
+        name: 'Multi', autoRefresh: false,
+      ),
+      store: store,
+    );
+    final listing = (await engine.loadComicsInRoot('/root/', 1)).data;
+    expect(listing, hasLength(formats.length + 1));
+    for (var i = 1; i < listing.length; i++) {
+      expect((await engine.nextComic(listing[i - 1].id))?.id, listing[i].id);
+    }
+    final last = await engine.nextComic(listing.last.id);
+    expect(last?.title, 'Last');
+    expect(await engine.nextComic(last!.id), isNull);
+    expect(store.requests, ['/root/', '/empty/', '/next/']);
+  });
+
   test('opening a directory aggregates its archives into volumes', () async {
-    final store = _FakeStore({
+    final store = FakeLibraryStore({
       '/root/': [
         const RemoteEntry(
           name: 'Series',
@@ -168,7 +197,7 @@ void main() {
   });
 
   test('a directory with one archive is still readable as a volume', () async {
-    final store = _FakeStore({
+    final store = FakeLibraryStore({
       '/root/': [
         const RemoteEntry(
           name: 'Single',
@@ -196,7 +225,7 @@ void main() {
   });
 
   test('archives in edition subdirectories keep their group', () async {
-    final store = _FakeStore({
+    final store = FakeLibraryStore({
       '/root/': [
         const RemoteEntry(
           name: 'Series',
@@ -237,7 +266,7 @@ void main() {
   });
 
   test('live covers resolve to the folder cover on demand', () async {
-    final store = _FakeStore({
+    final store = FakeLibraryStore({
       '/root/': [
         const RemoteEntry(
           name: 'Covered',

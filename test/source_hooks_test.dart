@@ -230,8 +230,11 @@ void main() {
 
   test('every filtered source exposes exactly one explore page', () {
     // 同一个源只保留一个发现页：筛选都做进那一页，避免发现页出现重复条目。
-    const sources = {
-      'hot_manga.js': 'HotManga',
+    final sources = {
+      if (File('$_sourceRoot/hot_manga.js').existsSync())
+        'hot_manga.js': 'HotManga',
+      'copy_manga_hot.js': 'CopyManga',
+      'zerobyw33.js': 'ZeroByW33',
       'copy_manga.js': 'CopyManga',
       'vomicmh.js': 'VomicPlus',
     };

@@ -12,6 +12,53 @@ class DataSyncSettings extends StatefulWidget {
 }
 
 class _DataSyncSettingsState extends State<DataSyncSettings> {
+  late Future<int> _coverBytes = CacheManager().coverSize();
+
+  Future<void> _clearCache({required bool covers}) async {
+    if (covers) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => ContentDialog(
+          title: 'Clear cover cache'.tl,
+          content: Text('Cached covers will be fetched again when needed. Local comics are kept.'.tl),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Cancel'.tl),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Clear'.tl),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    final loading = showLoadingDialog(
+      App.rootContext, barrierDismissible: false, allowCancel: false,
+    );
+    var message = covers ? 'Cover cache cleared' : 'Cache cleared';
+    try {
+      if (covers) {
+        FolderCoverQueue.instance.cancelAll();
+        ReadingWidgetService.instance.invalidateCovers();
+        await CacheManager().clearCovers();
+      } else {
+        await CacheManager().clear();
+      }
+    } catch (_) {
+      message = 'Failed';
+    } finally {
+      loading.close();
+    }
+    if (!mounted) return;
+    context.showMessage(message: message.tl);
+    setState(() {
+      if (covers) _coverBytes = CacheManager().coverSize();
+    });
+  }
+
   Future<void> _openSection(String section) async {
     await context.to(
       () => DataSyncSettings(storageOnly: widget.storageOnly, section: section),
@@ -120,9 +167,10 @@ class _DataSyncSettingsState extends State<DataSyncSettings> {
               _SliderSetting(
                 title: "Parallel Downloads".tl,
                 description:
-                    'Comics downloaded at the same time. Combined with Download Threads, this controls the total number of image requests.'
+                    'Comics downloaded at once per source. Different sources run in parallel.'
                         .tl,
                 settingsIndex: 'maxParallelDownloads',
+                onChanged: LocalManager().updateDownloadLimit,
                 interval: 1,
                 min: 1,
                 max: 3,
@@ -132,6 +180,13 @@ class _DataSyncSettingsState extends State<DataSyncSettings> {
                 settingKey: 'downloadWifiOnly',
                 onChanged: () =>
                     DownloadNetworkGuard.instance.onSettingChanged(),
+              ),
+              ListTile(
+                leading:const Icon(Icons.cloud_upload_outlined),
+                title:Text('WebDAV auto-upload'.tl),
+                subtitle:Text('Upload new downloads as CBZ'.tl),
+                trailing:const Icon(Icons.chevron_right),
+                onTap:()=>DownloadUploadPage.open(context),
               ),
             ],
           ),
@@ -213,18 +268,9 @@ class _DataSyncSettingsState extends State<DataSyncSettings> {
               ),
               _CallbackSetting(
                 title: "Clear Cache".tl,
+                subtitle: 'Excludes covers'.tl,
                 actionTitle: "Clear".tl,
-                callback: () async {
-                  var loadingDialog = showLoadingDialog(
-                    App.rootContext,
-                    barrierDismissible: false,
-                    allowCancel: false,
-                  );
-                  await CacheManager().clear();
-                  loadingDialog.close();
-                  context.showMessage(message: "Cache cleared".tl);
-                  setState(() {});
-                },
+                callback: () => _clearCache(covers: false),
               ),
               _CallbackSetting(
                 title: "Cache Limit".tl,
@@ -247,6 +293,22 @@ class _DataSyncSettingsState extends State<DataSyncSettings> {
                   );
                 },
                 actionTitle: 'Set'.tl,
+              ),
+              ListTile(
+                title: Text('Cover cache size'.tl),
+                subtitle: FutureBuilder<int>(
+                  future: _coverBytes,
+                  builder: (_, snapshot) => Text(
+                    snapshot.hasError ? 'Failed'.tl :
+                    snapshot.hasData ? bytesToReadableString(snapshot.data!) : '…',
+                  ),
+                ),
+              ),
+              _CallbackSetting(
+                title: 'Clear cover cache'.tl,
+                subtitle: 'Covers are kept until you clear them and do not count toward the cache limit.'.tl,
+                actionTitle: 'Clear'.tl,
+                callback: () => _clearCache(covers: true),
               ),
             ],
           ),

@@ -135,7 +135,7 @@ void main() {
         );
         expect(
           find.text(
-            'Comics downloaded at the same time. Combined with Download Threads, this controls the total number of image requests.'
+            'Comics downloaded at once per source. Different sources run in parallel.'
                 .tl,
           ),
           findsOneWidget,

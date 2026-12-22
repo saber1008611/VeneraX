@@ -5,9 +5,13 @@ import 'app_page_route.dart';
 
 extension Navigation on BuildContext {
   void pop<T>([T? result]) {
-    if(mounted) {
-      Navigator.of(this).pop(result);
-    }
+    if (!mounted) return;
+    final navigator = Navigator.of(this);
+    final route = ModalRoute.of(this);
+    // A dismissed route remains mounted through its exit animation. A second
+    // tap must not pop the page below it, especially the shell's only route.
+    if (route?.navigator == navigator && !route!.isCurrent) return;
+    if (navigator.canPop()) navigator.pop(result);
   }
 
   bool canPop() {

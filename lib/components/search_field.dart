@@ -120,7 +120,7 @@ class _AppSearchFieldState extends State<AppSearchField> {
     }
 
     return Material(
-      color: context.colorScheme.surfaceContainerHigh,
+      color: GlassStyle.of(context).tint(context.colorScheme),
       borderRadius: radius,
       clipBehavior: Clip.antiAlias,
       child: SizedBox(height: height, child: content),

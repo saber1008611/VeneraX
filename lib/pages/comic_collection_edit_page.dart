@@ -476,12 +476,7 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
   Widget _buildMemberCover(CollectionMember member, ComicType type) {
     final cover = member.cachedCover.trim();
     if (cover.isEmpty) {
-      return Container(
-        decoration: BoxDecoration(
-          color: context.colorScheme.secondaryContainer,
-          borderRadius: BorderRadius.circular(4),
-        ),
-      );
+      return const ComicCoverPlaceholder();
     }
     ImageProvider? provider;
     if (type == ComicType.local) {
@@ -495,33 +490,18 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
       );
     }
     if (provider == null) {
-      return Container(
-        decoration: BoxDecoration(
-          color: context.colorScheme.secondaryContainer,
-          borderRadius: BorderRadius.circular(4),
-        ),
-      );
+      return const ComicCoverPlaceholder();
     }
     return ClipRRect(
       borderRadius: BorderRadius.circular(4),
-      child: Image(image: provider, fit: BoxFit.cover),
+      child: comicCoverImage(provider),
     );
   }
 
   /// Thumbnail of the cover currently in effect, custom or borrowed.
   Widget _buildCoverPreview(ComicCollection c) {
     final cover = c.displayCover;
-    final placeholder = Container(
-      decoration: BoxDecoration(
-        color: context.colorScheme.secondaryContainer,
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Icon(
-        Icons.image_outlined,
-        size: 16,
-        color: context.colorScheme.outline,
-      ),
-    );
+    const placeholder = ComicCoverPlaceholder();
     if (cover.isEmpty) return placeholder;
     return ClipRRect(
       borderRadius: BorderRadius.circular(4),
@@ -530,6 +510,7 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
         // up the owning member's auth headers.
         image: CachedImageProvider(cover, sourceKey: c.sourceKey, cid: c.id),
         fit: BoxFit.cover,
+        frameBuilder: (_, child, frame, _) => frame == null ? placeholder : child,
         errorBuilder: (_, _, _) => placeholder,
       ),
     );

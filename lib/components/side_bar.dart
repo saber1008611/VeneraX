@@ -28,7 +28,8 @@ class SideBarRoute<T> extends PopupRoute<T> {
   bool _barrierSawPointerDown = false;
 
   @override
-  Color? get barrierColor => showBarrier ? Colors.black54 : Colors.transparent;
+  Color? get barrierColor =>
+      showBarrier ? const Color(0x40071022) : Colors.transparent;
 
   @override
   bool get barrierDismissible => dismissible;
@@ -59,7 +60,7 @@ class SideBarRoute<T> extends PopupRoute<T> {
         dismissible: dismissible,
         onDismiss: dismissible
             ? () {
-                if (!_barrierSawPointerDown) {
+                if (!isCurrent || !_barrierSawPointerDown) {
                   return;
                 }
                 navigator?.maybePop();
@@ -94,45 +95,25 @@ class SideBarRoute<T> extends PopupRoute<T> {
 
     final sideBarWidth = math.min(width, MediaQuery.sizeOf(context).width);
 
-    body = Container(
-      decoration: BoxDecoration(
-        borderRadius: showSideBar
-            ? const BorderRadius.horizontal(left: Radius.circular(16))
-            : null,
-        color: Theme.of(context).colorScheme.surfaceTint,
-        boxShadow: context.brightness == ui.Brightness.dark
-            ? [
-                BoxShadow(
-                  color: Colors.white.withAlpha(50),
-                  blurRadius: 10,
-                  offset: Offset(0, 2),
-                ),
-              ]
-            : null,
-      ),
-      clipBehavior: Clip.antiAlias,
-      constraints: BoxConstraints(maxWidth: sideBarWidth),
+    body = SizedBox(
+      width: sideBarWidth,
       height: MediaQuery.sizeOf(context).height,
-      child: GestureDetector(
-        child: Material(
-          child: ClipRect(
-            clipBehavior: Clip.antiAlias,
-            child: Container(
-              padding: EdgeInsets.fromLTRB(
-                0,
-                0,
-                MediaQuery.paddingOf(context).right,
-                addBottomPadding
-                    ? MediaQuery.paddingOf(context).bottom +
-                          MediaQuery.viewInsetsOf(context).bottom
-                    : 0,
-              ),
-              color: useSurfaceTintColor
-                  ? Theme.of(context).colorScheme.surfaceTint.withAlpha(20)
-                  : null,
-              child: body,
-            ),
+      child: GlassPanel(
+        radius: showSideBar
+            ? const BorderRadius.horizontal(left: Radius.circular(26))
+            : BorderRadius.zero,
+        child: Container(
+          padding: EdgeInsets.only(
+            right: MediaQuery.paddingOf(context).right,
+            bottom: addBottomPadding
+                ? MediaQuery.paddingOf(context).bottom +
+                      MediaQuery.viewInsetsOf(context).bottom
+                : 0,
           ),
+          color: useSurfaceTintColor
+              ? Theme.of(context).colorScheme.surfaceTint.withAlpha(20)
+              : null,
+          child: body,
         ),
       ),
     );
@@ -147,7 +128,9 @@ class SideBarRoute<T> extends PopupRoute<T> {
       );
     }
 
-    return Align(alignment: Alignment.centerRight, child: body);
+    return GlassMotion(
+      child: Align(alignment: Alignment.centerRight, child: body),
+    );
   }
 
   @override

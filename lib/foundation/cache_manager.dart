@@ -9,6 +9,7 @@ import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/utils/io.dart';
 
 import 'app.dart';
+import 'cover_store.dart';
 
 class CacheManager {
   static const directorySetting = 'comicCacheDirectory';
@@ -93,6 +94,31 @@ class CacheManager {
   /// size in bytes
   int get currentSize => _currentSize ?? 0;
 
+  final covers = CoverStore(App.dataPath);
+  final _coversReady = Completer<void>();
+  int _coverGeneration = 0;
+  int get coverGeneration => _coverGeneration;
+  Future<void> _coverGate = Future<void>.value();
+
+  Future<int> coverSize() async {
+    await ready;
+    await _coverGate;
+    return covers.size();
+  }
+
+  Future<void> clearCovers() {
+    _coverGeneration++;
+    final pending = Future.wait([
+      ready,
+      _coverGate,
+      for (final job in _writes.entries)
+        if (CoverStore.owns(job.key)) job.value,
+    ]);
+    final clear = pending.then((_) => covers.clear());
+    _coverGate = clear.catchError((Object _) {});
+    return clear;
+  }
+
   int dir = 0;
 
   int _limitSize = 2 * 1024 * 1024 * 1024;
@@ -130,6 +156,7 @@ class CacheManager {
   CacheManager._create(this._cachePath, this._dbPath) {
     Directory(_cachePath).createSync(recursive: true);
     ready = _open().catchError((Object error, StackTrace stack) {
+      if (!_coversReady.isCompleted) _coversReady.complete();
       Log.error('Cache', 'Failed to open cache database: $error', stack);
     });
   }
@@ -153,6 +180,11 @@ class CacheManager {
     await _db.execute('''
       CREATE INDEX IF NOT EXISTS cache_file_location ON cache (dir, name)
     ''');
+    final migrated = await covers.migrate(_db, _cachePath);
+    if (migrated > 0) Log.info('Cache', 'Migrated covers: $migrated');
+    // Page-cache cleanup can take seconds. Once legacy files have moved,
+    // cover hits are independent of it.
+    _coversReady.complete();
     _currentSize = await _scanDir();
     await checkCache();
   }
@@ -206,7 +238,16 @@ class CacheManager {
     int duration = 7 * 24 * 60 * 60 * 1000,
   ]) {
     final previous = _writes[key] ?? Future<void>.value();
-    final write = previous.then((_) => _writeCache(key, data, duration));
+    final gate = _coverGate;
+    final write = previous.then((_) async {
+      if (CoverStore.owns(key)) {
+        await _coversReady.future;
+        await gate;
+        await _writeAtomic(covers.file(key), data);
+      } else {
+        await _writeCache(key, data, duration);
+      }
+    });
     final settled = write.then<void>((_) {}, onError: (Object _) {});
     _writes[key] = settled;
     return write.whenComplete(() {
@@ -243,30 +284,7 @@ class CacheManager {
         oldSize = await file.length();
       }
     }
-    // Write beside the destination, then rename over it.
-    //
-    // A reader resolves this key from the database and opens the path directly,
-    // so `writeAsBytes` on the destination is a window in which the file is
-    // shorter than its own header claims. That is not a theoretical race: the
-    // vendor WebP decoder crashed the app with SIGSEGV inside
-    // `SkWebpCodec::MakeFromStream` at 2026-11-24 17:37:15 while a page was
-    // being decoded on the `ReaderRawDecode` thread during a network fetch
-    // (`ReaderIO ... source=network fetchMs=1737` on the next lines, and a
-    // third page still in flight). A rename inside one directory is atomic, so
-    // a reader either sees the previous complete file or the new complete one.
-    final part = File('${file.path}.part');
-    try {
-      await part.create(recursive: true);
-      await part.writeAsBytes(data);
-      await part.rename(file.path);
-    } catch (_) {
-      if (await part.exists()) {
-        try {
-          await part.delete();
-        } catch (_) {}
-      }
-      rethrow;
-    }
+    await _writeAtomic(file, data);
     final expires = DateTime.now().millisecondsSinceEpoch + duration;
     await _db.execute(
       '''
@@ -278,7 +296,7 @@ class CacheManager {
         expires = excluded.expires,
         type = excluded.type
     ''',
-      [key, dir, name, expires, null],
+      [key, dir, name, expires, 'page'],
     );
     if (obsolete != null) {
       try {
@@ -292,6 +310,24 @@ class CacheManager {
     checkCacheIfRequired();
   }
 
+  // Write beside the destination, then rename over it. Native image decoders
+  // must never see a partially written header, even during a refresh.
+  static Future<void> _writeAtomic(File file, List<int> data) async {
+    final part = File('${file.path}.part');
+    try {
+      await part.create(recursive: true);
+      await part.writeAsBytes(data);
+      await part.rename(file.path);
+    } catch (_) {
+      if (await part.exists()) {
+        try {
+          await part.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
   /// Find cache by key.
   /// If cache is expired, it will be deleted and return null.
   /// If cache is not found, it will return null.
@@ -300,6 +336,11 @@ class CacheManager {
     String key, [
     int duration = 7 * 24 * 60 * 60 * 1000,
   ]) async {
+    if (CoverStore.owns(key)) {
+      await _coversReady.future;
+      await _coverGate;
+      return covers.find(key);
+    }
     await ready;
     final res = await _db.select(
       'SELECT dir, name, expires FROM cache WHERE key = ? LIMIT 1',
@@ -430,6 +471,13 @@ class CacheManager {
 
   /// Delete cache by key.
   Future<void> delete(String key) async {
+    if (CoverStore.owns(key)) {
+      await _coversReady.future;
+      await _coverGate;
+      await _writes[key];
+      await covers.file(key).deleteIfExists();
+      return;
+    }
     await ready;
     final res = await _db.select(
       'SELECT dir, name FROM cache WHERE key = ? LIMIT 1',
@@ -483,7 +531,7 @@ class CacheManager {
         .replaceAll('_', '\\_');
   }
 
-  /// Delete all cache.
+  /// Delete ordinary page and translation cache only.
   Future<void> clear() async {
     await ready;
     if (await Directory(_cachePath).exists()) {

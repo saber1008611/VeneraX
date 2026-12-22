@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:venera/foundation/download_cbz.dart';
 import 'dart:isolate';
 import 'package:path/path.dart' as p;
 
@@ -194,7 +195,7 @@ Future<File> exportVeneraComics(
       // Copy cover. Use async copyMem (not copySync) so the per-image byte work
       // yields to the event loop instead of freezing the UI on a large export
       // (issue #54), and so it works for SAF-backed files.
-      final coverFile = File(_archivePath(comic.baseDir, comic.cover));
+      final coverFile = comic.coverFile;
       if (coverFile.existsSync()) {
         final destination = File(_archivePath(comicDir.path, comic.cover));
         await destination.parent.create(recursive: true);
@@ -203,6 +204,16 @@ Future<File> exportVeneraComics(
 
       // Copy chapter images if needed
       if (entry.hasImages) {
+        for(final chapter in comic.hasChapters ? comic.downloadedChapters : ['']){
+          final archive=comic.cbzFile(chapter);
+          if(archive==null) continue;
+          final dest=chapter.isEmpty ? comicDir : Directory(_archivePath(comicDir.path,LocalManager.getChapterDirectoryName(chapter)));
+          await dest.create(recursive:true);
+          final pages=await DownloadCbz.pages(archive,direct:true);
+          for(final token in pages){
+            await File(_archivePath(dest.path,token.split('/').last)).writeAsBytes(await DownloadCbz.read(token));
+          }
+        }
         final baseDir = Directory(comic.baseDir);
         if (baseDir.existsSync()) {
           for (final entity in baseDir.listSync()) {

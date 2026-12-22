@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:venera/pages/download_upload_page.dart';
 import 'dart:async';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -15,6 +16,7 @@ import 'package:venera/foundation/guide_document.dart';
 import 'package:venera/foundation/auto_page_turning.dart';
 import 'package:venera/foundation/battery_optimization.dart';
 import 'package:venera/foundation/cache_manager.dart';
+import 'package:venera/features/webdav_library/folder_covers.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/download_network_guard.dart';
 import 'package:venera/foundation/double_page_merge.dart';
@@ -39,6 +41,7 @@ import 'package:venera/foundation/launcher_icon.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/reader_tap_zones.dart';
+import 'package:venera/foundation/reading_widget.dart';
 import 'package:venera/foundation/shortcuts.dart';
 import 'package:venera/foundation/tray.dart';
 import 'package:venera/network/app_dio.dart';
@@ -183,7 +186,7 @@ class _SettingsPageState extends State<SettingsPage> {
           _searchFocus.requestFocus,
     },
     child: Material(
-      color: colors.surface,
+      color: Colors.transparent,
       child: enableTwoViews
           ? Row(
               children: [
@@ -199,16 +202,20 @@ class _SettingsPageState extends State<SettingsPage> {
                       final width =
                           constraints.maxWidth -
                           MediaQuery.paddingOf(context).horizontal;
-                      final background = width >= 700
+                      final background =
+                          GlassStyle.of(context) != GlassStyle.off
+                          ? Colors.transparent
+                          : width >= 700
                           ? colors.surface
                           : colors.surfaceContainerLow;
                       return Theme(
                         data: Theme.of(context).copyWith(
-                          canvasColor: background,
                           scaffoldBackgroundColor: background,
-                          appBarTheme: Theme.of(
-                            context,
-                          ).appBarTheme.copyWith(backgroundColor: background),
+                          appBarTheme: Theme.of(context).appBarTheme.copyWith(
+                            backgroundColor: background == Colors.transparent
+                                ? GlassStyle.of(context).tint(colors)
+                                : background,
+                          ),
                         ),
                         child: Material(
                           color: background,
@@ -256,8 +263,8 @@ class _SettingsPageState extends State<SettingsPage> {
         hintText: 'Search settings'.tl,
         prefixIcon: const Icon(Icons.search, size: 20),
         filled: true,
-        fillColor: enableTwoViews
-            ? colors.surfaceContainerLow
+        fillColor: GlassStyle.of(context) != GlassStyle.off
+            ? GlassStyle.of(context).tint(colors)
             : colors.surfaceContainerHighest,
         isDense: true,
         contentPadding: const EdgeInsets.symmetric(
@@ -265,7 +272,7 @@ class _SettingsPageState extends State<SettingsPage> {
           vertical: 14,
         ),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(18),
           borderSide: BorderSide.none,
         ),
         suffixIcon: _searchQuery.isEmpty
@@ -284,7 +291,9 @@ class _SettingsPageState extends State<SettingsPage> {
   );
 
   Widget buildLeft() => Material(
-    color: colors.surfaceContainerLow,
+    color: GlassStyle.of(context) == GlassStyle.off
+        ? colors.surfaceContainerLow
+        : colors.surface.withValues(alpha: enableTwoViews ? .26 : .08),
     child: SafeArea(
       bottom: false,
       child: Column(
@@ -336,7 +345,7 @@ class _SettingsPageState extends State<SettingsPage> {
       enableTwoViews ? 12 : 20,
       0,
       enableTwoViews ? 12 : 20,
-      24,
+      24 + NaviPane.scrollBottom(context),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -354,10 +363,10 @@ class _SettingsPageState extends State<SettingsPage> {
               style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
             ),
           ),
-          Material(
-            color: enableTwoViews ? Colors.transparent : colors.surface,
-            borderRadius: BorderRadius.circular(12),
-            clipBehavior: Clip.antiAlias,
+          GlassSurface(
+            blur: false,
+            radius: BorderRadius.circular(19),
+            fallback: enableTwoViews ? Colors.transparent : colors.surface,
             child: Column(
               children: [
                 for (var i = 0; i < ids.length; i++) ...[
@@ -377,7 +386,7 @@ class _SettingsPageState extends State<SettingsPage> {
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 28, 8, 8),
           child: Text(
-            'Venera ${App.version}',
+            'VeneraX ${App.version}',
             style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
           ),
         ),
@@ -398,7 +407,31 @@ class _SettingsPageState extends State<SettingsPage> {
         contentPadding: const EdgeInsets.symmetric(horizontal: 12),
         selected: selected,
         selectedTileColor: colors.primaryContainer.withValues(alpha: 0.45),
-        leading: Icon(_settingsCategoryIcons[id], size: 21),
+        leading: Container(
+          width: 30,
+          height: 30,
+          decoration: BoxDecoration(
+            color: const [
+              Color(0xff7660de),
+              Color(0xff2974dd),
+              Color(0xffdf496e),
+              Color(0xff168aaa),
+              Color(0xff147b75),
+              Color(0xff2974dd),
+              Color(0xff627189),
+              Color(0xff627189),
+              Color(0xff9955cd),
+              Color(0xffcc6818),
+              Color(0xff258155),
+            ][id],
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Icon(
+            _settingsCategoryIcons[id],
+            size: 19,
+            color: Colors.white,
+          ),
+        ),
         minLeadingWidth: 21,
         horizontalTitleGap: 11,
         title: Text(
@@ -489,6 +522,7 @@ class _SettingsDetailPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final page = _buildPage();
     return Material(
+      type: MaterialType.transparency,
       child: focusTitle == null
           ? page
           : _SettingsDestination(

@@ -529,6 +529,19 @@ class WebDavLibraryCache {
     );
   }
 
+  /// One atomic insert for a live listing page (at most 20 comics).
+  void addPageMemberships(String configKey, Map<String, String> rootsById) {
+    if (rootsById.isEmpty) return;
+    final rows = List.filled(rootsById.length, '(?, ?, ?)').join(', ');
+    _database.execute(
+      'INSERT OR IGNORE INTO webdav_library_root_membership'
+      '(config_key, root_path, comic_id) VALUES $rows',
+      [
+        for (final pair in rootsById.entries) ...[configKey, pair.value, pair.key],
+      ],
+    );
+  }
+
   void markRootFailure(String configKey, String rootPath, String error) {
     _database.execute(
       '''

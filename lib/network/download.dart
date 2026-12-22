@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:isolate';
+import 'package:venera/foundation/download_cbz.dart';
 
 import 'package:flutter/widgets.dart' show ChangeNotifier;
 import 'package:flutter_saf/flutter_saf.dart';
@@ -164,7 +165,9 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
         });
       } else if (chapters != null) {
         for (var c in chapters!) {
-          var dir = Directory(FilePath.join(path!, c));
+          final name=LocalManager.getChapterDirectoryName(c);
+          if(!safeDownloadName(name) || local.downloadedChapters.contains(c)) continue;
+          var dir = Directory(FilePath.join(path!, name));
           if (dir.existsSync()) {
             dir.deleteSync(recursive: true);
           }
@@ -378,10 +381,9 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
 
   Directory _chapterDirectory(String chapterKey) {
     if (comic!.chapters == null) return Directory(path!);
-    final dir = Directory(FilePath.join(
-      path!,
-      LocalManager.getChapterDirectoryName(chapterKey),
-    ));
+    final name=LocalManager.getChapterDirectoryName(chapterKey);
+    if(!safeDownloadName(name)) throw const FormatException('Invalid chapter directory');
+    final dir = Directory(FilePath.join(path!,name));
     if (!dir.existsSync()) {
       dir.createSync(recursive: true);
     }
@@ -689,6 +691,14 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       var chapterKeys = comic!.chapters!.allChapters.keys
           .where((i) => chapters == null || chapters!.contains(i))
           .toList();
+      final seenFolders=<String>{};
+      for(final key in comic!.chapters!.ids){
+        final dir=LocalManager.getChapterDirectoryName(key);
+        if(!safeDownloadName(dir) || !seenFolders.add(dir.toLowerCase())){
+          _setError('Invalid or duplicate chapter folder');
+          return;
+        }
+      }
       _totalChapters = chapterKeys.length;
       var prefetchCount = 3;
       var chapterDelay = Duration.zero;
@@ -818,7 +828,13 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       return;
     }
 
-    LocalManager().completeTask(this);
+    try {
+      _message='CBZ…';
+      notifyListeners();
+      await LocalManager().completePackedTask(this,_images!.map((k,v)=>MapEntry(k,v.length)),isCurrent);
+    } catch(e) {
+      if(isCurrent()) _setError('CBZ: $e');
+    }
     stopRecorder();
   }
 
@@ -1151,6 +1167,9 @@ class ArchiveDownloadTask extends DownloadTask {
   }
 
   FileDownloader? _downloader;
+  int _generation = 0;
+  bool _cancelling = false;
+  Future<void>? _stopping;
 
   /// Per-task temp path for the archive being downloaded. Keyed by source +
   /// comic so a different archive download can't reuse a leftover partial file
@@ -1180,8 +1199,11 @@ class ArchiveDownloadTask extends DownloadTask {
 
   @override
   void cancel() async {
+    if (_cancelling) return;
+    _cancelling = true;
+    _generation++;
     _isRunning = false;
-    await _downloader?.stop();
+    await (_stopping ?? _downloader?.stop());
     if (path != null) {
       Directory(path!).deleteIgnoreError(recursive: true);
     }
@@ -1221,7 +1243,8 @@ class ArchiveDownloadTask extends DownloadTask {
   void pause() {
     _isRunning = false;
     _message = "Paused".tl;
-    _downloader?.stop();
+    _generation++;
+    _stopping ??= _downloader?.stop().whenComplete(() => _stopping = null);
     notifyListeners();
     LocalManager().saveCurrentDownloadingTasks();
   }
@@ -1244,30 +1267,27 @@ class ArchiveDownloadTask extends DownloadTask {
 
   @override
   void resume() async {
-    if (_isRunning) {
-      return;
-    }
+    if (_isRunning || _cancelling) return;
+    final run = ++_generation;
+    bool current() => _isRunning && run == _generation;
     _isError = false;
     _isRunning = true;
     notifyListeners();
+    await _stopping;
+    if (!current()) return;
     _message = "Downloading...".tl;
     LocalManager().saveCurrentDownloadingTasks();
 
     if (path == null) {
-      var dir = await LocalManager().findValidDirectory(
-        comic.id,
-        comicType,
-        comic.title,
-      );
-      if (!(await dir.exists())) {
-        try {
-          await dir.create();
-        } catch (e) {
-          _setError("Error: $e");
-          return;
-        }
+      try {
+        if(LocalManager().find(comic.id,comicType)!=null) throw const FileSystemException('Comic already downloaded');
+        final dir = await LocalManager().findValidDirectory(comic.id,comicType,comic.title);
+        if (!current()) return;
+        path=dir.path;
+      } catch(e){
+        if (current()) _setError("Error: $e");
+        return;
       }
-      path = dir.path;
     }
 
     var archiveFile = File(_archiveTempPath);
@@ -1282,6 +1302,7 @@ class ArchiveDownloadTask extends DownloadTask {
 
     try {
       await for (var status in downloader.start()) {
+        if (!current()) return;
         _currentBytes = status.downloadedBytes;
         _expectedBytes = status.totalBytes;
         _message =
@@ -1291,7 +1312,7 @@ class ArchiveDownloadTask extends DownloadTask {
         notifyListeners();
       }
     } catch (e) {
-      _setError("Error: $e");
+      if (current()) _setError("Error: $e");
       return;
     } finally {
       if (_downloader == downloader) {
@@ -1300,9 +1321,7 @@ class ArchiveDownloadTask extends DownloadTask {
       }
     }
 
-    if (!_isRunning) {
-      return;
-    }
+    if (!current()) return;
 
     if (!isDownloaded) {
       _setError("Error: Download failed");
@@ -1312,26 +1331,32 @@ class ArchiveDownloadTask extends DownloadTask {
     try {
       await _extractArchive(archiveFile.path, path!);
     } catch (e) {
-      _setError("Failed to extract archive: $e");
+      if (current()) _setError("Failed to extract archive: $e");
       return;
     }
 
-    await archiveFile.deleteIgnoreError();
-
-    LocalManager().completeTask(this);
+    if (!current()) return;
+    try {
+      _message='CBZ…';
+      notifyListeners();
+      await LocalManager().completePackedTask(this, null, current);
+      if (current()) await archiveFile.deleteIgnoreError();
+    }catch(e){
+      if (current()) _setError('CBZ: $e');
+    }
   }
 
   static Future<void> _extractArchive(String archive, String outDir) async {
     var out = Directory(outDir);
     if (out is AndroidDirectory) {
       // Saf directory can't be accessed by native code.
-      var cacheDir = FilePath.join(App.cachePath, "archive_downloading");
-      Directory(cacheDir).forceCreateSync();
-      await Isolate.run(() {
-        extractZip(archive, cacheDir);
-      });
-      await copyDirectoryIsolate(Directory(cacheDir), Directory(outDir));
-      await Directory(cacheDir).deleteIgnoreError(recursive: true);
+      final cacheDir=(await Directory(App.cachePath).createTemp('archive_downloading')).path;
+      try{
+        await Isolate.run(() {extractZip(archive, cacheDir);});
+        await copyDirectoryIsolate(Directory(cacheDir), Directory(outDir));
+      }finally{
+        await Directory(cacheDir).deleteIgnoreError(recursive:true);
+      }
     } else {
       await Isolate.run(() {
         extractZip(archive, outDir);
@@ -1371,7 +1396,9 @@ class ArchiveDownloadTask extends DownloadTask {
   }
 
   String _findCover() {
-    var files = Directory(path!).listSync();
+    final directory = Directory(path!);
+    if (!directory.existsSync()) return '';
+    final files = directory.listSync().whereType<File>().toList();
     for (var f in files) {
       if (f.name.startsWith('cover')) {
         return f.name;
@@ -1397,9 +1424,9 @@ class ArchiveDownloadTask extends DownloadTask {
       tags: comic.tags.entries.expand((e) {
         return e.value.map((v) => "${e.key}:$v");
       }).toList(),
-      directory: Directory(path!).name,
+      directory: path == null ? '' : Directory(path!).name,
       chapters: null,
-      cover: _findCover(),
+      cover: path == null ? comic.cover : _findCover(),
       comicType: ComicType(source.key.hashCode),
       downloadedChapters: [],
       createdAt: DateTime.now(),

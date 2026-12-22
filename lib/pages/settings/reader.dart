@@ -340,7 +340,8 @@ class _ReaderSettingsState extends State<ReaderSettings> {
     return Column(
       children: [
         Appbar(
-          title: Text('Reading settings'.tl),
+          title: Text('Reading settings'.tl, style: const TextStyle(fontWeight: FontWeight.w600)),
+          backgroundColor: Colors.transparent,
           leading: panel != null
               ? IconButton(
                   tooltip: 'Back'.tl,
@@ -455,9 +456,9 @@ class _ReaderSettingsState extends State<ReaderSettings> {
           : 'Page layout, gestures and reading display',
       section: selectedSection,
       showHeader: !widget.showSearch,
-      intro: Material(
-        color: context.colorScheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(10),
+      intro: GlassSurface(
+        blur: false,
+        radius: BorderRadius.circular(18),
         child: Column(
           children: [
             SwitchListTile(
@@ -899,13 +900,9 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                       : null,
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
-              if ((_effectiveSetting('readerMode') as String?)?.startsWith(
-                    'continuous',
-                  ) ??
-                  false) ...[
-                _SliderSetting(
+              _SliderSetting(
                   title: "Touch scroll speed".tl,
-                  description: "Finger drag and glide in continuous mode (1× follows your finger)".tl,
+                  description: "Touch drag and glide across the app. 1× follows your finger.".tl,
                   settingsIndex: "readerTouchSpeed",
                   interval: 0.1,
                   min: 0.5,
@@ -915,6 +912,10 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   comicSource: isEnabledSpecificSettings ? widget.comicSource : null,
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
+              if ((_effectiveSetting('readerMode') as String?)?.startsWith(
+                    'continuous',
+                  ) ??
+                  false) ...[
                 _SliderSetting(
                   title: "Mouse scroll speed".tl,
                   settingsIndex: "readerScrollSpeed",
@@ -1807,10 +1808,10 @@ class _ReadingModeTile extends StatelessWidget {
       label: label,
       child: Material(
         color: selected
-            ? colors.primaryContainer.withValues(alpha: 0.45)
-            : colors.surfaceContainerLow,
+            ? colors.primaryContainer.withValues(alpha: 0.65)
+            : GlassStyle.of(context).tint(colors, card: true),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(15),
           side: BorderSide(
             color: selected ? colors.primary : colors.outlineVariant,
           ),

@@ -157,7 +157,6 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   @override
   void dispose() {
-    AcnetUpscaler.resumeAfterScroll();
     ImageTranslationService.instance.removeListener(
       _onTranslationStatusChanged,
     );
@@ -191,7 +190,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// Phones in landscape have little height to spare, so the bars collapse to a
   /// single compact row there.
   bool get compactBars =>
-      App.isMobile && MediaQuery.orientationOf(context) == Orientation.landscape;
+      App.isMobile &&
+      MediaQuery.orientationOf(context) == Orientation.landscape;
 
   /// Compact top bar height. The floor follows the text scale: the title area
   /// stacks a 16sp and a 12sp line when a chapter name is present, so a fixed
@@ -209,9 +209,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     setState(() {
       rotation = nextReadingOrientation(rotation);
     });
-    SystemChrome.setPreferredOrientations(
-      resolveReadingOrientations(rotation),
-    );
+    SystemChrome.setPreferredOrientations(resolveReadingOrientations(rotation));
   }
 
   /// Night mode overlay tint, selected by `readerNightModeColor` setting.
@@ -265,22 +263,6 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                       .clamp(0.1, 0.85),
                 ),
               ),
-            ),
-          ),
-        if (appdata.settings['showPageNumberInReader'] == true &&
-            !isOnChapterCommentsPage)
-          buildPageInfoText(),
-        // Global super resolution status, mirroring mihon-webdav's
-        // ReaderProcessingStatusView placement (bottom-left, above the page
-        // number). Hidden whenever the worker is idle.
-        if (!isOnChapterCommentsPage)
-          const Positioned(
-            left: 20,
-            bottom: 40,
-            // The chip updates while the model runs; without its own layer
-            // every progress tick repainted the reader stack (~34.7 ms each).
-            child: IgnorePointer(
-              child: RepaintBoundary(child: _AcnetStatusView()),
             ),
           ),
         if (!isOnChapterCommentsPage) buildStatusInfo(),
@@ -338,22 +320,19 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   }
 
   Widget buildTop() {
-    final epName = context.reader.widget.chapters?.titles.elementAtOrNull(
+    final epName = context.reader.book.chapters?.titles.elementAtOrNull(
       context.reader.chapter - 1,
     );
 
-    return BlurEffect(
-      // See the bottom bar: the surface is already 92% opaque, so the blur
-      // only costs a backdrop snapshot and a filter pass per frame.
-      blur: 0,
-      child: Container(
+    return GlassSurface(
+      radius: BorderRadius.zero,
+      edge: false,
+      blur: _isOpen,
+      // The sidebar covers these filters. Re-sampling the reader under
+      // both bars on every sidebar frame is particularly costly at 144 Hz.
+      suspendBlur: _isOpen && ModalRoute.isCurrentOf(context) == false,
+      child: Padding(
         padding: EdgeInsets.only(top: context.padding.top),
-        decoration: BoxDecoration(
-          color: context.colorScheme.surface.toOpacity(0.92),
-          border: Border(
-            bottom: BorderSide(color: Colors.grey.toOpacity(0.5), width: 0.5),
-          ),
-        ),
         child: Padding(
           padding: EdgeInsets.only(
             left: context.padding.left,
@@ -367,7 +346,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
               Expanded(
                 child: epName == null
                     ? Text(
-                        context.reader.widget.name,
+                        context.reader.book.name,
                         style: ts.s18,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -377,7 +356,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Text(
-                            context.reader.widget.name,
+                            context.reader.book.name,
                             style: ts.s16,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -424,7 +403,10 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// per-comic setting.
   ({List<String> cacheKeys, InpaintMode mode})? _currentTranslationTargets() {
     final reader = context.reader;
-    if (!ImageTranslationService.enabledFor(reader.cid, reader.type.sourceKey)) {
+    if (!ImageTranslationService.enabledFor(
+      reader.cid,
+      reader.type.sourceKey,
+    )) {
       return null;
     }
     final (start, end) = reader.pageImageRange;
@@ -448,7 +430,10 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// translation is off for this comic.
   List<Widget> buildTranslationControls() {
     final reader = context.reader;
-    if (!ImageTranslationService.enabledFor(reader.cid, reader.type.sourceKey)) {
+    if (!ImageTranslationService.enabledFor(
+      reader.cid,
+      reader.type.sourceKey,
+    )) {
       return const [];
     }
     final service = ImageTranslationService.instance;
@@ -464,9 +449,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
             : "Show original".tl,
         child: IconButton(
           icon: Icon(
-            reader.showOriginalPages
-                ? Icons.translate
-                : Icons.image_outlined,
+            reader.showOriginalPages ? Icons.translate : Icons.image_outlined,
           ),
           onPressed: reader.toggleShowOriginalPages,
         ),
@@ -489,10 +472,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                 service.errorOf(failed.first, targets.mode) ??
                 "Translation failed".tl,
             child: IconButton(
-              icon: Icon(
-                Icons.error_outline,
-                color: context.colorScheme.error,
-              ),
+              icon: Icon(Icons.error_outline, color: context.colorScheme.error),
               onPressed: () => _retryTranslation(failed, targets.mode),
             ),
           ),
@@ -559,7 +539,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     final source = ComicSource.find(reader.type.sourceKey);
     if (source == null || source.loadComicPages == null) return false;
     final images = reader.images;
-    if (images != null && images.isNotEmpty && images[0].contains('file://')) {
+    if (images != null && images.isNotEmpty && (images[0].contains('file://') || images[0].startsWith(DownloadCbz.prefix))) {
       return false;
     }
     return true;
@@ -569,11 +549,23 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// downloads the chapter currently open; for a single-chapter comic it
   /// downloads the whole thing. Mirrors the dedup checks the detail page uses
   /// so tapping it twice is harmless (#16).
-  void downloadFromReader() async {
+  Future<void> downloadFromReader() async {
+    if (_startingDownload) return;
+    _startingDownload = true;
+    try {
+      await _downloadFromReader();
+    } finally {
+      _startingDownload = false;
+    }
+  }
+
+  bool _startingDownload = false;
+
+  Future<void> _downloadFromReader() async {
     final reader = context.reader;
     final source = ComicSource.find(reader.type.sourceKey);
     if (source == null) return;
-    final chapters = reader.widget.chapters;
+    final chapters = reader.book.chapters;
 
     if (chapters == null) {
       // Single-chapter comic: download the whole comic if not already done.
@@ -582,12 +574,12 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
         showToast(message: "Already downloaded".tl, context: context);
         return;
       }
-      if (!await ensureDownloadStorageWritable()) return;
+      if (!await ensureDownloadStorageWritable() || !mounted) return;
       LocalManager().addTask(
         ImagesDownloadTask(
           source: source,
           comicId: reader.cid,
-          comicTitle: reader.widget.name,
+          comicTitle: reader.book.name,
         ),
       );
       if (!mounted) return;
@@ -609,12 +601,12 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       showToast(message: "The comic is downloading".tl, context: context);
       return;
     }
-    if (!await ensureDownloadStorageWritable()) return;
+    if (!await ensureDownloadStorageWritable() || !mounted) return;
     LocalManager().addTask(
       ImagesDownloadTask(
         source: source,
         comicId: reader.cid,
-        comicTitle: reader.widget.name,
+        comicTitle: reader.book.name,
         chapters: [eid],
       ),
     );
@@ -629,7 +621,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       return;
     }
     try {
-      if (context.reader.images![0].contains('file://')) {
+      if (context.reader.images![0].contains('file://') || context.reader.images![0].startsWith(DownloadCbz.prefix)) {
         showToast(
           message: "Local comic collection is not supported at present".tl,
           context: context,
@@ -647,11 +639,11 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       page += 1;
       String sourceKey = context.reader.type.sourceKey;
       String imageKey = context.reader.images![page - 1];
-      List<String> tags = context.reader.widget.tags;
-      String author = context.reader.widget.author;
+      List<String> tags = context.reader.book.tags;
+      String author = context.reader.book.author;
 
       var epName =
-          context.reader.widget.chapters?.titles.elementAtOrNull(
+          context.reader.book.chapters?.titles.elementAtOrNull(
             context.reader.chapter - 1,
           ) ??
           "E${context.reader.chapter}";
@@ -783,7 +775,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     // Use maxPage for display (excluding chapter comments page)
     final displayPage = context.reader.page.clamp(1, context.reader.maxPage);
     var text = "E${context.reader.chapter} : P$displayPage";
-    if (context.reader.widget.chapters == null) {
+    if (context.reader.book.chapters == null) {
       text = "P$displayPage";
     }
 
@@ -811,11 +803,12 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       ),
       if (App.isMobile)
         Tooltip(
-          message: "${"Reading Orientation".tl}: ${switch (rotation) {
-            false => "Portrait".tl,
-            true => "Landscape".tl,
-            _ => "Auto".tl,
-          }}",
+          message:
+              "${"Reading Orientation".tl}: ${switch (rotation) {
+                false => "Portrait".tl,
+                true => "Landscape".tl,
+                _ => "Auto".tl,
+              }}",
           child: IconButton(
             icon: Icon(switch (rotation) {
               false => Icons.screen_lock_portrait,
@@ -853,7 +846,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
             onPressed: context.reader.canShiftPairing ? shiftPairing : null,
           ),
         ),
-      if (context.reader.widget.chapters != null)
+      if (context.reader.book.chapters != null)
         Tooltip(
           message: "Chapters".tl,
           child: IconButton(
@@ -902,12 +895,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           color: Theme.of(context).colorScheme.tertiaryContainer,
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Center(
-          child: Text(
-            text,
-            style: const TextStyle(fontSize: 13),
-          ),
-        ),
+        child: Center(child: Text(text, style: const TextStyle(fontSize: 13))),
       ),
     );
 
@@ -954,10 +942,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
             builder: (context, constrains) {
               const kMinSliderWidth = 120.0;
               final fits =
-                  constrains.maxWidth -
-                      (buttons.length + 2) * 48 -
-                      74 -
-                      8 >=
+                  constrains.maxWidth - (buttons.length + 2) * 48 - 74 - 8 >=
                   kMinSliderWidth;
               return SizedBox(
                 height: fits ? bottomBarHeight : kBottomBarHeight,
@@ -987,24 +972,14 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       );
     }
 
-    return BlurEffect(
-      // The bar is 92% opaque, so the backdrop blur behind it is nearly
-      // invisible — but BackdropFilter still costs a backdrop snapshot plus a
-      // filter pass on every frame the bar is on screen, and the bars are on
-      // screen exactly when the reader opens (the entry stutter window).
-      blur: 0,
-      child: Container(
-        decoration: BoxDecoration(
-          color: context.colorScheme.surface.toOpacity(0.92),
-          border: isOpen
-              ? Border(
-                  top: BorderSide(
-                    color: Colors.grey.toOpacity(0.5),
-                    width: 0.5,
-                  ),
-                )
-              : null,
-        ),
+    return GlassSurface(
+      radius: BorderRadius.zero,
+      edge: false,
+      blur: _isOpen,
+      // The sidebar covers these filters. Re-sampling the reader under
+      // both bars on every sidebar frame is particularly costly at 144 Hz.
+      suspendBlur: _isOpen && ModalRoute.isCurrentOf(context) == false,
+      child: Padding(
         padding: EdgeInsets.only(bottom: context.padding.bottom),
         child: Padding(
           padding: EdgeInsets.only(
@@ -1141,7 +1116,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   Widget _buildPageInfoText(int page) {
     var epName =
-        context.reader.widget.chapters?.titles.elementAtOrNull(
+        context.reader.book.chapters?.titles.elementAtOrNull(
           context.reader.chapter - 1,
         ) ??
         "E${context.reader.chapter}";
@@ -1149,52 +1124,24 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       epName = "${epName.substring(0, 8)}...";
     }
     var pageText = "$page/${context.reader.maxPage}";
-    var text = context.reader.widget.chapters != null
+    var text = context.reader.book.chapters != null
         ? "$epName : $pageText"
         : pageText;
 
-    return Positioned(
-      bottom: 13,
-      left: 25,
-      child: Stack(
-        children: [
-          Text(
-            text,
-            style: TextStyle(
-              fontSize: 14,
-              foreground: Paint()
-                ..style = PaintingStyle.stroke
-                ..strokeWidth = 1.4
-                ..color = context.colorScheme.onInverseSurface,
-            ),
-          ),
-          Text(text),
-        ],
-      ),
-    );
+    return _ReaderStatusPill(child: Text(text, maxLines: 1));
   }
 
-  Widget buildStatusInfo() {
-    if (appdata.settings['enableClockAndBatteryInfoInReader']) {
-      return Positioned(
-        bottom: 13,
-        right: 25,
-        child: Row(
-          children: [
-            _ClockWidget(),
-            const SizedBox(width: 10),
-            _BatteryWidget(),
-          ],
-        ),
-      );
-    } else {
-      return const SizedBox.shrink();
-    }
-  }
+  Widget buildStatusInfo() => ReaderStatusRow(
+    page: appdata.settings['showPageNumberInReader'] == true
+        ? buildPageInfoText()
+        : null,
+    clock: appdata.settings['enableClockAndBatteryInfoInReader'] == true,
+    upscaler: AcnetUpscaler.instance,
+  );
 
   void openChapterDrawer() {
     _openSideBar(
-      context.reader.widget.chapters!.isGrouped
+      context.reader.book.chapters!.isGrouped
           ? _GroupedChaptersView(context.reader)
           : _ChaptersView(context.reader),
       width: 400,
@@ -1211,7 +1158,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     // Save file name: ComicName_EP{chapter}_P{page}.{ext} to avoid conflict.
     // The chapter index of different group is continuous, so we use chapter number is enough.
     var filename =
-        "${context.reader.widget.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}";
+        "${context.reader.book.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}";
     saveFile(data: data, filename: filename);
   }
 
@@ -1223,7 +1170,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     var (imageIndex, data) = result;
     var fileType = detectFileType(data);
     var filename =
-        "${context.reader.widget.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}";
+        "${context.reader.book.name}_EP${context.reader.chapter}_P${imageIndex + 1}${fileType.ext}";
     Share.shareFile(data: data, filename: filename, mime: fileType.mime);
   }
 
@@ -1341,24 +1288,27 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     return best?.clone();
   }
 
+  bool _sidebarPending = false;
+
   void _openSideBar(Widget widget, {double width = 400}) {
+    if (_sidebarPending) return;
+    _sidebarPending = true;
     _gestureDetectorState?.ignoreNextTap();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      showSideBar(
-        context,
-        widget,
-        width: width,
-        dismissible: true,
-      ).whenComplete(() {
-        _gestureDetectorState?.clearIgnoreNextTap();
-      });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+        await showSideBar(context, widget, width: width);
+      } finally {
+        _sidebarPending = false;
+        if (mounted) _gestureDetectorState?.clearIgnoreNextTap();
+      }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   bool shouldShowChapterComments() {
     // Check if chapters exist
-    if (context.reader.widget.chapters == null) return false;
+    if (context.reader.book.chapters == null) return false;
 
     // Check if setting is enabled
     var showChapterComments = appdata.settings.getReaderSetting(
@@ -1379,7 +1329,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     var source = ComicSource.find(context.reader.type.sourceKey);
     if (source == null) return;
 
-    var chapters = context.reader.widget.chapters;
+    var chapters = context.reader.book.chapters;
     if (chapters == null) return;
 
     var chapterIndex = context.reader.chapter - 1;
@@ -1392,7 +1342,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
         comicId: context.reader.cid,
         epId: epId,
         source: source,
-        comicTitle: context.reader.widget.name,
+        comicTitle: context.reader.book.name,
         chapterTitle: chapterTitle,
       ),
     );
@@ -1400,6 +1350,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   void showPageJumpDialog() {
     final maxPage = context.reader.maxPage;
+    if (maxPage < 1) return;
     final controller = TextEditingController(
       text: context.reader.page.toString(),
     );
@@ -1433,7 +1384,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                   if (page != null) {
                     page = page.clamp(1, maxPage);
                     this.context.reader.toPage(page);
-                    Navigator.of(context).pop();
+                    context.pop();
                   }
                 },
               ),
@@ -1441,7 +1392,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(context).pop(),
+              onPressed: () => context.pop(),
               child: Text("Cancel".tl),
             ),
             TextButton(
@@ -1450,7 +1401,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                 if (page != null) {
                   page = page.clamp(1, maxPage);
                   this.context.reader.toPage(page);
-                  Navigator.of(context).pop();
+                  context.pop();
                 } else {
                   showToast(
                     message: "Invalid page number".tl,
@@ -1468,7 +1419,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
 
   Widget buildEpChangeButton() {
     final extraWidth = context.padding.left + context.padding.right;
-    if (context.reader.widget.chapters == null) return const SizedBox();
+    if (context.reader.book.chapters == null) return const SizedBox();
     switch (showFloatingButtonValue) {
       case 0:
         return Container(
@@ -1492,10 +1443,9 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
         return SizedBox(
           width: 58 + extraWidth,
           height: 58,
-          child: Material(
-            color: Theme.of(context).colorScheme.primaryContainer,
-            borderRadius: BorderRadius.circular(16),
-            elevation: 2,
+          child: GlassSurface(
+            elevated: true,
+            radius: BorderRadius.circular(24),
             child: InkWell(
               onTap: () {
                 if (showFloatingButtonValue == 1) {
@@ -1505,7 +1455,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
                 }
                 setFloatingButton(0);
               },
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(24),
               child: Center(
                 child: Icon(
                   _getArrowIcon(isReversed, showFloatingButtonValue),
@@ -1586,7 +1536,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     }
     var imageKey = context.reader.images![i];
     Uint8List data;
-    if (imageKey.startsWith("file://")) {
+    if(imageKey.startsWith(DownloadCbz.prefix)){data=await DownloadCbz.read(imageKey);}else if (imageKey.startsWith("file://")) {
       data = await File(imageKey.substring(7)).readAsBytes();
     } else {
       final cache = await CacheManager().findCache(
@@ -1636,6 +1586,115 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   }
 }
 
+/// Keeps progress updates independent from the artwork and minute clock.
+class ReaderStatusRow extends StatelessWidget {
+  const ReaderStatusRow({
+    super.key,
+    required this.page,
+    required this.clock,
+    required this.upscaler,
+  });
+
+  final Widget? page;
+  final bool clock;
+  final AcnetUpscaler upscaler;
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned(
+      left: 12,
+      right: 12,
+      bottom: 10,
+      child: IgnorePointer(
+        child: SafeArea(
+          top: false,
+          child: LayoutBuilder(
+            builder: (context, bounds) => Row(
+              key: const ValueKey('reader-status-row'),
+              children: [
+                // Reserve one unscaled pill even if both side labels shrink.
+                // Finishing a job must not move the clock on narrow phones.
+                SizedBox(
+                  height: MediaQuery.textScalerOf(context).scale(12) * 1.25 + 8,
+                ),
+                if (page != null)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: bounds.maxWidth * .30,
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: RepaintBoundary(child: page!),
+                    ),
+                  ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: RepaintBoundary(child: _AcnetStatusView(upscaler)),
+                    ),
+                  ),
+                ),
+                if (clock)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: bounds.maxWidth * .34,
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: RepaintBoundary(
+                        child: _ReaderStatusPill(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [_ClockWidget(), _BatteryWidget()],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A single translucent fill keeps the readout legible on both white and
+/// dark pages without a backdrop pass, duplicated text or blurred shadows.
+class _ReaderStatusPill extends StatelessWidget {
+  const _ReaderStatusPill({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: const BoxDecoration(
+      color: Color(0xAB161C27),
+      borderRadius: BorderRadius.all(Radius.circular(14)),
+      border: Border.fromBorderSide(
+        BorderSide(color: Color(0x33FFFFFF), width: .6),
+      ),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      child: DefaultTextStyle(
+        style: const TextStyle(
+          fontSize: 12,
+          height: 1.25,
+          fontWeight: FontWeight.w500,
+          color: Colors.white,
+          fontFeatures: [ui.FontFeature.tabularFigures()],
+        ),
+        maxLines: 1,
+        child: child,
+      ),
+    ),
+  );
+}
+
 class _BatteryWidget extends StatefulWidget {
   @override
   _BatteryWidgetState createState() => _BatteryWidgetState();
@@ -1665,15 +1724,18 @@ class _BatteryWidgetState extends State<_BatteryWidget> {
         setState(() {
           _hasBattery = true;
         });
-        _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-          _battery.batteryLevel.then((level) {
-            if (!mounted) return;
-            if (_batteryLevel != level) {
-              setState(() {
-                _batteryLevel = level;
-              });
-            }
-          });
+        _timer = Timer.periodic(const Duration(seconds: 30), (_) async {
+          try {
+            final level = await _battery.batteryLevel;
+            final next = await _battery.batteryState;
+            if (!mounted || (level == _batteryLevel && state == next)) return;
+            setState(() {
+              _batteryLevel = level;
+              state = next;
+            });
+          } catch (_) {
+            // Keep the last valid reading if the platform is temporarily unavailable.
+          }
         });
       }
     } catch (_) {
@@ -1697,7 +1759,7 @@ class _BatteryWidgetState extends State<_BatteryWidget> {
 
   Widget _batteryInfo(int batteryLevel) {
     IconData batteryIcon;
-    Color batteryColor = context.colorScheme.onSurface;
+    Color batteryColor = Colors.white;
 
     if (state == BatteryState.charging) {
       batteryIcon = Icons.battery_charging_full;
@@ -1723,39 +1785,12 @@ class _BatteryWidgetState extends State<_BatteryWidget> {
     }
 
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(
-          batteryIcon,
-          size: 16,
-          color: batteryColor,
-          // Stroke
-          shadows: List.generate(9, (index) {
-            if (index == 4) {
-              return null;
-            }
-            double offsetX = (index % 3 - 1) * 0.8;
-            double offsetY = ((index / 3).floor() - 1) * 0.8;
-            return Shadow(
-              color: context.colorScheme.onInverseSurface,
-              offset: Offset(offsetX, offsetY),
-            );
-          }).whereType<Shadow>().toList(),
-        ),
-        Stack(
-          children: [
-            Text(
-              '$batteryLevel%',
-              style: TextStyle(
-                fontSize: 14,
-                foreground: Paint()
-                  ..style = PaintingStyle.stroke
-                  ..strokeWidth = 1.4
-                  ..color = context.colorScheme.onInverseSurface,
-              ),
-            ),
-            Text('$batteryLevel%'),
-          ],
-        ),
+        const SizedBox(width: 6),
+        Icon(batteryIcon, size: 15, color: batteryColor),
+        const SizedBox(width: 2),
+        Text('$batteryLevel%'),
       ],
     );
   }
@@ -1774,14 +1809,16 @@ class _ClockWidgetState extends State<_ClockWidget> {
   void initState() {
     super.initState();
     _currentTime = _getCurrentTime();
-    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      final time = _getCurrentTime();
+    _scheduleMinute();
+  }
+
+  void _scheduleMinute() {
+    final now = DateTime.now();
+    final remaining = 60000 - now.second * 1000 - now.millisecond;
+    _timer = Timer(Duration(milliseconds: remaining), () {
       if (!mounted) return;
-      if (_currentTime != time) {
-        setState(() {
-          _currentTime = time;
-        });
-      }
+      setState(() => _currentTime = _getCurrentTime());
+      _scheduleMinute();
     });
   }
 
@@ -1797,23 +1834,7 @@ class _ClockWidgetState extends State<_ClockWidget> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        Text(
-          _currentTime,
-          style: TextStyle(
-            fontSize: 14,
-            foreground: Paint()
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 1.4
-              ..color = context.colorScheme.onInverseSurface,
-          ),
-        ),
-        Text(_currentTime),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => Text(_currentTime);
 }
 
 class _SelectImageOverlayContent extends StatefulWidget {
@@ -1879,18 +1900,15 @@ class _SelectImageOverlayContentState
   }
 }
 
-/// Global super resolution status, drawn at the bottom-left like
-/// `ReaderProcessingStatusView` in mihon-webdav: one line of text plus two thin
-/// bars (this page, then the whole batch). It shows the **worker's** state
-/// rather than one page's state, because every page starts out blurred and only
-/// sharpens when its turn comes; per-page state would flicker between
-/// "upscaling" and "queued".
+/// Only this readout listens to the enhancement worker. All platforms
+/// use one compact width, with page and queue details kept for screen readers.
 class _AcnetStatusView extends StatelessWidget {
-  const _AcnetStatusView();
+  const _AcnetStatusView(this.upscaler);
+
+  final AcnetUpscaler upscaler;
 
   @override
   Widget build(BuildContext context) {
-    final upscaler = AcnetUpscaler.instance;
     if (!upscaler.isEnabled) {
       return const SizedBox.shrink();
     }
@@ -1904,7 +1922,9 @@ class _AcnetStatusView extends StatelessWidget {
           return const SizedBox.shrink();
         }
         final percent = (upscaler.activeProgress * 100).round().clamp(0, 100);
-        final text = queued > 0
+        final text = activePage < 0
+            ? 'Queued @count'.tlParams({'count': queued})
+            : queued > 0
             ? 'Enhancing page @a · @b% · @c queued'.tlParams({
                 'a': activePage,
                 'b': percent,
@@ -1914,73 +1934,37 @@ class _AcnetStatusView extends StatelessWidget {
                 'a': activePage,
                 'b': percent,
               });
-        final batch = upscaler.sessionBatch;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              text,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 11,
-                height: 1.1,
-                shadows: [Shadow(blurRadius: 5, color: Colors.black)],
+        final label = activePage < 0
+            ? text
+            : 'Enhancing @percent%'.tlParams({'percent': percent});
+        return FittedBox(
+          fit: BoxFit.scaleDown,
+          child: _ReaderStatusPill(
+            child: SizedBox(
+              key: const ValueKey('reader-enhancement-label'),
+              width: App.locale.languageCode == 'zh' ? 94 : 126,
+              height: MediaQuery.textScalerOf(context).scale(12) * 1.25,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.auto_awesome_rounded,
+                    size: 14,
+                    color: Color(0xFF9AE9FF),
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(label, semanticsLabel: text),
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 3),
-            _AcnetBar(fraction: upscaler.activeProgress),
-            const SizedBox(height: 3),
-            _AcnetBar(
-              fraction: batch > 0 ? upscaler.sessionProcessed / batch : 0,
-            ),
-          ],
+          ),
         );
       },
     );
   }
 }
-
-/// One thin bar: dark track with a lighter filled part, matching mihon's
-/// `BarView` (track #AA2D2D2D, bar #FFEBEBEB). Painted by hand because
-/// FractionallySizedBox cannot shrink inside a Stack that expands its children.
-class _AcnetBar extends StatelessWidget {
-  const _AcnetBar({required this.fraction});
-
-  final double fraction;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 90,
-      height: 3,
-      child: CustomPaint(
-        painter: _AcnetBarPainter(fraction.clamp(0.0, 1.0)),
-      ),
-    );
-  }
-}
-
-class _AcnetBarPainter extends CustomPainter {
-  const _AcnetBarPainter(this.fraction);
-
-  final double fraction;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()..color = const Color(0xAA2D2D2D);
-    canvas.drawRect(Offset.zero & size, paint);
-    if (fraction <= 0) return;
-    paint.color = const Color(0xFFEBEBEB);
-    canvas.drawRect(
-      Rect.fromLTWH(0, 0, size.width * fraction, size.height),
-      paint,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _AcnetBarPainter oldDelegate) =>
-      oldDelegate.fraction != fraction;
-}
-
-

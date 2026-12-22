@@ -1,4 +1,6 @@
 import 'dart:async' show Future;
+import 'cover_decode.dart';
+import 'cloud_grid_cover.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/comic_type.dart';
@@ -12,7 +14,7 @@ import 'avif_fallback.dart';
 import 'cached_image.dart' as image_provider;
 
 class CachedImageProvider
-    extends BaseImageProvider<image_provider.CachedImageProvider> {
+    extends BaseImageProvider<image_provider.CachedImageProvider> with CoverDecode<CachedImageProvider> {
   /// Image provider for normal image.
   ///
   /// [url] is the url of the image. Local file path is also supported.
@@ -22,9 +24,15 @@ class CachedImageProvider
     this.sourceKey,
     this.cid,
     this.fallbackToLocalCover = false,
+    this.coverPixels,
+    this.listCover,
   });
 
   final String url;
+
+  // Non-null only on a details header. A list thumbnail can use a different
+  // URL (or a virtual cloud key) from the cover returned by loadComicInfo.
+  final String? listCover;
 
   final Map<String, String>? headers;
 
@@ -34,6 +42,21 @@ class CachedImageProvider
 
   // Use local cover if network image fails to load.
   final bool fallbackToLocalCover;
+
+  /// Physical size of a cropped grid cover. Details use the original key.
+  @override
+  final (int, int)? coverPixels;
+
+  @override
+  CachedImageProvider withCoverSize((int, int)? size) => CachedImageProvider(
+    url,
+    headers: headers,
+    sourceKey: sourceKey,
+    cid: cid,
+    fallbackToLocalCover: fallbackToLocalCover,
+    coverPixels: size,
+    listCover: listCover,
+  );
 
   static int loadingCount = 0;
 
@@ -48,7 +71,11 @@ class CachedImageProvider
       );
       if (effectiveUrl != url) await CacheManager().delete(diskCacheKey);
     }
-    await evict();
+    if (CloudGridCover.supports(sourceKey, url)) {
+      await CacheManager().delete(CloudGridCover.smallKey(diskCacheKey));
+    }
+    await withCoverSize(null).evict();
+    if (coverPixels != null) await evict();
   }
 
   /// 1x1 完全透明的 PNG。收藏/历史记录里可能留着封面为空的条目（例如云盘库
@@ -66,11 +93,65 @@ class CachedImageProvider
     0x42, 0x60, 0x82,
   ]);
 
+  Iterable<String> get _detailKeys sync* {
+    final originals = <String>{};
+    final previews = <String>{};
+    for (final value in {url, listCover}) {
+      if (value == null || value.trim().isEmpty || value.startsWith('file://')) {
+        continue;
+      }
+      final effective = AvifFallbackRegistry.instance.applyFallback(value);
+      for (final address in {effective, value}) {
+        final key = ImageDownloader.thumbnailCacheKey(address, sourceKey, cid);
+        originals.add(key);
+        if (CloudGridCover.supports(sourceKey, address)) {
+          previews.add(CloudGridCover.smallKey(key));
+        }
+      }
+    }
+    yield* originals;
+    yield* previews;
+  }
+
+  @override
+  Future<void> evictCorruptedCache() async {
+    if (listCover != null) {
+      for (final key in _detailKeys) {
+        if (await CacheManager().findCache(key) != null) {
+          await CacheManager().delete(key);
+          return;
+        }
+      }
+    }
+    await super.evictCorruptedCache();
+  }
+
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     checkStop();
     if (url.trim().isEmpty) {
       return _emptyCoverPng;
+    }
+    if (coverPixels != null && !fallbackToLocalCover &&
+        CloudGridCover.supports(sourceKey, url)) {
+      final data = await CloudGridCover.load(url, sourceKey, cid);
+      checkStop();
+      return data;
+    }
+    // A full grid of slow network requests must never block a cached header.
+    if (listCover != null && !url.startsWith('file://')) {
+      for (final key in _detailKeys) {
+        final file = await CacheManager().findCache(key);
+        checkStop();
+        if (file == null) continue;
+        try {
+          final bytes = await file.readAsBytes();
+          checkStop();
+          if (bytes.isNotEmpty) return bytes;
+        } on FileSystemException {
+          // A concurrent clear may remove the file between stat and read.
+        }
+      }
     }
     while (loadingCount >= _kMaxLoadingCount) {
       await Future.delayed(const Duration(milliseconds: 100));
@@ -135,11 +216,21 @@ class CachedImageProvider
   }
 
   @override
-  String get key => url + (sourceKey ?? "") + (cid ?? "");
+  String get key {
+    final original = url + (sourceKey ?? "") + (cid ?? "");
+    if (listCover != null && listCover!.isNotEmpty && listCover != url) {
+      return 'details:${listCover!.length}:$listCover:$original';
+    }
+    final box = coverPixels;
+    return box == null ? original : 'grid:${box.$1}x${box.$2}:$original';
+  }
 
   @override
   String get diskCacheKey =>
       ImageDownloader.thumbnailCacheKey(url, sourceKey, cid);
+
+  @override
+  bool get cloudGrid => CloudGridCover.supports(sourceKey, url);
 
   @override
   String? get fallbackUrl => url;
