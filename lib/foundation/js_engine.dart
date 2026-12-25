@@ -234,7 +234,14 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
         headers["User-Agent"] = webUA;
       }
       var dio = _dio;
-      if (headers['http_client'] == "dart:io") {
+      // MyNows' chapter endpoints reject rhttp's fingerprint on some mobile
+      // networks even when the signed headers are accepted. Keep the source
+      // portable via the internal marker, and cover already-published MyNows
+      // source revisions by sending its two official API hosts through IO.
+      final host = Uri.tryParse(req["url"]?.toString() ?? "")?.host;
+      final useDartIo = headers.remove('http_client') == "dart:io" ||
+          (host == "api.pttdak.com" || host == "api.hotedge.org");
+      if (useDartIo) {
         dio = Dio(
           BaseOptions(
             responseType: ResponseType.plain,

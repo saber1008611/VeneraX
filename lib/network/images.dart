@@ -504,10 +504,9 @@ abstract class ImageDownloader {
           final headers = Map<String, dynamic>.from(
             configs['headers'] as Map,
           );
-          // 仅喵诺斯漫画源的章节图片：该 CDN 会拒绝 rhttp 发出的请求，
-          // 由源在 headers 中显式标记 http_client: dart:io 时才切换传输层。
+          // 喵诺斯漫画源的章节图片：由源显式标记 http_client: dart:io 时切换
+          // 传输层。不绑定具体 CDN 域名，源更换图片域名后仍能避开 rhttp。
           final useDartIo = sourceKey == 'mynos' &&
-              Uri.tryParse(requestUrl)?.host == 'iconfont.cdn.bcebos.com' &&
               headers.remove('http_client') == 'dart:io';
           var dio = AppDio(
             BaseOptions(
