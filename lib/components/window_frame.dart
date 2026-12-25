@@ -196,10 +196,6 @@ class _WindowFrameState extends State<WindowFrame> {
           ),
       ],
     );
-    if (App.isWindows) {
-      body = WorkspaceFrame(enabled: !isWindowFrameHidden, child: body);
-    }
-
     if (App.isLinux) {
       body = VirtualWindowFrame(child: body);
     }

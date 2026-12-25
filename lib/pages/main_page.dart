@@ -60,7 +60,10 @@ class _MainPageState extends State<MainPage> {
   @override
   Widget build(BuildContext context) {
     return WorkspaceFrame(
-      enabled: App.isMobile && MediaQuery.sizeOf(context).shortestSide >= 600,
+      enabled:
+          App.isMobile &&
+          !App.isAndroid &&
+          MediaQuery.sizeOf(context).shortestSide >= 600,
       child: NaviPane(
         initialPage: index,
         observer: _observer,
