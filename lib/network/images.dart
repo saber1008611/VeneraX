@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'remote_storage/remote_read_scheduler.dart';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:dio/io.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/cover_store.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
@@ -20,7 +21,9 @@ import 'package:venera/foundation/image_provider/avif_fallback.dart';
 import 'package:venera/foundation/log.dart';
 
 import 'app_dio.dart';
+import 'app_dio_io.dart' show createIOHttpClient;
 import 'image_load_queue.dart';
+import 'proxy.dart' show getProxy;
 
 const _imageStreamIdleTimeout = Duration(seconds: 30);
 
@@ -495,18 +498,35 @@ abstract class ImageDownloader {
         if (loadBytes != null) {
           bytes = await read.remote.run(() => loadBytes(CancelToken()));
         } else {
+          final requestUrl = _normalizeImageUrl(
+            (configs['url'] ?? imageKey) as String,
+          );
+          final headers = Map<String, dynamic>.from(
+            configs['headers'] as Map,
+          );
+          // 仅喵诺斯漫画源的章节图片：该 CDN 会拒绝 rhttp 发出的请求，
+          // 由源在 headers 中显式标记 http_client: dart:io 时才切换传输层。
+          final useDartIo = sourceKey == 'mynos' &&
+              Uri.tryParse(requestUrl)?.host == 'iconfont.cdn.bcebos.com' &&
+              headers.remove('http_client') == 'dart:io';
           var dio = AppDio(
             BaseOptions(
-              headers: configs['headers'],
+              headers: headers,
               method: configs['method'] ?? 'GET',
               responseType: ResponseType.stream,
               extra: const {'allowImageHttp3Fallback': true},
             ),
           );
+          if (useDartIo) {
+            final proxy = await getProxy();
+            dio.httpClientAdapter = IOHttpClientAdapter(
+              createHttpClient: () => createIOHttpClient(proxy: proxy),
+            );
+          }
 
           var req = await requestImageWithHeaderTimeout(
             dio,
-            _normalizeImageUrl(configs['url'] ?? imageKey),
+            requestUrl,
             data: configs['data'],
           );
           var stream =
