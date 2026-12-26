@@ -33,6 +33,8 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
 
   static String _componentName(String id) {
     return switch (id) {
+      'hy_mt2_q4' => 'Hy-MT2 · 1.8B Q4',
+      'ppocr6_small' => 'PP-OCRv6 Small · Japanese / English'.tl,
       'text_detector' => "Text detector".tl,
       'ocr_ja' => "Japanese OCR (manga)".tl,
       'ocr_zh_v5' => "Chinese OCR (Simplified + Traditional)".tl,
@@ -58,6 +60,7 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
     var requiredIds = TranslationModels.requiredFor(
       widget.sourceLang ?? TranslationConfig.global.sourceLang,
     ).map((c) => c.id).toSet();
+    if (TranslationConfig.useOffline) requiredIds.add(TranslationModels.hy.id);
     return Scaffold(
       body: SmoothCustomScrollView(
         scrollbarTopPadding: context.padding.top + 56,
@@ -77,13 +80,43 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
               _formatSize(TranslationModelStore.instance.installedSizeBytes),
             ),
           ).toSliver(),
+          if (!TranslationConfig.useOffline && TranslationModels.hy.isInstalled)
+            ListTile(
+              leading: const Icon(Icons.offline_bolt_outlined),
+              title: Text('On-device · Hy-MT2'.tl),
+              subtitle: Text('Offline dialogue translation'.tl),
+              trailing: TextButton(
+                onPressed: () {
+                  appdata.settings[TranslationConfig.engineKey] = 'hy';
+                  appdata.saveData();
+                  ImageTranslationService.instance.clearQueue();
+                  setState(() {});
+                },
+                child: Text("Enable".tl),
+              ),
+            ).toSliver(),
+          _buildSectionHeader(context, 'On-device translation'.tl).toSliver(),
+          _buildComponent(
+            context,
+            TranslationModels.hy,
+            requiredIds,
+          ).toSliver(),
+          _buildSectionHeader(
+            context,
+            'Detection and recognition'.tl,
+          ).toSliver(),
+          _buildComponent(
+            context,
+            TranslationModels.fastOcr,
+            requiredIds,
+          ).toSliver(),
           _buildSectionHeader(context, "Text detection".tl).toSliver(),
           for (var component in TranslationModels.all)
             if (component.id == 'text_detector')
               _buildComponent(context, component, requiredIds).toSliver(),
           _buildSectionHeader(context, "Text recognition".tl).toSliver(),
           for (var component in TranslationModels.all)
-            if (component.id != 'text_detector')
+            if (component.id.startsWith('ocr_'))
               _buildComponent(context, component, requiredIds).toSliver(),
           const SliverPadding(padding: EdgeInsets.only(bottom: 16)),
         ],
@@ -96,9 +129,9 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
       child: Text(
         title,
-        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-          color: context.colorScheme.primary,
-        ),
+        style: Theme.of(
+          context,
+        ).textTheme.titleSmall?.copyWith(color: context.colorScheme.primary),
       ),
     );
   }
@@ -146,7 +179,15 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
                 content: "Delete the downloaded model files?".tl,
                 btnColor: context.colorScheme.error,
                 onConfirm: () {
-                  store.delete(component);
+                  if (component == TranslationModels.hy) {
+                    unawaited(
+                      TranslationEngine.release().then(
+                        (_) => store.delete(component),
+                      ),
+                    );
+                  } else {
+                    store.delete(component);
+                  }
                 },
               );
             },
@@ -160,6 +201,12 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
       ).fixHeight(32);
     }
     String subtitle = _formatSize(component.approxSizeBytes);
+    if (component == TranslationModels.hy) {
+      subtitle += " · ${"Offline dialogue translation".tl}";
+    }
+    if (component == TranslationModels.fastOcr) {
+      subtitle += " · ${"Fast multilingual OCR".tl}";
+    }
     if (requiredIds.contains(component.id) && !installed) {
       subtitle += " · ${"Required by current settings".tl}";
     }

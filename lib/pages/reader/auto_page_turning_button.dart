@@ -16,6 +16,7 @@ class ReaderAutoPageTurningButton extends StatefulWidget {
     required this.comicSource,
     required this.onPressed,
     required this.onChanged,
+    this.onReselect,
   });
 
   final String tooltip;
@@ -25,6 +26,7 @@ class ReaderAutoPageTurningButton extends StatefulWidget {
   final String comicSource;
   final VoidCallback onPressed;
   final VoidCallback onChanged;
+  final VoidCallback? onReselect;
 
   @override
   State<ReaderAutoPageTurningButton> createState() =>
@@ -134,7 +136,15 @@ class _ReaderAutoPageTurningButtonState
                           ? null
                           : () {
                               _menuController.close();
-                              if (!mounted || value == mode) return;
+                              if (!mounted) return;
+                              if (value == mode) {
+                                if (!widget.isSelected) {
+                                  widget.onPressed();
+                                } else {
+                                  widget.onReselect?.call();
+                                }
+                                return;
+                              }
                               setState(() {
                                 appdata.settings.setEffectiveReaderSetting(
                                   widget.comicId,
@@ -145,6 +155,7 @@ class _ReaderAutoPageTurningButtonState
                               });
                               appdata.saveData();
                               widget.onChanged();
+                              if (!widget.isSelected) widget.onPressed();
                             },
                       child: Text(title.tl),
                     ),

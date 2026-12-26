@@ -3,7 +3,8 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:venera/foundation/image_translation/inpaint.dart';
-import 'package:venera/foundation/image_translation/llm_translator.dart';
+import 'translation_config.dart';
+import 'translation_engine.dart';
 import 'package:venera/foundation/image_translation/page_renderer.dart';
 import 'package:venera/foundation/image_translation/translation_models.dart';
 import 'package:venera/foundation/image_translation/translation_types.dart';
@@ -58,20 +59,23 @@ class PageTranslationPipeline {
   Future<PageAnalysis> analyzePage(
     Uint8List imageBytes, {
     required String sourceLang,
-    required String targetLang,
+    required TranslationConfig config,
+    void Function(int, int)? onProgress,
     Map<String, String> glossary = const {},
   }) async {
     var ocr = await ocrPage(
       imageBytes,
       sourceLang: sourceLang,
-      targetLang: targetLang,
+      targetLang: config.targetLang,
     );
     if (ocr.pending.isEmpty) {
       return PageAnalysis(ocr.ready, ocr.languageVotes, const {});
     }
-    var result = await LlmTranslator.translateBatch(
+    onProgress?.call(0, ocr.pending.length);
+    var result = await TranslationEngine.translate(
       ocr.pending.map((b) => b.text).toList(),
-      targetLang,
+      config,
+      progress: onProgress,
       glossary: glossary,
       sourceLang: sourceLang,
     );

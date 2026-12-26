@@ -2060,7 +2060,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
     // Don't carry the reader past a page that hasn't appeared yet, nor start
     // before the list has its extents: settling then has nothing to go by.
-    if (_isVisibleImageLoading() || !position.hasContentDimensions) {
+    if (!position.hasContentDimensions ||
+        !position.hasViewportDimension ||
+        _crossExtent <= 0 ||
+        _visiblePagesBlank()) {
       _scheduleAutoScrollResume(const Duration(milliseconds: 300));
       return;
     }
@@ -2223,45 +2226,43 @@ class _ContinuousModeState extends State<_ContinuousMode>
     }
   }
 
-  /// Whether a page on screen has nothing at all to paint yet.
+  /// Whether loading pages are visible without any readable page.
   ///
   /// Deliberately not "is still loading its final image": a page showing its
   /// preview has something to read, so waiting for it is waiting for a
   /// sharpness change, not for content. See [_RawPageImageState._isBlank] and
   /// the note in [_nextAutoScrollPixels] for why the distinction matters.
-  bool _isVisibleImageLoading() {
-    final viewportBox = context.findRenderObject();
-    if (viewportBox is! RenderBox || !viewportBox.hasSize) return false;
-    final viewport = viewportBox.localToGlobal(Offset.zero) & viewportBox.size;
-    for (final state in imageStates.whereType<_ComicImageState>()) {
-      if (!state.mounted ||
-          state._imageInfo != null ||
-          state._lastException != null) {
-        continue;
+  bool _visiblePagesBlank() {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return true;
+    final viewport = box.localToGlobal(Offset.zero) & box.size;
+    bool visible(State state) {
+      final child = state.context.findRenderObject();
+      if (child is! RenderBox || !child.attached || !child.hasSize) {
+        return false;
       }
-      final box = state.context.findRenderObject();
-      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
       final rect = MatrixUtils.transformRect(
-        box.getTransformTo(null),
-        Offset.zero & box.size,
+        child.getTransformTo(null),
+        Offset.zero & child.size,
       );
-      if (rect.isFinite && !rect.isEmpty && rect.overlaps(viewport)) {
-        return true;
-      }
+      return rect.isFinite && !rect.isEmpty && rect.overlaps(viewport);
     }
+
+    // A slow adjacent page at the bottom edge must not block a readable page.
+    var blank = false;
     for (final state in rawImageStates.whereType<_RawPageImageState>()) {
-      if (!state.mounted || !state._isBlank) continue;
-      final box = state.context.findRenderObject();
-      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
-      final rect = MatrixUtils.transformRect(
-        box.getTransformTo(null),
-        Offset.zero & box.size,
-      );
-      if (rect.isFinite && !rect.isEmpty && rect.overlaps(viewport)) {
-        return true;
-      }
+      if (!state.mounted || !visible(state)) continue;
+      if (!state._isBlank) return false;
+      blank = true;
     }
-    return false;
+    for (final state in imageStates.whereType<_ComicImageState>()) {
+      if (!state.mounted || !visible(state)) continue;
+      if (state._imageInfo != null || state._lastException != null) {
+        return false;
+      }
+      blank = true;
+    }
+    return blank;
   }
 
   /// Entry [_cacheAround] last ran for; the scroll listener settles every

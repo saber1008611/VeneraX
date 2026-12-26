@@ -220,6 +220,7 @@ class _SettingsSearchEntry {
         'Custom translation script' ||
         'Test translation' => 'Translation services',
         'Custom languages' ||
+        'Text recognition mode' ||
         'Translation models' ||
         'Translation prompt' => 'Models & languages',
         'Text removal' ||
@@ -463,6 +464,8 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
     8,
     keywords: ["LLM", "OCR", "translate"],
   ),
+  _SettingsSearchEntry("Translation engine", 8, keywords: ["Hy-MT2", "offline", "离线", "本机机翻", "混元"]),
+  _SettingsSearchEntry("Text recognition mode", 8, keywords: ["PP-OCRv6", "Manga OCR"]),
   _SettingsSearchEntry("LLM providers", 8, keywords: ["API", "model"]),
   _SettingsSearchEntry('Source language', 8, keywords: ['language']),
   _SettingsSearchEntry('Target language', 8, keywords: ['language']),

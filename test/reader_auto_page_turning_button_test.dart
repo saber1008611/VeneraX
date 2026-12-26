@@ -89,6 +89,22 @@ void main() {
     },
   );
 
+  testWidgets('selecting scroll starts an inactive reader once', (
+    tester,
+  ) async {
+    var starts = 0;
+    await open(tester, button(onPressed: () => starts++));
+    await longPress(tester);
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Scroll'));
+      await tester.pump();
+      await appdata.saveData(false);
+    });
+    await tester.pumpAndSettle();
+    expect(starts, 1);
+    expect(appdata.settings['autoPageTurningMode'], 'scroll');
+  });
+
   for (final scope in ['global', 'device', 'comic']) {
     testWidgets('selection saves $scope mode and preserves active state', (
       tester,

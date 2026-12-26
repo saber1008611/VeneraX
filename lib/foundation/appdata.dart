@@ -197,6 +197,8 @@ class Appdata with Init, ChangeNotifier {
     "einkRippleSpeed",
     // Throughput presets and their raw values are device-local. A desktop's
     // custom concurrency must never replace a phone's memory-safe tuning.
+    "imageTranslationEngine",
+    "imageTranslationOcr",
     "imageTranslationPerformancePreset",
     "imageTranslationPreBatchPages",
     "imageTranslationOcrWorkers",
@@ -668,6 +670,8 @@ class Settings with ChangeNotifier {
     // ['imageTranslationEnabledComics']，不走这里的全局阅读器设置通道——翻译
     // 消耗 token，绝不能一开即对所有漫画全局生效。此键为历史遗留，已不再读取。
     'enableImageTranslation': false,
+    'imageTranslationEngine': 'api',
+    'imageTranslationOcr': 'balanced',
     'imageTranslationSource': 'auto', // auto or a code from TranslationSources
     'imageTranslationTarget': 'zh', // a code from TranslationTargets
     // User-added target languages, [{code, name}]; synced like providers.

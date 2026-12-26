@@ -24,6 +24,7 @@ class WorkerModelPaths {
     this.recHeights = const {},
     this.recLanguages = const {},
     this.engines = const [],
+    this.preferFast = false,
   });
 
   final String detector;
@@ -43,6 +44,7 @@ class WorkerModelPaths {
   /// Engines to try, in order. For 'auto' only line engines; 'ja' is placed
   /// by text direction.
   final List<String> engines;
+  final bool preferFast;
 }
 
 /// Why a user-supplied model was rejected after download.
@@ -77,12 +79,15 @@ Future<void> checkRecognitionModel(String model, String dict, int height) {
       throw const ModelCheckException(ModelCheckFailure.cannotRun);
     }
     try {
-      output = session.run({
-        session.inputNames.first: OrtInput.float32(
-          Float32List(3 * height * 160),
-          [1, 3, height, 160],
-        ),
-      }).values.first;
+      output = session
+          .run({
+            session.inputNames.first: OrtInput.float32(
+              Float32List(3 * height * 160),
+              [1, 3, height, 160],
+            ),
+          })
+          .values
+          .first;
     } catch (_) {
       throw const ModelCheckException(ModelCheckFailure.cannotRun);
     } finally {
@@ -115,12 +120,15 @@ Future<void> checkDetectionModel(String model) {
       throw const ModelCheckException(ModelCheckFailure.cannotRun);
     }
     try {
-      output = session.run({
-        session.inputNames.first: OrtInput.float32(
-          Float32List(3 * 64 * 64),
-          const [1, 3, 64, 64],
-        ),
-      }).values.first;
+      output = session
+          .run({
+            session.inputNames.first: OrtInput.float32(
+              Float32List(3 * 64 * 64),
+              const [1, 3, 64, 64],
+            ),
+          })
+          .values
+          .first;
     } catch (_) {
       throw const ModelCheckException(ModelCheckFailure.cannotRun);
     } finally {
@@ -536,6 +544,7 @@ class _WorkerState {
     }
     _sessions.clear();
     _jaVocab = null;
+    _charsets.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -641,15 +650,21 @@ class _WorkerState {
     var hasJa = paths.jaEncoder != null;
 
     List<String> engineOrder;
-    if (req.sourceLang != 'auto') {
+    if (req.sourceLang == 'ja' &&
+        paths.engines.contains('v6') &&
+        bounds.height <= bounds.width * 1.3) {
+      engineOrder = ['v6', ...paths.engines.where((e) => e != 'v6')];
+    } else if (req.sourceLang != 'auto') {
       engineOrder = paths.engines;
     } else {
       var vertical = bounds.height > bounds.width * 1.3;
       engineOrder = <String>{
-        if (preferredEngine != null) preferredEngine,
-        if (vertical && hasJa) 'ja',
+        if (preferredEngine != null &&
+            !(vertical && hasJa && !paths.preferFast))
+          preferredEngine,
+        if (vertical && hasJa && !paths.preferFast) 'ja',
         ...paths.engines,
-        if (!vertical && hasJa) 'ja',
+        if ((!vertical || paths.preferFast) && hasJa) 'ja',
       }.toList();
     }
 
@@ -824,9 +839,8 @@ class _WorkerState {
     var vertical = lines.any(_isVerticalLine);
     var sorted = [...lines]
       ..sort(
-        (a, b) => vertical
-            ? b.right.compareTo(a.right)
-            : a.top.compareTo(b.top),
+        (a, b) =>
+            vertical ? b.right.compareTo(a.right) : a.top.compareTo(b.top),
       );
     var parts = <String>[];
     for (var line in sorted) {

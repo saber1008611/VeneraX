@@ -2,7 +2,7 @@ name: venera
 description: "A comic app."
 publish_to: 'none'
 
-version: 4.40.41+80054
+version: 4.40.42+80055
 environment:
   sdk: '>=3.12.0 <4.0.0'
   flutter: '>=3.44.3'
@@ -109,6 +109,7 @@ dependencies:
   # Venera-Plus: image decoding for PDF page rendering and pdfrx/pdfium_dart for
   # reading PDF pages straight from a remote file.
   image: ^4.12.0
+  llamadart: 0.37.0
   pdfrx: ^2.4.7
   pdfium_dart: ^0.2.5
   pdfrx_engine: ^0.4.3
@@ -137,6 +138,11 @@ flutter_launcher_icons:
     icon_size: 256
   macos:
     generate: true
+
+hooks:
+  user_defines:
+    llamadart:
+      llamadart_native_runtimes: [llama_cpp]
 
 flutter:
   uses-material-design: true

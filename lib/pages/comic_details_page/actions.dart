@@ -189,13 +189,22 @@ abstract mixin class _ComicPageActions {
   /// and offer to open the page that fixes it. Returns false when it prompted.
   bool _ensureTranslationReady() {
     var context = App.rootContext;
-    var lang = TranslationConfig.of(comic.id, comic.sourceKey).sourceLang;
-    if (!TranslationModels.isReadyFor(lang)) {
+    final config = TranslationConfig.of(comic.id, comic.sourceKey);
+    final lang = config.sourceLang;
+    if (config.offline &&
+        !TranslationConfig.supportsOffline(lang, config.targetLang)) {
+      context.showMessage(message: 'Offline language pair unavailable'.tl);
+      return false;
+    }
+    if (!TranslationModels.isReadyFor(lang) ||
+        config.offline && !TranslationModels.offlineReady) {
       showConfirmDialog(
         context: context,
         title: "Models not downloaded".tl,
         content:
-            "AI translation needs the offline recognition models on this device. Download them now?"
+            (config.offline
+                    ? 'Download offline translation and recognition models on this device?'
+                    : "AI translation needs the offline recognition models on this device. Download them now?")
                 .tl,
         confirmText: "Go to download".tl,
         onConfirm: () =>
@@ -203,7 +212,7 @@ abstract mixin class _ComicPageActions {
       );
       return false;
     }
-    if (!LlmTranslator.isConfigured) {
+    if (!config.offline && !LlmTranslator.isConfigured) {
       showConfirmDialog(
         context: context,
         title: "LLM provider not configured".tl,

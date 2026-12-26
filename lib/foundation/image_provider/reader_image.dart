@@ -317,9 +317,7 @@ class ReaderImageProvider
           chapter: chapter,
           legacyCacheKey: legacyTranslationKey,
         ),
-        isEngineReady: ImageTranslationService.isReadyForLang(
-          config.sourceLang,
-        ),
+        isEngineReady: ImageTranslationService.ready(config),
         schedule: () {
           // No synced result exists, but local models are usable: show the
           // original for now and translate it in the background. When it lands
@@ -417,7 +415,7 @@ class ReaderImageProvider
       // (a rotation re-decoded pages that are drawn whole anyway).
       "${enableResize ? '@w$decodeMaxWidth' : ''}"
       "${previewMaxPixels == 0 ? '' : '@px$previewMaxPixels'}"
-      "${translationKey == null ? '' : '@tr:$translated'}"
+      "${translationKey == null ? '' : '@tr:$translationKey:$translated'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
       "${enhancementVariant.isEmpty ? '' : '@ac:$enhancementVariant'}"
       // An unenhanced cache hit bypasses load(), including queue submission.

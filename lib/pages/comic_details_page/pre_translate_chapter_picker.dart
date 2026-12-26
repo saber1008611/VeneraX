@@ -586,8 +586,9 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
     showConfirmDialog(
       context: context,
       title: "Start pre-translation?".tl,
-      content:
-          "About to translate @count chapters. If your configured LLM "
+      content: TranslationConfig.useOffline
+          ? "Translate @count chapters on this device? This can take time and use battery.".tlParams({'count': selected.length})
+          : "About to translate @count chapters. If your configured LLM "
                   "endpoint is paid, this may cost money."
               .tlParams({'count': selected.length}),
       onConfirm: start,

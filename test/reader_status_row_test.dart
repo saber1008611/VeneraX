@@ -50,6 +50,7 @@ void main() {
               ReaderStatusRow(
                 page: const Text('Chapter 3 : 27/99'),
                 clock: true,
+                translation: const ReaderTranslationPill(label: '翻译完成'),
                 upscaler: worker,
               ),
             ],
@@ -61,11 +62,14 @@ void main() {
       final clock = find.textContaining(RegExp(r'^\d\d:\d\d$'));
       final battery = find.text('89%');
       final page = find.text('Chapter 3 : 27/99');
+      expect(find.text('增强中 36%'), findsOneWidget);
+      final translation = find.text('翻译完成');
+      expect(translation, findsOneWidget);
       expect(
-        find.text('增强中 36%'),
-        findsOneWidget,
+        tester.getTopRight(translation).dx,
+        lessThanOrEqualTo(tester.getTopLeft(label).dx),
       );
-      for (final item in [page, label, battery]) {
+      for (final item in [page, translation, label, battery]) {
         expect(
           tester.getCenter(item).dy,
           closeTo(tester.getCenter(clock).dy, 1),

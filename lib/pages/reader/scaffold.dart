@@ -539,7 +539,10 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     final source = ComicSource.find(reader.type.sourceKey);
     if (source == null || source.loadComicPages == null) return false;
     final images = reader.images;
-    if (images != null && images.isNotEmpty && (images[0].contains('file://') || images[0].startsWith(DownloadCbz.prefix))) {
+    if (images != null &&
+        images.isNotEmpty &&
+        (images[0].contains('file://') ||
+            images[0].startsWith(DownloadCbz.prefix))) {
       return false;
     }
     return true;
@@ -621,7 +624,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
       return;
     }
     try {
-      if (context.reader.images![0].contains('file://') || context.reader.images![0].startsWith(DownloadCbz.prefix)) {
+      if (context.reader.images![0].contains('file://') ||
+          context.reader.images![0].startsWith(DownloadCbz.prefix)) {
         showToast(
           message: "Local comic collection is not supported at present".tl,
           context: context,
@@ -828,7 +832,11 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
         comicId: context.reader.cid,
         comicSource: context.reader.type.sourceKey,
         onPressed: toggleAutoPageTurning,
+        onReselect: () {
+          if (_isOpen) openOrClose();
+        },
         onChanged: () {
+          if (_isOpen && context.reader.autoPageTurning) openOrClose();
           context.reader._syncAutoTurn(restartCountdown: true);
           context.reader.update();
           update();
@@ -1131,7 +1139,66 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     return _ReaderStatusPill(child: Text(text, maxLines: 1));
   }
 
+  Widget _translationProgress() {
+    final reader = context.reader;
+    final service = ImageTranslationService.instance;
+    if (!ImageTranslationService.isEnabledForComic(
+      reader.cid,
+      reader.type.sourceKey,
+    )) {
+      return const SizedBox.shrink();
+    }
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        reader._pageNotifier,
+        service.progressRevision,
+      ]),
+      builder: (context, _) {
+        if (reader.showOriginalPages) return const SizedBox.shrink();
+        final targets = _currentTranslationTargets();
+        if (targets == null) {
+          return ReaderTranslationPill(label: 'Translation not ready'.tl);
+        }
+        final statuses = [
+          for (final k in targets.cacheKeys) service.statusOf(k, targets.mode),
+        ];
+        if (statuses.contains(PageTranslationStatus.failed)) {
+          return ReaderTranslationPill(
+            label: 'Translation failed'.tl,
+            failed: true,
+          );
+        }
+        if (statuses.contains(PageTranslationStatus.translating)) {
+          final active = targets.cacheKeys
+              .map((k) => service.progressOf(k, targets.mode))
+              .nonNulls
+              .firstOrNull;
+          final label = switch (active) {
+            null => 'Translation queued'.tl,
+            (_, 0) => 'Recognizing text'.tl,
+            (final done, final total) when done >= total =>
+              'Rendering translation'.tl,
+            (final done, final total) => 'Translating @done/@total'.tlParams({
+              'done': done,
+              'total': total,
+            }),
+          };
+          return ReaderTranslationPill(label: label);
+        }
+        if (statuses.contains(PageTranslationStatus.idle)) {
+          return const SizedBox.shrink();
+        }
+        return ReaderTranslationPill(
+          label: statuses.contains(PageTranslationStatus.translated)
+              ? 'Translation complete'.tl
+              : 'No text to translate'.tl,
+        );
+      },
+    );
+  }
+
   Widget buildStatusInfo() => ReaderStatusRow(
+    translation: _translationProgress(),
     page: appdata.settings['showPageNumberInReader'] == true
         ? buildPageInfoText()
         : null,
@@ -1228,7 +1295,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
             // different translation cache generation, but the image providers are
             // keyed on the page identity alone — without dropping them the reader
             // would keep showing the render made with the previous settings.
-            if (key == "imageTranslationSource" ||
+            if (key == TranslationConfig.engineKey ||
+                key == "imageTranslationSource" ||
                 key == "imageTranslationTarget" ||
                 key == "imageTranslationInpaintMode" ||
                 key == "enableImageTranslation" ||
@@ -1536,7 +1604,9 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     }
     var imageKey = context.reader.images![i];
     Uint8List data;
-    if(imageKey.startsWith(DownloadCbz.prefix)){data=await DownloadCbz.read(imageKey);}else if (imageKey.startsWith("file://")) {
+    if (imageKey.startsWith(DownloadCbz.prefix)) {
+      data = await DownloadCbz.read(imageKey);
+    } else if (imageKey.startsWith("file://")) {
       data = await File(imageKey.substring(7)).readAsBytes();
     } else {
       final cache = await CacheManager().findCache(
@@ -1593,9 +1663,11 @@ class ReaderStatusRow extends StatelessWidget {
     required this.page,
     required this.clock,
     required this.upscaler,
+    this.translation,
   });
 
   final Widget? page;
+  final Widget? translation;
   final bool clock;
   final AcnetUpscaler upscaler;
 
@@ -1632,7 +1704,17 @@ class ReaderStatusRow extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 5),
                     child: Align(
                       alignment: Alignment.centerRight,
-                      child: RepaintBoundary(child: _AcnetStatusView(upscaler)),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (translation != null)
+                              RepaintBoundary(child: translation!),
+                            RepaintBoundary(child: _AcnetStatusView(upscaler)),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1664,6 +1746,41 @@ class ReaderStatusRow extends StatelessWidget {
 
 /// A single translucent fill keeps the readout legible on both white and
 /// dark pages without a backdrop pass, duplicated text or blurred shadows.
+class ReaderTranslationPill extends StatelessWidget {
+  const ReaderTranslationPill({
+    super.key,
+    required this.label,
+    this.failed = false,
+  });
+  final String label;
+  final bool failed;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(right: 4),
+    child: _ReaderStatusPill(
+      child: SizedBox(
+        key: const ValueKey('reader-translation-label'),
+        width: App.locale.languageCode == 'zh' ? 94 : 126,
+        height: MediaQuery.textScalerOf(context).scale(12) * 1.25,
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              failed ? Icons.error_outline : Icons.translate_rounded,
+              size: 14,
+              color: failed ? const Color(0xffffadad) : const Color(0xff9ae9ff),
+            ),
+            const SizedBox(width: 5),
+            Flexible(
+              child: FittedBox(fit: BoxFit.scaleDown, child: Text(label)),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 class _ReaderStatusPill extends StatelessWidget {
   const _ReaderStatusPill({required this.child});
 

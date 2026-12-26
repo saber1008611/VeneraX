@@ -16,6 +16,7 @@ class TranslationConfig {
     required this.sourceLang,
     required this.targetLang,
     required this.mode,
+    this.offline = false,
   });
 
   /// 'auto', or a concrete source language ('ja', 'zh', 'en', 'ko').
@@ -25,6 +26,35 @@ class TranslationConfig {
 
   /// Text-removal / render mode.
   final InpaintMode mode;
+  final bool offline;
+  static const engineKey = 'imageTranslationEngine';
+  static bool get useOffline => appdata.settings[engineKey] == 'hy';
+  static bool supportsOffline(String source, String target) =>
+      const {
+        'auto',
+        'ja',
+        'en',
+        'zh',
+        'zh-TW',
+        'ko',
+        'fr',
+        'de',
+        'es',
+        'ru',
+        'vi',
+      }.contains(source) &&
+      const {
+        'ja',
+        'en',
+        'zh',
+        'zh-TW',
+        'ko',
+        'fr',
+        'de',
+        'es',
+        'ru',
+        'vi',
+      }.contains(target);
 
   /// The settings keys backing this config, exposed so callers that mirror
   /// reader settings (the settings page, the sync opt-out list) stay in step.
@@ -45,6 +75,7 @@ class TranslationConfig {
     }
 
     return TranslationConfig(
+      offline: useOffline,
       sourceLang: read(sourceKeyName, 'auto'),
       targetLang: read(targetKeyName, 'zh'),
       mode: InpaintMode.fromSettings(
@@ -57,6 +88,7 @@ class TranslationConfig {
   /// settings page).
   static TranslationConfig get global {
     return TranslationConfig(
+      offline: useOffline,
       sourceLang: appdata.settings[sourceKeyName] as String? ?? 'auto',
       targetLang: appdata.settings[targetKeyName] as String? ?? 'zh',
       mode: InpaintMode.fromSettings(appdata.settings[inpaintKeyName]),
@@ -71,6 +103,7 @@ class TranslationConfig {
     }
 
     return TranslationConfig(
+      offline: useOffline,
       sourceLang: read(sourceKeyName, 'auto'),
       targetLang: read(targetKeyName, 'zh'),
       mode: InpaintMode.fromSettings(
@@ -86,5 +119,6 @@ class TranslationConfig {
   // Generation 2 stores per-line erase rectangles and uses stricter OCR block
   // grouping. Reusing generation-1 rows would keep their broad erase boxes and
   // could still remove artwork even though the renderer itself was fixed.
-  String get cachePrefix => 'pageTranslation@2@$sourceLang>$targetLang@';
+  String get cachePrefix =>
+      'pageTranslation@${offline ? 3 : 2}@$sourceLang>$targetLang@';
 }

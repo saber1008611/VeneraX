@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -245,21 +246,9 @@ abstract class LlmPromptStore {
 
   /// `$target` is substituted with the target language's own name.
   static const builtIn =
-      '你是资深的二次元漫画本地化译者，热爱 ACGN 文化。将用户提供的 JSON 对象中 lines '
-      '数组里每个元素的 text 字段翻译成\$target。要求：像真人说话一样自然口语化，'
-      '贴合二次元漫画的语气和氛围，避免生硬的机翻腔；'
-      '在符合角色人设和场景的前提下，可以适度使用当下流行的二次元/网络用语，'
-      '但不要硬凑或滥用，宁可平实也不要出戏；'
-      '语气词、拟声词按含义和情绪意译；OCR 造成的少量错字请按上下文推断原意。\n'
-      '同一部漫画跨页阅读，人名、地名、招式名等专有名词的译法必须前后一致：'
-      'glossary 字段给出的是已确定的译法（键为原文，值为译文），出现时必须沿用。\n'
-      '同时，请把本次新出现（glossary 中没有）的人名、地名、招式/组织名等专有名词，'
-      '连同你采用的译法，收集到 names 字段返回，供后续页面保持一致。'
-      'names 只收录简短的专有名词（通常不超过 8 个字），'
-      '不要收录整句对白、拟声词、普通词组、数字或网址。\n'
-      '只输出一个 JSON 对象，格式为 '
-      '{"lines":[{"id":0,"text":"译文"}],"names":{"原文":"译文"}}，'
-      'lines 中每个 id 恰好出现一次，不要输出任何其他内容。';
+      '按漫画上下文将 lines 的 text 译成\$target，简洁自然，适合气泡。保留说话人、语气、敬称与否定，不加解释、网络梗或原文没有的信息。'
+      '根据上下文纠正明显 OCR 错误。严格沿用 glossary，新增专名写入 names。'
+      '只返回 {"lines":[{"id":0,"text":"译文"}],"names":{}}，逐项保留 id，不漏译、不合并。';
 
   /// The user's text, or '' when the built-in one is in use.
   static String get custom =>
@@ -324,11 +313,22 @@ abstract class LlmTranslator {
   /// removes a concurrency slot, and once every slot is held by a stalled request
   /// no further page can start. Background pre-translation, which commits page
   /// counts in strict order, then freezes at zero visible progress (#176).
-  static const requestTimeout = Duration(minutes: 3);
+  static const requestTimeout = Duration(seconds: 90);
+  static final _translationClient = AppDio.withInterceptors(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 15),
+      receiveTimeout: requestTimeout,
+      sendTimeout: const Duration(seconds: 25),
+      validateStatus: (s) => s != null && s < 500,
+      followRedirects: false,
+    ),
+    [],
+    requestTimeout,
+  );
 
   /// Wall-clock ceiling for one [translateBatch] call including all its retries.
   /// Bounds the total time a single call can occupy a concurrency slot.
-  static const totalRetryBudget = Duration(minutes: 6);
+  static const totalRetryBudget = Duration(minutes: 2);
 
   /// Attempts allowed when the endpoint answered but its reply could not be
   /// used (no JSON of the requested shape, or an empty message). Much smaller
@@ -480,6 +480,7 @@ abstract class LlmTranslator {
     String targetLang, {
     Map<String, String> glossary = const {},
     String sourceLang = 'auto',
+    void Function(int, int)? progress,
   }) async {
     if (texts.isEmpty) {
       return const LlmTranslationResult([], {});
@@ -502,31 +503,28 @@ abstract class LlmTranslator {
     if (activeIsPublicFree) {
       return _translateBatchPublic(texts, targetLang);
     }
+    final endpoint = _endpoint;
+    final model = _model;
+    final apiKey = _apiKey;
+    final joined = texts.join('\n');
+    final relevant = LlmPromptStore.isCustom
+        ? glossary
+        : Map.fromEntries(
+            glossary.entries.where((term) => joined.contains(term.key)),
+          );
     var target = TranslationTargets.promptName(targetLang);
     var systemPrompt = LlmPromptStore.resolve(target);
     var payload = jsonEncode({
-      if (glossary.isNotEmpty) 'glossary': glossary,
+      if (sourceLang != 'auto') 'source': sourceLang,
+      if (relevant.isNotEmpty) 'glossary': relevant,
       'lines': [
         for (var i = 0; i < texts.length; i++) {'id': i, 'text': texts[i]},
       ],
     });
 
-    var dio = AppDio(
-      BaseOptions(
-        connectTimeout: const Duration(seconds: 20),
-        receiveTimeout: requestTimeout,
-        headers: {
-          'Content-Type': 'application/json',
-          if (_apiKey.isNotEmpty) 'Authorization': 'Bearer $_apiKey',
-        },
-        validateStatus: (status) => status != null && status < 500,
-      ),
-      // Hard transport-level bound. Without it a stalled endpoint holds the
-      // request open forever; because the request is made while holding a slot
-      // of [_gate], two such requests starve every later page and background
-      // pre-translation stops reporting progress entirely (#176).
-      requestTimeout,
-    );
+    // One connection pool. Authorization belongs to this request, never
+    // to a mutable shared client or an endpoint read again after a wait.
+    final dio = _translationClient;
     var bucket = LlmProviderStore.active?.id ?? 'default';
     // Backstop for a leaked slot, NOT a congestion limit. Queueing behind other
     // pages is normal and must be allowed to wait: with the limit backed off to
@@ -536,7 +534,7 @@ abstract class LlmTranslator {
     // freezing every page behind it forever.
     await _gate.acquire(bucket, maxWait: _slotWaitBackstop);
     try {
-      const maxAttempts = 6;
+      const maxAttempts = 3;
       // Retries share one wall-clock budget. Per-attempt bounds alone are not
       // enough: 6 attempts each allowed [requestTimeout] would let a dead
       // endpoint hold a concurrency slot for the better part of an hour, which
@@ -553,46 +551,75 @@ abstract class LlmTranslator {
         Duration? retryAfter;
         var contentFailure = false;
         try {
-          var response = await dio.post<ResponseBody>(
-            _endpoint,
-            options: Options(responseType: ResponseType.stream),
-            data: {
-              'model': _model,
-              // No sampling params: some endpoints only accept their model's
-              // fixed values (e.g. "only 1 is allowed") and reject the request
-              // outright; the server-side default works everywhere.
-              'stream': true,
-              'messages': [
-                {'role': 'system', 'content': systemPrompt},
-                {'role': 'user', 'content': payload},
-              ],
-            },
+          final remaining = giveUpAt.difference(DateTime.now());
+          if (remaining <= Duration.zero) break;
+          final cancel = CancelToken();
+          final deadline = Timer(
+            remaining,
+            () => cancel.cancel('Translation timed out'),
           );
-          var status = response.statusCode ?? 0;
-          var body = response.data!;
-          if (status == 200) {
-            // The endpoint answered and is billing; anything wrong from here on
-            // (including a cut-off body) costs tokens, so it is a content
-            // failure, not a free transport retry.
-            contentFailure = true;
-            var content = await readCompletion(
-              body.stream,
-              isEventStream: (response.headers.value('content-type') ?? '')
-                  .contains('event-stream'),
-              maxContentChars: maxReplyChars(payload.length),
+          try {
+            var response = await dio.post<ResponseBody>(
+              endpoint,
+              cancelToken: cancel,
+              options: Options(
+                responseType: ResponseType.stream,
+                headers: {
+                  'Content-Type': 'application/json',
+                  if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey',
+                },
+              ),
+              data: {
+                'model': model,
+                // No sampling params: some endpoints only accept their model's
+                // fixed values (e.g. "only 1 is allowed") and reject the request
+                // outright; the server-side default works everywhere.
+                'stream': true,
+                'messages': [
+                  {'role': 'system', 'content': systemPrompt},
+                  {'role': 'user', 'content': payload},
+                ],
+              },
             );
-            if (content.isEmpty) {
-              throw Exception('LLM response has no content');
+            var status = response.statusCode ?? 0;
+            var body = response.data!;
+            if (status == 200) {
+              // The endpoint answered and is billing; anything wrong from here on
+              // (including a cut-off body) costs tokens, so it is a content
+              // failure, not a free transport retry.
+              contentFailure = true;
+              var content = await readCompletion(
+                body.stream,
+                isEventStream: (response.headers.value('content-type') ?? '')
+                    .contains('event-stream'),
+                maxContentChars: maxReplyChars(payload.length),
+                onContent: progress == null
+                    ? null
+                    : (text) {
+                        final done = RegExp(
+                          r'"id"\s*:\s*\d+\s*,\s*"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*}',
+                        ).allMatches(text).length;
+                        if (done > 0 && done < texts.length) {
+                          progress(done, texts.length);
+                        }
+                      },
+              );
+              if (content.isEmpty) {
+                throw Exception('LLM response has no content');
+              }
+              final parsed = _parse(content, texts.length);
+              _aimd.onSuccess(bucket);
+              return parsed;
             }
-            _aimd.onSuccess(bucket);
-            return _parse(content, texts.length);
+            var errorBody = await _readSmallBody(body.stream);
+            lastError = Exception(
+              'LLM endpoint returned $status: ${_briefBody(errorBody)}',
+            );
+            cls = classifyStatus(status);
+            retryAfter = parseRetryAfter(response.headers.value('retry-after'));
+          } finally {
+            deadline.cancel();
           }
-          var errorBody = await _readSmallBody(body.stream);
-          lastError = Exception(
-            'LLM endpoint returned $status: ${_briefBody(errorBody)}',
-          );
-          cls = classifyStatus(status);
-          retryAfter = parseRetryAfter(response.headers.value('retry-after'));
         } on DioException catch (e) {
           lastError = e;
           var status = e.response?.statusCode;
@@ -685,12 +712,16 @@ abstract class LlmTranslator {
     required bool isEventStream,
     required int maxContentChars,
     Duration idleTimeout = streamIdleTimeout,
+    void Function(String)? onContent,
   }) async {
     var lines = bytes
-        .timeout(idleTimeout, onTimeout: (sink) {
-          sink.addError(Exception('LLM stream stalled for $idleTimeout'));
-          sink.close();
-        })
+        .timeout(
+          idleTimeout,
+          onTimeout: (sink) {
+            sink.addError(Exception('LLM stream stalled for $idleTimeout'));
+            sink.close();
+          },
+        )
         .cast<List<int>>()
         .transform(utf8.decoder);
     if (!isEventStream) {
@@ -712,8 +743,14 @@ abstract class LlmTranslator {
       return content is String ? content : '';
     }
     var out = StringBuffer();
+    var last = 0;
     await for (var line in lines.transform(const LineSplitter())) {
       if (_appendSseLine(line, out, maxContentChars)) break;
+      if (onContent != null && out.length > last && line.contains('}')) {
+        final content = out.toString();
+        if (content.substring(last).contains('}')) onContent(content);
+        last = out.length;
+      }
     }
     return out.toString();
   }
@@ -796,11 +833,17 @@ abstract class LlmTranslator {
     var results = List.filled(count, '');
     for (var item in lines) {
       if (item is! Map) continue;
-      var id = item['id'];
+      final id = int.tryParse('${item['id']}');
       var text = item['text'];
       if (id is int && id >= 0 && id < count && text is String) {
+        if (results[id].isNotEmpty) {
+          throw const FormatException('Duplicate translated bubble');
+        }
         results[id] = text.trim();
       }
+    }
+    if (results.any((text) => text.isEmpty)) {
+      throw const FormatException('Incomplete translation');
     }
     return LlmTranslationResult(results, names);
   }

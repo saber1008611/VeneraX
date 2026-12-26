@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:isolate';
+import 'package:crypto/crypto.dart';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -17,7 +19,8 @@ import 'package:venera/utils/translations.dart';
 /// chain: mirrors are tried in order, so a blocked host does not make the
 /// component impossible to install.
 class ModelFile {
-  const ModelFile(this.name, this.urls);
+  const ModelFile(this.name, this.urls, [this.digest]);
+  final String? digest;
 
   /// File name inside the component directory.
   final String name;
@@ -161,7 +164,52 @@ abstract class TranslationModels {
     ],
   );
 
-  static const all = [detector, ocrJa, ocrZhV5, ocrZh, ocrEn, ocrKo];
+  static const hy = ModelComponent(
+    id: 'hy_mt2_q4',
+    approxSizeBytes: 1133080736,
+    marker: true,
+    files: [
+      ModelFile('hy.gguf', [
+        '{hf}/AngelSlim/Hy-MT2-1.8B-Q4-GGUF/resolve/13914123a56325fbe71227f9016836c4a9cb2ac6/Hy-MT2-1.8B-Q4.gguf',
+      ], 'd17d2b8d0b1abac7dd8b15dfc3a50998aa4be2735987341c49a5a0b4d3b5b2ee'),
+    ],
+  );
+  static const _v6 =
+      'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6';
+  static const fastOcr = ModelComponent(
+    id: 'ppocr6_small',
+    approxSizeBytes: 31238924,
+    marker: true,
+    files: [
+      ModelFile('det.onnx', [
+        '$_v6/det/PP-OCRv6_det_small.onnx',
+      ], '090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f'),
+      ModelFile('rec.onnx', [
+        '$_v6/rec/PP-OCRv6_rec_small.onnx',
+      ], '6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884'),
+      ModelFile('dict.txt', [
+        'https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@main/ppocr/utils/dict/ppocrv6_dict.txt',
+        'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/ppocrv6_dict.txt',
+      ], 'b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d'),
+    ],
+  );
+  static const all = [
+    detector,
+    ocrJa,
+    ocrZhV5,
+    ocrZh,
+    ocrEn,
+    ocrKo,
+    fastOcr,
+    hy,
+  ];
+  static bool get offlineReady => _offlineReady ??= hy.isInstalled;
+  static bool? _offlineReady;
+  static bool get useV6 =>
+      appdata.settings['imageTranslationOcr'] != 'legacy' &&
+      fastOcr.isInstalled;
+  static bool get mangaFirst =>
+      appdata.settings['imageTranslationOcr'] != 'fast' && ocrJa.isInstalled;
 
   static ModelComponent? find(String id) {
     for (var c in all) {
@@ -183,7 +231,11 @@ abstract class TranslationModels {
   /// the built-in one.
   static ModelComponent get activeDetector {
     var custom = TranslationSources.detector?.component;
-    return custom != null && custom.isInstalled ? custom : detector;
+    return custom != null && custom.isInstalled
+        ? custom
+        : useV6
+        ? fastOcr
+        : detector;
   }
 
   /// Model file paths for the worker isolate, containing only what is
@@ -206,7 +258,15 @@ abstract class TranslationModels {
     if (custom != null) {
       add(custom.engine, custom.component, custom.code, custom.inputHeight);
     }
+    final fast =
+        useV6 && const {'auto', 'ja', 'en', 'zh', 'zh-TW'}.contains(sourceLang);
+    if (fast) add('v6', fastOcr, sourceLang == 'ja' ? 'ja' : 'zh', 48);
     var hasJa = ocrJa.isInstalled;
+    final engines = resolveOcrEngines(
+      sourceLang,
+      installed: {...recModels.keys, if (hasJa) 'ja'},
+      customEngine: custom?.engine,
+    );
     return WorkerModelPaths(
       detector: activeDetector.filePath('det.onnx'),
       jaEncoder: hasJa ? ocrJa.filePath('encoder.onnx') : null,
@@ -216,11 +276,14 @@ abstract class TranslationModels {
       recDicts: recDicts,
       recHeights: recHeights,
       recLanguages: recLanguages,
-      engines: resolveOcrEngines(
-        sourceLang,
-        installed: {...recModels.keys, if (hasJa) 'ja'},
-        customEngine: custom?.engine,
-      ),
+      engines: !fast
+          ? engines
+          : [
+              if (sourceLang == 'ja' && mangaFirst) 'ja',
+              'v6',
+              ...engines.where((e) => e != 'ja' || !mangaFirst),
+            ],
+      preferFast: fast && !mangaFirst,
     );
   }
 
@@ -228,13 +291,19 @@ abstract class TranslationModels {
   /// any one OCR component suffices, so only the detector is required.
   static List<ModelComponent> requiredFor(String sourceLang) {
     var custom = TranslationSources.find(sourceLang);
+    if (custom == null &&
+        !isReadyFor(sourceLang) &&
+        appdata.settings['imageTranslationOcr'] != 'legacy' &&
+        const {'auto', 'ja', 'en', 'zh', 'zh-TW'}.contains(sourceLang)) {
+      return [fastOcr];
+    }
     return [
       activeDetector,
       if (custom != null) custom.component,
-      if (sourceLang == 'ja') ocrJa,
-      if (sourceLang == 'zh-TW') ocrZhV5,
-      if (sourceLang == 'zh') ocrZh.isInstalled ? ocrZh : ocrZhV5,
-      if (sourceLang == 'en') ocrEn,
+      if (!useV6 && sourceLang == 'ja') ocrJa,
+      if (!useV6 && sourceLang == 'zh-TW') ocrZhV5,
+      if (!useV6 && sourceLang == 'zh') ocrZh.isInstalled ? ocrZh : ocrZhV5,
+      if (!useV6 && sourceLang == 'en') ocrEn,
       if (sourceLang == 'ko') ocrKo,
     ];
   }
@@ -245,11 +314,16 @@ abstract class TranslationModels {
   static bool isReadyFor(String sourceLang) {
     // Checked on every reader image-provider construction; cache the file
     // probes and invalidate when the model store changes anything.
-    return _readyCache[sourceLang] ??= _computeReady(sourceLang);
+    return _readyCache['$sourceLang@${appdata.settings['imageTranslationOcr']}'] ??=
+        _computeReady(sourceLang);
   }
 
   static bool _computeReady(String sourceLang) {
     if (!activeDetector.isInstalled) return false;
+    if (useV6 &&
+        const {'auto', 'ja', 'en', 'zh', 'zh-TW'}.contains(sourceLang)) {
+      return true;
+    }
     return switch (sourceLang) {
       'auto' =>
         ocrJa.isInstalled || _builtInRec.values.any((e) => e.$1.isInstalled),
@@ -265,7 +339,10 @@ abstract class TranslationModels {
 
   static final _readyCache = <String, bool>{};
 
-  static void invalidateReadyCache() => _readyCache.clear();
+  static void invalidateReadyCache() {
+    _readyCache.clear();
+    _offlineReady = null;
+  }
 }
 
 /// Ordered recognition engines for [sourceLang], limited to [installed].
@@ -387,6 +464,15 @@ class TranslationModelStore with ChangeNotifier {
     }
   }
 
+  static Future<bool> _valid(File file, String? digest) async {
+    if (digest == null) return true;
+    final path = file.path;
+    return Isolate.run(
+      () async =>
+          (await sha256.bind(File(path).openRead()).first).toString() == digest,
+    );
+  }
+
   /// Downloads [component]. [verify] runs once every file is present; a
   /// rejected model is deleted again and the reason shown as the error.
   Future<void> download(
@@ -418,16 +504,30 @@ class TranslationModelStore with ChangeNotifier {
       // Progress is reported across the whole component, weighted by each
       // file's share of the approximate total.
       var finishedBytes = 0;
+      final refresh = Stopwatch()..start();
       for (var file in component.files) {
         var target = File(component.filePath(file.name));
-        if (target.existsSync() && target.lengthSync() > 0) {
+        if (target.existsSync() &&
+            target.lengthSync() > 0 &&
+            await _valid(target, file.digest)) {
           finishedBytes += target.lengthSync();
           continue;
         }
+        if (target.existsSync()) await target.delete();
         Object? lastError;
         var ok = false;
-        for (var url in file.urls) {
-          url = url.replaceFirst('{hf}', hfEndpoint);
+        for (final url in <String>{
+          for (final link in file.urls) link.replaceFirst('{hf}', hfEndpoint),
+          if (file.digest != null)
+            for (final link in file.urls)
+              if (link.startsWith('{hf}'))
+                link.replaceFirst(
+                  '{hf}',
+                  hfEndpoint == 'https://hf-mirror.com'
+                      ? 'https://huggingface.co'
+                      : 'https://hf-mirror.com',
+                ),
+        }) {
           try {
             await BackgroundKeepAlive.instance.runTransfer(
               '${"Translation model".tl}: ${component.id}',
@@ -444,11 +544,17 @@ class TranslationModelStore with ChangeNotifier {
                   state.progress = estimated <= 0
                       ? 0
                       : (state.receivedBytes / estimated).clamp(0.0, 1.0);
+                  if (refresh.elapsedMilliseconds < 120) return;
+                  refresh.reset();
                   _refreshKeepAlive();
                   notifyListeners();
                 },
               ),
             );
+            if (!await _valid(target, file.digest)) {
+              await target.delete();
+              throw const FormatException('Model checksum mismatch');
+            }
             ok = true;
             break;
           } catch (e) {
@@ -467,6 +573,7 @@ class TranslationModelStore with ChangeNotifier {
         }
         finishedBytes += target.lengthSync();
       }
+      if (cancelToken.isCancelled) return;
       if (verify != null) {
         try {
           await verify();
@@ -538,6 +645,7 @@ class TranslationModelStore with ChangeNotifier {
       if (dir.existsSync()) {
         await dir.deleteIgnoreError(recursive: true);
       }
+      TranslationWorker.instance.release();
       _states.remove(component.id);
       TranslationModels.invalidateReadyCache();
       notifyListeners();

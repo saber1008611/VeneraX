@@ -6,6 +6,7 @@ import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/image_translation/llm_translator.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
+import 'package:venera/foundation/image_translation/translation_engine.dart';
 import 'package:venera/foundation/image_translation/translation_models.dart';
 import 'package:venera/foundation/image_translation/translation_pipeline.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
@@ -124,19 +125,21 @@ class ImageTranslationService with ChangeNotifier {
     return _completed.contains(renderedKey(cacheKey, mode));
   }
 
-  void markTranslated(String cacheKey, InpaintMode mode) =>
-      _completed.add(renderedKey(cacheKey, mode));
+  void markTranslated(String cacheKey, InpaintMode mode) {
+    if (_completed.add(renderedKey(cacheKey, mode))) _progressChanged();
+  }
 
   /// Current per-page translation state, for the reader status badge.
   PageTranslationStatus statusOf(String cacheKey, InpaintMode mode) {
     var renderKey = renderedKey(cacheKey, mode);
     if (_completed.contains(renderKey)) return PageTranslationStatus.translated;
     if (_noContent.contains(cacheKey)) return PageTranslationStatus.noContent;
-    if (_active.any((t) => t.cacheKey == cacheKey)) {
+    if (_progress.containsKey(renderKey) ||
+        _active.any((t) => t.cacheKey == cacheKey && t.config.mode == mode)) {
       return PageTranslationStatus.translating;
     }
     if (_failures.containsKey(renderKey)) return PageTranslationStatus.failed;
-    if (_queue.any((t) => t.cacheKey == cacheKey)) {
+    if (_queue.any((t) => t.cacheKey == cacheKey && t.config.mode == mode)) {
       return PageTranslationStatus.translating;
     }
     return PageTranslationStatus.idle;
@@ -181,18 +184,19 @@ class ImageTranslationService with ChangeNotifier {
   /// [sourceLang]. The source language is per-comic, so readiness is too: a
   /// comic set to Korean needs the Korean model even if another comic reads fine
   /// with Japanese.
-  static bool isReadyForLang(String sourceLang) {
-    if (!TranslationModels.isReadyFor(sourceLang)) {
-      return false;
-    }
-    return LlmTranslator.isConfigured;
-  }
+  static bool ready(TranslationConfig config) =>
+      TranslationModels.isReadyFor(config.sourceLang) &&
+      TranslationEngine.ready(config);
 
-  /// Whether translation can run for one comic, using that comic's own source
-  /// language.
-  static bool isReadyForComic(String cid, String? sourceKey) {
-    return isReadyForLang(TranslationConfig.of(cid, sourceKey).sourceLang);
-  }
+  static bool isReadyForComic(String cid, String? sourceKey) =>
+      ready(TranslationConfig.of(cid, sourceKey));
+
+  // Update the small status view independently of the artwork.
+  final progressRevision = ValueNotifier(0);
+  final _progress = <String, (int, int)>{};
+  (int, int)? progressOf(String key, InpaintMode mode) =>
+      _progress[renderedKey(key, mode)];
+  void _progressChanged() => scheduleMicrotask(() => progressRevision.value++);
 
   /// The implicitData keys holding per-comic translation preferences: the
   /// per-comic enable switch, the learned language locks, the glossary and the
@@ -520,7 +524,7 @@ class ImageTranslationService with ChangeNotifier {
     var renderKey = renderedKey(cacheKey, mode);
     var cached = await CacheManager().findCache(renderKey);
     if (cached != null) {
-      _completed.add(renderKey);
+      markTranslated(cacheKey, mode);
       return await cached.readAsBytes();
     }
     var regions = _storedRegions(cacheKey, legacyCacheKey);
@@ -530,13 +534,13 @@ class ImageTranslationService with ChangeNotifier {
     }
     if (regions.isEmpty) {
       // Stored "no translatable text" result; nothing to render.
-      _noContent.add(cacheKey);
+      if (_noContent.add(cacheKey)) _progressChanged();
       return null;
     }
     var pipeline = _pipeline ??= PageTranslationPipeline();
     var rendered = await pipeline.renderPage(imageBytes, regions, mode: mode);
     await CacheManager().writeCache(renderKey, rendered, _imageCacheDuration);
-    _completed.add(renderKey);
+    markTranslated(cacheKey, mode);
     return rendered;
   }
 
@@ -557,19 +561,25 @@ class ImageTranslationService with ChangeNotifier {
     String? legacyCacheKey,
     bool Function()? shouldCancel,
   }) async {
-    var outcome = await _translateToCache(
-      cacheKey,
-      comicKey,
-      imageBytes,
-      config,
-      chapter: chapter,
-      legacyCacheKey: legacyCacheKey,
-      shouldCancel: shouldCancel,
-    );
+    final _TranslateOutcome outcome;
+    try {
+      outcome = await _translateToCache(
+        cacheKey,
+        comicKey,
+        imageBytes,
+        config,
+        chapter: chapter,
+        legacyCacheKey: legacyCacheKey,
+        shouldCancel: shouldCancel,
+      );
+    } finally {
+      _progress.remove(renderedKey(cacheKey, config.mode));
+      _progressChanged();
+    }
     if (outcome == _TranslateOutcome.noContent) {
       return false;
     }
-    _completed.add(renderedKey(cacheKey, config.mode));
+    markTranslated(cacheKey, config.mode);
     return true;
   }
 
@@ -598,10 +608,18 @@ class ImageTranslationService with ChangeNotifier {
     // another device via WebDAV) skips OCR and the paid LLM request entirely.
     var regions = _storedRegions(cacheKey, legacyCacheKey);
     if (regions == null) {
+      void updateProgress(int done, int total) {
+        if (_progress[renderKey] == (done, total)) return;
+        _progress[renderKey] = (done, total);
+        _progressChanged();
+      }
+
+      updateProgress(0, 0);
       var analysis = await pipeline.analyzePage(
         imageBytes,
         sourceLang: _effectiveSourceFor(comicKey, config),
-        targetLang: config.targetLang,
+        config: config,
+        onProgress: updateProgress,
         glossary: _glossaryFor(comicKey),
       );
       _updateLanguageLock(comicKey, analysis.languageVotes, config);
@@ -618,6 +636,8 @@ class ImageTranslationService with ChangeNotifier {
       _noContent.add(cacheKey);
       return _TranslateOutcome.noContent;
     }
+    _progress[renderKey] = (1, 1);
+    _progressChanged();
     var rendered = await pipeline.renderPage(
       imageBytes,
       regions,
@@ -654,6 +674,13 @@ class ImageTranslationService with ChangeNotifier {
   }) async {
     var success = List.filled(pages.length, false);
     if (pages.isEmpty) return success;
+    if (pages.any(
+      (p) =>
+          p.cacheKey.startsWith('pageTranslation@') &&
+          !p.cacheKey.startsWith(config.cachePrefix),
+    )) {
+      throw const PipelineCanceled();
+    }
     TranslationStore().recordExistingChapter(chapter);
     var pipeline = _pipeline ??= PageTranslationPipeline();
     var sourceLang = _effectiveSourceFor(comicKey, config);
@@ -759,9 +786,9 @@ class ImageTranslationService with ChangeNotifier {
       onStage?.call(TranslationStage.translating, completedPages());
       await waitForResume();
       try {
-        var result = await LlmTranslator.translateBatch(
+        var result = await TranslationEngine.translate(
           texts,
-          config.targetLang,
+          config,
           glossary: _glossaryFor(comicKey),
           sourceLang: _effectiveSourceFor(comicKey, config),
         );
@@ -820,7 +847,7 @@ class ImageTranslationService with ChangeNotifier {
           rendered,
           _imageCacheDuration,
         );
-        _completed.add(renderKey);
+        markTranslated(p.cacheKey, config.mode);
         success[i] = true;
       } catch (e, s) {
         Log.warning('Image Translation', 'Batch render failed: $e\n$s');
@@ -865,7 +892,9 @@ class ImageTranslationService with ChangeNotifier {
       }
       _failures.remove(renderKey);
     }
-    var existing = _queue.where((t) => t.cacheKey == cacheKey).firstOrNull;
+    var existing = _queue
+        .where((t) => t.cacheKey == cacheKey && t.config.mode == config.mode)
+        .firstOrNull;
     if (existing != null) {
       existing.listeners.add(onTranslated);
       return;
@@ -891,6 +920,7 @@ class ImageTranslationService with ChangeNotifier {
       )..listeners.add(onTranslated),
     );
     _releaseTimer?.cancel();
+    _progressChanged();
     _pump();
   }
 
@@ -899,6 +929,7 @@ class ImageTranslationService with ChangeNotifier {
       var next = _queue.where((t) => !_active.contains(t)).firstOrNull;
       if (next == null) break;
       _active.add(next);
+      _progressChanged();
       unawaited(_process(next));
     }
   }
@@ -938,6 +969,8 @@ class ImageTranslationService with ChangeNotifier {
     } finally {
       _queue.remove(task);
       _active.remove(task);
+      _progress.remove(renderKey);
+      _progressChanged();
       if (_queue.isEmpty && _active.isEmpty) {
         _scheduleRelease();
       } else {
@@ -1244,6 +1277,7 @@ class ImageTranslationService with ChangeNotifier {
   /// Drops queued-but-not-started work (e.g. when leaving the reader).
   void clearQueue() {
     _queue.removeWhere((task) => !_active.contains(task));
+    _progressChanged();
     if (_queue.isEmpty && _active.isEmpty) {
       _scheduleRelease();
     }

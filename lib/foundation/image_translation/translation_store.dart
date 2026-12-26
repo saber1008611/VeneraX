@@ -180,7 +180,7 @@ class TranslationStore with ChangeNotifier {
       var to = match.group(2)!;
       if (language == from) return key;
       var pair = _currentPrefix.length + from.length + 1 + to.length + 1;
-      return '$_currentPrefix$language>$to@${key.substring(pair)}';
+      return '${key.substring(0, _currentPrefix.length)}$language>$to@${key.substring(pair)}';
     }
 
     try {
@@ -451,7 +451,7 @@ class TranslationStore with ChangeNotifier {
       "cache_key like '$_keyPrefix%' and $_generation glob '*[^0-9]*'";
 
   static final _currentKeyPattern = RegExp(
-    r'^pageTranslation@2@([^@>]+)>([^@]+)@([^@]+)@([^@]+)@([^@]+)@',
+    r'^pageTranslation@[23]@([^@>]+)>([^@]+)@([^@]+)@([^@]+)@([^@]+)@',
   );
 
   static const Map<String, String> _expectedColumns = {

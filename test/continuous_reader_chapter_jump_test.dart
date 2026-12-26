@@ -321,6 +321,63 @@ void main() {
   ) async {
     // Keep the native history worker in one widget-test clock.
     await checkFirstHoldAfterFling(tester);
+    {
+      final pending = Completer<void>();
+      appdata.settings['autoPageTurningMode'] = 'page';
+      final history = await openReader(
+        tester,
+        'continuousTopToBottom',
+        pending,
+        [],
+      );
+      try {
+        final dynamic reader = tester.state(find.byType(Reader));
+        final dynamic scaffold = tester.state(
+          find.byWidgetPredicate(
+            (w) => w.runtimeType.toString() == '_ReaderScaffold',
+          ),
+        );
+        final position = tester
+            .widget<CustomScrollView>(
+              find.byWidgetPredicate(
+                (w) =>
+                    w is CustomScrollView &&
+                    w.controller is ReaderScrollController,
+              ),
+            )
+            .controller!
+            .position;
+        final start = position.pixels;
+        scaffold.openOrClose();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.longPress(find.byIcon(Icons.timer_outlined));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.runAsync(() async {
+          await tester.tap(find.text('Scroll'));
+          await tester.pump();
+          await appdata.saveData(false);
+        });
+        for (int i = 0; i < 80; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expect(reader.autoScrollRunning, isTrue);
+        expect(position.pixels, greaterThan(start + 10));
+        scaffold.openOrClose();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        final paused = position.pixels;
+        await tester.tap(find.byIcon(Icons.timer));
+        await tester.pump(const Duration(seconds: 1));
+        expect(reader.autoScrollRunning, isFalse);
+        expect(position.pixels, closeTo(paused, 1));
+      } finally {
+        appdata.settings['autoPageTurningMode'] = 'page';
+        pending.complete();
+        await closeReader(tester, history);
+      }
+    }
     for (final mode in [
       'continuousLeftToRight',
       'continuousRightToLeft',

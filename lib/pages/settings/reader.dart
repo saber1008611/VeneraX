@@ -225,17 +225,17 @@ class _ReaderSettingsState extends State<ReaderSettings> {
             children: [
               section(
                 "What it does".tl,
-                "Reads the text in comic pages and overlays a translation right on the image, keeping the original artwork. Text is found and recognized on your device; the recognized lines are then sent to an AI model to translate."
+                "Recognition reads speech bubbles. Offline translation generates dialogue on this device without sending text or images to an API."
                     .tl,
               ),
               section(
                 "One-time setup".tl,
-                "1. Open LLM providers and add one. Pick \"Google Translate\" to use its free endpoint with nothing to fill in, or \"AI model\" to enter the API URL, API Key and Model of any OpenAI-compatible service. Add several and switch between them anytime.\n2. Tap Test translation to confirm it replies.\n3. Open Translation models and download the models for your source language (needed for on-device text recognition)."
+                "Select On-device translation. Download Hy-MT2 and PP-OCRv6 Small in Translation models, or reuse installed recognition models. For online translation, select API and configure a provider."
                     .tl,
               ),
               section(
                 "How to use".tl,
-                "Translation is turned on per comic, not globally, because it uses your API tokens. Open a comic, turn on \"Translate pages while reading\", and pages translate as you read. To translate ahead of time, use Pre-translate from the comic's menu."
+                "Enable Translate pages while reading for each comic in reader settings. You can also pre-translate chapters from comic details."
                     .tl,
               ),
               section(
@@ -269,8 +269,37 @@ class _ReaderSettingsState extends State<ReaderSettings> {
   /// confirm the endpoint/key/model actually work — and return usable output —
   /// without opening a comic to find out. Shows the returned translation on
   /// success, or the error on failure.
+  Future<void> _openModels() async {
+    await context.to(
+      () => TranslationModelsPage(sourceLang: _effectiveSourceLang()),
+    );
+    if (!mounted) return;
+    _translationChanged();
+  }
+
+  void _translationChanged() {
+    TranslationModels.invalidateReadyCache();
+    ImageTranslationService.instance.clearQueue();
+    if (!TranslationConfig.useOffline) unawaited(TranslationEngine.release());
+    setState(() {});
+    widget.onChanged?.call(TranslationConfig.engineKey);
+  }
+
   void _testTranslation() async {
-    if (!LlmTranslator.isConfigured) {
+    final config = _effectiveTranslationConfig();
+    if (config.offline &&
+        !TranslationConfig.supportsOffline(
+          config.sourceLang,
+          config.targetLang,
+        )) {
+      context.showMessage(message: 'Offline language pair unavailable'.tl);
+      return;
+    }
+    if (config.offline && !TranslationModels.offlineReady) {
+      await _openModels();
+      return;
+    }
+    if (!config.offline && !LlmTranslator.isConfigured) {
       context.showMessage(message: "Add a translation service first".tl);
       return;
     }
@@ -281,11 +310,18 @@ class _ReaderSettingsState extends State<ReaderSettings> {
     );
     String? result;
     String? error;
+    final fromEnglish =
+        config.targetLang != 'en' &&
+        (config.targetLang == 'ja' || config.sourceLang == 'en');
+    final sample = fromEnglish
+        ? const ['Where are you going?', 'Wait for me!']
+        : const ['こんにちは。', '明日も学校に行くの？'];
     try {
-      var res = await LlmTranslator.translateBatch(const [
-        'こんにちは',
-        'ありがとう',
-      ], _effectiveTargetLang());
+      var res = await TranslationEngine.translate(
+        sample,
+        config,
+        sourceLang: fromEnglish ? 'en' : 'ja',
+      );
       result = res.texts.where((t) => t.isNotEmpty).join(' / ');
       if (result.isEmpty) {
         error = "The model returned an empty response".tl;
@@ -304,7 +340,10 @@ class _ReaderSettingsState extends State<ReaderSettings> {
             : "Translation failed".tl,
         content: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Text(error ?? "こんにちは / ありがとう →\n$result", style: ts.s14),
+          child: Text(
+            error ?? "${sample.join(' / ')} →\n$result",
+            style: ts.s14,
+          ),
         ),
         actions: [
           FilledButton(onPressed: () => context.pop(), child: Text("OK".tl)),
@@ -340,7 +379,10 @@ class _ReaderSettingsState extends State<ReaderSettings> {
     return Column(
       children: [
         Appbar(
-          title: Text('Reading settings'.tl, style: const TextStyle(fontWeight: FontWeight.w600)),
+          title: Text(
+            'Reading settings'.tl,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
           backgroundColor: Colors.transparent,
           leading: panel != null
               ? IconButton(
@@ -901,17 +943,21 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   useDeviceSettings: useDeviceSpecificSettings,
                 ),
               _SliderSetting(
-                  title: "Touch scroll speed".tl,
-                  description: "Touch drag and glide across the app. 1× follows your finger.".tl,
-                  settingsIndex: "readerTouchSpeed",
-                  interval: 0.1,
-                  min: 0.5,
-                  max: 3,
-                  onChanged: () => widget.onChanged?.call("readerTouchSpeed"),
-                  comicId: isEnabledSpecificSettings ? widget.comicId : null,
-                  comicSource: isEnabledSpecificSettings ? widget.comicSource : null,
-                  useDeviceSettings: useDeviceSpecificSettings,
-                ),
+                title: "Touch scroll speed".tl,
+                description:
+                    "Touch drag and glide across the app. 1× follows your finger."
+                        .tl,
+                settingsIndex: "readerTouchSpeed",
+                interval: 0.1,
+                min: 0.5,
+                max: 3,
+                onChanged: () => widget.onChanged?.call("readerTouchSpeed"),
+                comicId: isEnabledSpecificSettings ? widget.comicId : null,
+                comicSource: isEnabledSpecificSettings
+                    ? widget.comicSource
+                    : null,
+                useDeviceSettings: useDeviceSpecificSettings,
+              ),
               if ((_effectiveSetting('readerMode') as String?)?.startsWith(
                     'continuous',
                   ) ??
@@ -1446,6 +1492,38 @@ class _ReaderSettingsState extends State<ReaderSettings> {
             icon: Icons.translate,
             common: true,
             children: [
+              SelectSetting(
+                title: 'Translation engine'.tl,
+                settingKey: TranslationConfig.engineKey,
+                optionTranslation: {
+                  'hy': 'On-device · Hy-MT2'.tl,
+                  'api': 'Online · API'.tl,
+                },
+                onChanged: _translationChanged,
+              ),
+              if (TranslationConfig.useOffline)
+                ListTile(
+                  leading: const Icon(Icons.offline_bolt_outlined),
+                  title: Text(
+                    (!TranslationConfig.supportsOffline(
+                              _effectiveSourceLang(),
+                              _effectiveTargetLang(),
+                            )
+                            ? 'Offline language pair unavailable'
+                            : ImageTranslationService.ready(
+                                _effectiveTranslationConfig(),
+                              )
+                            ? 'Offline ready · no API required'
+                            : 'Download offline models')
+                        .tl,
+                  ),
+                  subtitle: Text(
+                    'Hy-MT2 translates dialogue. OCR models only recognize text. No online fallback.'
+                        .tl,
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _openModels,
+                ),
               // Translation is per-comic on purpose (it spends tokens): the
               // switch only appears when a specific comic is in context (opened
               // from the reader / detail page), and toggles that comic alone.
@@ -1532,18 +1610,21 @@ class _ReaderSettingsState extends State<ReaderSettings> {
             icon: Icons.cloud_outlined,
             common: true,
             children: [
-              _CallbackSetting(
-                title: "LLM providers".tl,
-                subtitle: _activeProviderSubtitle(),
-                actionTitle: "Manage".tl,
-                callback: () async {
-                  await context.to(() => const LlmProvidersPage());
-                  if (mounted) setState(() {});
-                },
-              ),
+              if (!TranslationConfig.useOffline)
+                _CallbackSetting(
+                  title: "LLM providers".tl,
+                  subtitle: _activeProviderSubtitle(),
+                  actionTitle: "Manage".tl,
+                  callback: () async {
+                    await context.to(() => const LlmProvidersPage());
+                    if (mounted) setState(() {});
+                  },
+                ),
               _CallbackSetting(
                 title: "Test translation".tl,
-                subtitle: "Check the endpoint with a sample line".tl,
+                subtitle: TranslationConfig.useOffline
+                    ? "Run a sample on this device".tl
+                    : "Check the endpoint with a sample line".tl,
                 actionTitle: "Test".tl,
                 callback: _testTranslation,
               ),
@@ -1570,24 +1651,43 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               ),
               _CallbackSetting(
                 title: "Translation models".tl,
-                subtitle: TranslationModels.isReadyFor(_effectiveSourceLang())
+                subtitle:
+                    TranslationModels.isReadyFor(_effectiveSourceLang()) &&
+                        (!TranslationConfig.useOffline ||
+                            TranslationModels.offlineReady)
                     ? "Models ready".tl
                     : "Models not downloaded".tl,
                 actionTitle: "Manage".tl,
-                callback: () => context.to(
-                  () =>
-                      TranslationModelsPage(sourceLang: _effectiveSourceLang()),
-                ),
+                callback: _openModels,
               ),
-              _CallbackSetting(
-                title: "Translation prompt".tl,
-                subtitle: LlmPromptStore.isCustom ? "Custom".tl : "Built-in".tl,
-                actionTitle: "Edit".tl,
-                callback: () async {
-                  await context.to(() => const TranslationPromptPage());
-                  if (mounted) setState(() {});
+              SelectSetting(
+                title: 'Text recognition mode'.tl,
+                settingKey: 'imageTranslationOcr',
+                optionTranslation: {
+                  'balanced': 'Balanced · vertical manga OCR'.tl,
+                  'fast': 'Fast · PP-OCRv6 Small'.tl,
+                  'legacy': 'Original recognition models'.tl,
+                },
+                onChanged: () {
+                  _translationChanged();
+                  if (appdata.settings['imageTranslationOcr'] == 'fast' &&
+                      !TranslationModels.fastOcr.isInstalled) {
+                    unawaited(_openModels());
+                  }
                 },
               ),
+              if (!TranslationConfig.useOffline)
+                _CallbackSetting(
+                  title: "Translation prompt".tl,
+                  subtitle: LlmPromptStore.isCustom
+                      ? "Custom".tl
+                      : "Built-in".tl,
+                  actionTitle: "Edit".tl,
+                  callback: () async {
+                    await context.to(() => const TranslationPromptPage());
+                    if (mounted) setState(() {});
+                  },
+                ),
             ],
           ),
           _SettingsSection(
@@ -1645,16 +1745,17 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                   _markTranslationCustom("imageTranslationImageConcurrency");
                 },
               ),
-              _SliderSetting(
-                title: "Translation request concurrency".tl,
-                settingsIndex: "imageTranslationLlmConcurrency",
-                interval: 1,
-                min: 1,
-                max: App.isDesktop ? 4 : 3,
-                onChanged: () {
-                  _markTranslationCustom("imageTranslationLlmConcurrency");
-                },
-              ),
+              if (!TranslationConfig.useOffline)
+                _SliderSetting(
+                  title: "Translation request concurrency".tl,
+                  settingsIndex: "imageTranslationLlmConcurrency",
+                  interval: 1,
+                  min: 1,
+                  max: App.isDesktop ? 4 : 3,
+                  onChanged: () {
+                    _markTranslationCustom("imageTranslationLlmConcurrency");
+                  },
+                ),
             ],
           ),
           _SettingsSection(
@@ -1679,9 +1780,11 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                 callback: () => showConfirmDialog(
                   context: App.rootContext,
                   title: "Clear translation results".tl,
-                  content:
-                      "Deletes every stored page translation and rendered image. Translating them again will spend API tokens. Devices syncing translations over WebDAV delete them too."
-                          .tl,
+                  content: TranslationConfig.useOffline
+                      ? "Delete all translations, including those synced via WebDAV? Re-translating on this device takes time."
+                            .tl
+                      : "Deletes every stored page translation and rendered image. Translating them again will spend API tokens. Devices syncing translations over WebDAV delete them too."
+                            .tl,
                   btnColor: context.colorScheme.error,
                   onConfirm: () async {
                     var removed = await ImageTranslationService.instance

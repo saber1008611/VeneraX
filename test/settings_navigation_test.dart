@@ -154,6 +154,35 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('local translation is selectable without an API provider', (
+    tester,
+  ) async {
+    final old = appdata.settings['imageTranslationEngine'];
+    addTearDown(() => appdata.settings['imageTranslationEngine'] = old);
+    appdata.settings['imageTranslationEngine'] = 'api';
+    await open(tester, 900);
+    await tester.tap(find.byKey(const ValueKey('settings-category-8')));
+    await tester.pumpAndSettle();
+    // Open in a real async zone so the menu result can persist to disk.
+    final selector = find.text('Online · API');
+    await tester.ensureVisible(selector);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(selector));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('On-device · Hy-MT2'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => appdata.saveData(false).timeout(const Duration(seconds: 5)));
+    await tester.pumpAndSettle();
+    expect(appdata.settings['imageTranslationEngine'], 'hy');
+    expect(find.text('LLM providers'), findsNothing);
+    await openSection(tester, 'Download offline models');
+    expect(find.text('Hy-MT2 · 1.8B Q4'), findsOneWidget);
+    expect(find.text('PP-OCRv6 Small · Japanese / English'), findsOneWidget);
+    // Let the previous engine's idle release timer expire.
+    await tester.pump(const Duration(minutes: 2));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('nested model pages share the settings pane and header surface', (
     tester,
   ) async {

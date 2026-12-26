@@ -330,6 +330,11 @@ class _ReaderState extends State<Reader>
         _openingImage ?? (images == null ? page : pageImageRange.$1 + 1);
     _openingImage = image;
     mode = _preferredMode;
+    // Adaptive layout can change a scrolling strip into a paged gallery.
+    // The previous scroll activity is disposed with the strip.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && autoPageTurning) _syncAutoTurn(restartCountdown: true);
+    });
     _layout = null;
     initImagesPerPage(image);
     // Remount once, including seamless reading, at the same source image.
