@@ -6,7 +6,6 @@ import 'dart:typed_data';
 import 'remote_storage/remote_read_scheduler.dart';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:dio/io.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/cover_store.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
@@ -21,7 +20,7 @@ import 'package:venera/foundation/image_provider/avif_fallback.dart';
 import 'package:venera/foundation/log.dart';
 
 import 'app_dio.dart';
-import 'app_dio_io.dart' show createIOHttpClient;
+import 'app_dio_io.dart' show sharedIOImageAdapter;
 import 'image_load_queue.dart';
 import 'proxy.dart' show getProxy;
 
@@ -504,10 +503,10 @@ abstract class ImageDownloader {
           final headers = Map<String, dynamic>.from(
             configs['headers'] as Map,
           );
-          // 喵诺斯漫画源的章节图片：由源显式标记 http_client: dart:io 时切换
-          // 传输层。不绑定具体 CDN 域名，源更换图片域名后仍能避开 rhttp。
-          final useDartIo = sourceKey == 'mynos' &&
-              headers.remove('http_client') == 'dart:io';
+          // A source can opt in to dart:io per image with
+          // `http_client: dart:io`. The marker is consumed here and never
+          // forwarded. Other sources keep the existing rhttp path.
+          final useDartIo = headers.remove('http_client') == 'dart:io';
           var dio = AppDio(
             BaseOptions(
               headers: headers,
@@ -518,9 +517,7 @@ abstract class ImageDownloader {
           );
           if (useDartIo) {
             final proxy = await getProxy();
-            dio.httpClientAdapter = IOHttpClientAdapter(
-              createHttpClient: () => createIOHttpClient(proxy: proxy),
-            );
+            dio.httpClientAdapter = sharedIOImageAdapter(proxy: proxy);
           }
 
           var req = await requestImageWithHeaderTimeout(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -73,10 +74,112 @@ HttpClientAdapter createIOAdapter({bool enableProxy = true}) =>
 HttpClient createIOHttpClient({String? proxy}) {
   final client = HttpClient();
   client.findProxy = (uri) => proxy == null ? 'DIRECT' : 'PROXY $proxy';
-  if (appdata.settings['ignoreBadCertificate'] == true) {
+  final ignoreBadCertificate = appdata.settings['ignoreBadCertificate'] == true;
+  if (ignoreBadCertificate) {
     client.badCertificateCallback = (_, __, ___) => true;
   }
+  final overrides =
+      proxy == null && appdata.settings['enableDnsOverrides'] == true
+      ? buildRhttpDnsOverrides(
+          enabled: true,
+          config: appdata.settings['dnsOverrides'],
+        )
+      : const <String, List<String>>{};
+  if (overrides.isNotEmpty) {
+    client.connectionFactory = (uri, proxyHost, proxyPort) =>
+        _connectDioHttp(uri, overrides, ignoreBadCertificate);
+  }
   return client;
+}
+
+final Map<String, int> _dioDnsNext = {};
+
+/// Connects a `dart:io` HttpClient through the same explicit host overrides as
+/// rhttp. DNS poisoning bypasses the OS resolver but does not affect a pinned
+/// IP; SNI and certificate verification still use the original URI hostname.
+Future<ConnectionTask<Socket>> _connectDioHttp(
+  Uri uri,
+  Map<String, List<String>> overrides,
+  bool ignoreBadCertificate,
+) async {
+  final configured = overrides[uri.host];
+  if (configured == null || configured.isEmpty) {
+    final task = await Socket.startConnect(
+      uri.host,
+      uri.port,
+    ).timeout(const Duration(seconds: 6));
+    return _secureDioTask(uri, task, ignoreBadCertificate);
+  }
+
+  final start = _dioDnsNext[uri.host] ?? 0;
+  _dioDnsNext[uri.host] = start + 1;
+  Object? lastError;
+  StackTrace? lastStack;
+  for (var offset = 0; offset < configured.length; offset++) {
+    final address = configured[(start + offset) % configured.length];
+    try {
+      final task = await Socket.startConnect(
+        address,
+        uri.port,
+      ).timeout(const Duration(seconds: 6));
+      return await _secureDioTask(uri, task, ignoreBadCertificate);
+    } catch (e, st) {
+      lastError = e;
+      lastStack = st;
+    }
+  }
+  Error.throwWithStackTrace(
+    lastError ?? SocketException('No address for ${uri.host}'),
+    lastStack ?? StackTrace.current,
+  );
+}
+
+Future<ConnectionTask<Socket>> _secureDioTask(
+  Uri uri,
+  ConnectionTask<Socket> task,
+  bool ignoreBadCertificate,
+) async {
+  if (uri.scheme != 'https') return task;
+  try {
+    final raw = await task.socket.timeout(const Duration(seconds: 6));
+    final socket = await SecureSocket.secure(
+      raw,
+      host: uri.host,
+      onBadCertificate: ignoreBadCertificate ? (_) => true : null,
+    ).timeout(const Duration(seconds: 8));
+    return ConnectionTask.fromSocket(Future.value(socket), task.cancel);
+  } catch (_) {
+    task.cancel();
+    rethrow;
+  }
+}
+
+final Map<String, IOHttpClientAdapter> _sharedIOImageAdapters = {};
+
+/// One connection-pooling `dart:io` adapter for image requests which explicitly
+/// opt in with `http_client: dart:io`.
+///
+/// The old path built an adapter and an HttpClient for every image, paying a
+/// fresh DNS/TCP/TLS setup per page. Keep the pool key tied to the settings
+/// that shape the sockets so switching proxy/DNS never reuses stale routing.
+IOHttpClientAdapter sharedIOImageAdapter({String? proxy}) {
+  final enabled = appdata.settings['enableDnsOverrides'] == true;
+  final key = jsonEncode([
+    proxy,
+    enabled
+        ? buildRhttpDnsOverrides(
+            enabled: true,
+            config: appdata.settings['dnsOverrides'],
+          )
+        : const <String, List<String>>{},
+    appdata.settings['ignoreBadCertificate'] == true,
+  ]);
+  return _sharedIOImageAdapters.putIfAbsent(
+    key,
+    () => IOHttpClientAdapter(
+      createHttpClient: () => createIOHttpClient(proxy: proxy),
+    ),
+  );
 }
 
 Map<String, List<String>> buildRhttpDnsOverrides({
