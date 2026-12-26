@@ -195,9 +195,9 @@ enum InpaintMode {
 
   /// Pure-Dart erase: estimate the text strokes inside each region and fill
   /// only those pixels from the surrounding non-text pixels, keeping the
-  /// bubble shape, screentone and gradients. A backing plate is added only
-  /// where the placed translation would be hard to read. Default.
-  smart('s');
+  /// bubble shape, screentone and gradients. A new render token prevents
+  /// using old wide masks without repeating OCR or translation.
+  smart('t');
 
   const InpaintMode(this.token);
 

@@ -1666,21 +1666,20 @@ class _ReaderSettingsState extends State<ReaderSettings> {
                 actionTitle: "Manage".tl,
                 callback: _openModels,
               ),
-              SelectSetting(
-                title: 'Text recognition mode'.tl,
-                settingKey: 'imageTranslationOcr',
-                optionTranslation: {
-                  'balanced': 'Balanced · vertical manga OCR'.tl,
-                  'fast': 'Fast · PP-OCRv6 Small'.tl,
-                  'legacy': 'Original recognition models'.tl,
-                },
+              _RecognitionSettings(
+                source: _effectiveSourceLang(),
                 onChanged: () {
                   _translationChanged();
-                  if (appdata.settings['imageTranslationOcr'] == 'fast' &&
-                      !TranslationModels.fastOcr.isInstalled) {
+                  if (!TranslationModels.isReadyFor(_effectiveSourceLang())) {
                     unawaited(_openModels());
                   }
                 },
+              ),
+              _SwitchSetting(
+                title: 'Japanese R18 glossary'.tl,
+                subtitle: 'Local Japanese to Chinese only. Comic-specific terms take priority.'.tl,
+                settingKey: 'imageTranslationAdultTerms',
+                onChanged: _translationChanged,
               ),
               if (!TranslationConfig.useOffline)
                 _CallbackSetting(

@@ -1,5 +1,11 @@
 {
   "zh_CN": {
+    "Text recognizer": "文字识别器（OCR）",
+    "@models available for this language. Re-translate saved pages to apply changes.": "当前语种可用：@models。切换后，已有译文需长按封面重新翻译。",
+    "Japanese R18 glossary": "日语 R18 术语库",
+    "Local Japanese to Chinese only. Comic-specific terms take priority.": "仅用于本机日译简中。漫画自定义术语优先。",
+    "Automatic on desktop": "自动 · 日漫优先",
+    "Automatic on mobile": "自动 · 轻量优先",
     "Download and translate on this device": "下载并开启机翻",
     "Translate locally in the background. WebDAV auto-upload uses the translated CBZ.": "后台本机翻译，不消耗 API 额度。WebDAV 自动上传的是译版 CBZ。",
     "Download complete. Check offline translation models.": "下载完成，未能启动机翻，请检查本机模型。",
@@ -2101,6 +2107,12 @@
     "The native pipeline is not available on this device": "本机没有可用的原生超分管线"
   },
   "zh_TW": {
+    "Text recognizer": "文字辨識器（OCR）",
+    "@models available for this language. Re-translate saved pages to apply changes.": "目前語言可用：@models。切換後，已有譯文需長按封面重新翻譯。",
+    "Japanese R18 glossary": "日語 R18 術語庫",
+    "Local Japanese to Chinese only. Comic-specific terms take priority.": "僅用於本機日譯簡中。漫畫自訂術語優先。",
+    "Automatic on desktop": "自動 · 日漫優先",
+    "Automatic on mobile": "自動 · 輕量優先",
     "Download and translate on this device": "下載並開啟機翻",
     "Translate locally in the background. WebDAV auto-upload uses the translated CBZ.": "背景本機翻譯，不消耗 API 額度。WebDAV 自動上傳的是譯版 CBZ。",
     "Download complete. Check offline translation models.": "下載完成，無法啟動機翻，請檢查本機模型。",

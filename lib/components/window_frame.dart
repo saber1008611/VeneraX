@@ -37,8 +37,38 @@ class WindowFrameController extends InheritedWidget {
   });
 
   @override
-  bool updateShouldNotify(covariant InheritedWidget oldWidget) {
-    return false;
+  bool updateShouldNotify(covariant WindowFrameController oldWidget) {
+    return oldWidget.isWindowFrameHidden != isWindowFrameHidden;
+  }
+}
+
+/// The title bar overlays normal routes. Edge-to-edge readers instead need
+/// both layout constraints and MediaQuery to describe the drawable viewport.
+class WindowReaderViewport extends StatelessWidget {
+  const WindowReaderViewport({super.key, required this.child});
+  final Widget child;
+
+  static double inset(BuildContext context) {
+    if (!App.isWindows) return 0;
+    final frame = context
+        .dependOnInheritedWidgetOfExactType<WindowFrameController>();
+    return frame != null && !frame.isWindowFrameHidden ? _kTitleBarHeight : 0;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!App.isWindows) return child;
+    final media = MediaQuery.of(context);
+    final top = inset(context).clamp(0.0, media.size.height).toDouble();
+    return Padding(
+      padding: EdgeInsets.only(top: top),
+      child: MediaQuery(
+        data: media
+            .removePadding(removeTop: top > 0)
+            .copyWith(size: Size(media.size.width, media.size.height - top)),
+        child: ClipRect(child: child),
+      ),
+    );
   }
 }
 

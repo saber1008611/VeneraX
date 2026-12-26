@@ -234,7 +234,7 @@ void _drawText(
 }
 
 /// Stroke width scales with the glyph so the outline reads at any size.
-double _strokeWidth(double fontSize) => math.max(1.5, fontSize * 0.14);
+double _strokeWidth(double fontSize) => (fontSize * 0.10).clamp(1.2, 4.0).toDouble();
 
 /// Hard floor for the shrink-to-fit search. Nothing below this is legible, and
 /// without it a box the text can never fit into makes the search unbounded.

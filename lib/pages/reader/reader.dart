@@ -349,8 +349,10 @@ class _ReaderState extends State<Reader>
   }
 
   @override
-  bool get isPortrait =>
-      MediaQuery.orientationOf(context) == Orientation.portrait;
+  bool get isPortrait {
+    final size = MediaQuery.sizeOf(context);
+    return size.height - WindowReaderViewport.inset(context) >= size.width;
+  }
 
   History? history;
 
@@ -966,7 +968,7 @@ class _ReaderState extends State<Reader>
   @override
   Widget build(BuildContext context) {
     _checkImagesPerPageChange();
-    return KeyboardListener(
+    final content = KeyboardListener(
       focusNode: focusNode,
       autofocus: true,
       onKeyEvent: onKeyEvent,
@@ -989,6 +991,7 @@ class _ReaderState extends State<Reader>
         ],
       ),
     );
+    return WindowReaderViewport(child: content);
   }
 
   void onKeyEvent(KeyEvent event) {

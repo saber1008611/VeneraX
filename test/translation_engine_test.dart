@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:venera/foundation/image_translation/dialogue_terms.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/foundation/app.dart';
@@ -30,8 +32,9 @@ void main() {
     for (final file in model.files) {
       File(model.filePath(file.name)).writeAsBytesSync([1]);
     }
-    if (model.marker)
+    if (model.marker) {
       File(model.filePath(ModelComponent.markerName)).createSync();
+    }
     TranslationModels.invalidateReadyCache();
   }
 
@@ -60,12 +63,34 @@ void main() {
     expect(TranslationModels.workerPaths('en').engines.first, 'v6');
     expect(TranslationModels.workerPaths('ja').engines.first, 'v6');
     install(TranslationModels.ocrJa);
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(TranslationModels.workerPaths('ja').engines.first, 'v6');
+    expect(TranslationModels.workerPaths().jaEncoder, isNull);
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     expect(TranslationModels.workerPaths('ja').engines.first, 'ja');
+    expect(TranslationModels.workerPaths('en').jaEncoder, isNull);
+    appdata.settings['imageTranslationOcr'] = 'manga';
+    expect(TranslationModels.workerPaths().engines, ['ja']);
+    expect(TranslationModels.workerPaths('en').engines.first, 'v6');
+    appdata.settings['imageTranslationOcr'] = 'english';
+    expect(TranslationModels.isReadyFor('auto'), false);
+    install(TranslationModels.ocrEn);
+    expect(TranslationModels.workerPaths().engines, ['en']);
+    expect(TranslationModels.isReadyFor('auto'), true);
     appdata.settings['imageTranslationOcr'] = 'fast';
     expect(TranslationModels.workerPaths('ja').engines.first, 'v6');
     expect(TranslationModels.workerPaths('auto').preferFast, true);
     expect(TranslationModels.isReadyFor('ko'), false);
   });
+  test('terms respect boundaries, opt-in, target and personal overrides', () {
+    const text = "先輩、異世界に転生、ラブホテル、HANG IN THERE! count me inside";
+    final a = DialogueTerms.select(text, 'zh', {'先輩': '师兄'}, adult: false);
+    expect(a, {'先輩': '师兄', '異世界に転生': '转生到异世界', 'HANG IN THERE': '坚持住'});
+    expect(DialogueTerms.select(text, 'zh', {}, adult: true)['ラブホテル'], '情人旅馆');
+    expect(DialogueTerms.select(text, 'en', {}, adult: true), isEmpty);
+  });
+
   test('dialogue stays aligned and batches are bounded', () {
     final lines = List.generate(17, (i) => 'line $i');
     final groups = HyTranslator.groups(lines).toList();

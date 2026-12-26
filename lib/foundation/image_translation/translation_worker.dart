@@ -25,6 +25,7 @@ class WorkerModelPaths {
     this.recLanguages = const {},
     this.engines = const [],
     this.preferFast = false,
+    this.fixedEngine,
   });
 
   final String detector;
@@ -45,6 +46,7 @@ class WorkerModelPaths {
   /// by text direction.
   final List<String> engines;
   final bool preferFast;
+  final String? fixedEngine;
 }
 
 /// Why a user-supplied model was rejected after download.
@@ -228,7 +230,9 @@ int resolveOcrPoolSize({
     return requested.clamp(1, isMobile ? 2 : 6);
   }
   var automatic = processorCount ~/ 2;
-  return automatic.clamp(1, isDesktop ? 3 : 2);
+  // A Japanese worker owns its own encoder and decoder (~440 MiB).
+  // Keep memory available for the reader and local translator.
+  return automatic.clamp(1, isDesktop && !hasJapaneseModel ? 3 : 2);
 }
 
 /// Conservative page-local hint for auto OCR. Only the first two blocks with
@@ -631,7 +635,9 @@ class _WorkerState {
   /// glyph height, used to size the translation to the source text.
   int _medianLineHeight(List<IntRect> lines) {
     if (lines.isEmpty) return 0;
-    var heights = [for (var l in lines) l.height]..sort();
+    var heights = [
+      for (var line in lines) _isVerticalLine(line) ? line.width : line.height,
+    ]..sort();
     return heights[heights.length ~/ 2];
   }
 
@@ -650,11 +656,7 @@ class _WorkerState {
     var hasJa = paths.jaEncoder != null;
 
     List<String> engineOrder;
-    if (req.sourceLang == 'ja' &&
-        paths.engines.contains('v6') &&
-        bounds.height <= bounds.width * 1.3) {
-      engineOrder = ['v6', ...paths.engines.where((e) => e != 'v6')];
-    } else if (req.sourceLang != 'auto') {
+    if (paths.fixedEngine != null || req.sourceLang != 'auto') {
       engineOrder = paths.engines;
     } else {
       var vertical = bounds.height > bounds.width * 1.3;

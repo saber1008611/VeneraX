@@ -43,30 +43,44 @@ void main() {
       );
     });
 
-    test('desktop keeps the existing explicit and automatic caps', () {
-      expect(
-        resolveOcrPoolSize(
-          requested: 6,
-          processorCount: 16,
-          isMobile: false,
-          isDesktop: true,
-          sourceLang: 'auto',
-          hasJapaneseModel: true,
-        ),
-        6,
-      );
-      expect(
-        resolveOcrPoolSize(
-          requested: 0,
-          processorCount: 16,
-          isMobile: false,
-          isDesktop: true,
-          sourceLang: 'auto',
-          hasJapaneseModel: true,
-        ),
-        3,
-      );
-    });
+    test(
+      'desktop limits automatic manga OCR concurrency but honors explicit requests',
+      () {
+        expect(
+          resolveOcrPoolSize(
+            requested: 6,
+            processorCount: 16,
+            isMobile: false,
+            isDesktop: true,
+            sourceLang: 'auto',
+            hasJapaneseModel: true,
+          ),
+          6,
+        );
+        expect(
+          resolveOcrPoolSize(
+            requested: 0,
+            processorCount: 16,
+            isMobile: false,
+            isDesktop: true,
+            sourceLang: 'auto',
+            hasJapaneseModel: true,
+          ),
+          2,
+        );
+        expect(
+          resolveOcrPoolSize(
+            requested: 0,
+            processorCount: 16,
+            isMobile: false,
+            isDesktop: true,
+            sourceLang: 'en',
+            hasJapaneseModel: false,
+          ),
+          3,
+        );
+      },
+    );
   });
 
   group('OcrPageEngineHint', () {

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:llamadart/llamadart.dart';
+import 'package:venera/foundation/appdata.dart';
+import 'dialogue_terms.dart';
 import 'package:venera/foundation/image_translation/llm_translator.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_models.dart';
@@ -152,15 +154,23 @@ class HyTranslator {
     Map<String, String> glossary, [
     void Function(int)? onLine,
   ]) async {
-    final text = lines.join('\n');
-    final terms = glossary.entries
-        .where((e) => text.contains(e.key))
-        .take(12)
-        .map((e) => '${e.key}→${e.value}')
-        .join('，');
-    final prompt =
-        '将以下漫画对白翻译成${TranslationTargets.promptName(target)}，逐行翻译，保留换行，只输出译文，不要解释。'
-        '${terms.isEmpty ? '' : '术语：$terms。'}\n$text';
+    final text = lines.join('\n').replaceAll('’', "'");
+    final terms = DialogueTerms.select(
+      text,
+      target,
+      glossary,
+      adult: appdata.settings['imageTranslationAdultTerms'] == true,
+    );
+    final prompt = [
+      if (terms.isNotEmpty) ...[
+        '参考下面的翻译：',
+        for (final term in terms.entries) '"${term.key}" 翻译成 "${term.value}"',
+        '',
+      ],
+      '将以下漫画对白翻译成${TranslationTargets.promptName(target)}，每行是独立的气泡。按原文逐行翻译，口语自然，不串行，不加解释。',
+      '',
+      text,
+    ].join('\n');
     final limit = math.min(1024, math.max(48, text.length * 3 + 20));
     final deltas = engine.create(
       [LlamaChatMessage.fromText(role: LlamaChatRole.user, text: prompt)],

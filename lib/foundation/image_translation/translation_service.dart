@@ -1077,6 +1077,9 @@ class ImageTranslationService with ChangeNotifier {
     if (config.sourceLang != 'auto') {
       return config.sourceLang;
     }
+    // An explicit recognizer supersedes stale auto-detected language hints.
+    final fixed = TranslationModels.fixedEngine('auto');
+    if (fixed != null && fixed != 'v6') return 'auto';
     return _langLocks[comicKey] ?? 'auto';
   }
 

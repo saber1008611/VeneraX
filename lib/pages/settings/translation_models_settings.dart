@@ -1,5 +1,65 @@
 part of 'settings_page.dart';
 
+class _RecognitionSettings extends StatelessWidget {
+  const _RecognitionSettings({required this.source, required this.onChanged});
+  final String source;
+  final VoidCallback onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final paths = TranslationModels.workerPaths(source);
+    final names = <String, String>{
+      'ja': 'Manga OCR',
+      'v6': 'PP-OCRv6 Small',
+      'en': 'PP-OCRv3 English',
+      'zh5': 'PP-OCRv5 中文',
+      'zh': 'PP-OCRv4 中文',
+      'ko': 'PP-OCR Korean',
+    };
+    final engines = <String>{
+      if (paths.jaEncoder != null && !paths.engines.contains('ja')) 'ja',
+      ...paths.engines,
+    };
+    final active = TranslationModels.isReadyFor(source)
+        ? engines.map((e) => names[e] ?? e).join(' · ')
+        : 'Models not downloaded'.tl;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SelectSetting(
+          title: 'Text recognizer'.tl,
+          settingKey: 'imageTranslationOcr',
+          optionTranslation: {
+            'balanced':
+                (App.isMobile ? 'Automatic on mobile' : 'Automatic on desktop')
+                    .tl,
+            'manga': 'Manga OCR · 日本語',
+            'fast': 'PP-OCRv6 Small',
+            'english': names['en']!,
+            'zh5': names['zh5']!,
+            'zh': names['zh']!,
+            'ko': names['ko']!,
+            'legacy': 'Original recognition models'.tl,
+          },
+          onChanged: () {
+            TranslationModels.invalidateReadyCache();
+            TranslationWorker.instance.release();
+            onChanged();
+          },
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: Text(
+            '@models available for this language. Re-translate saved pages to apply changes.'
+                .tlParams({'models': active}),
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// Management page for offline translation model files: download (with
 /// progress and mirror fallback), delete, and choice of download endpoint.
 class TranslationModelsPage extends StatefulWidget {
@@ -36,7 +96,7 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
       'hy_mt2_q4' => 'Hy-MT2 · 1.8B Q4',
       'ppocr6_small' => 'PP-OCRv6 Small · Japanese / English'.tl,
       'text_detector' => "Text detector".tl,
-      'ocr_ja' => "Japanese OCR (manga)".tl,
+      'ocr_ja' => 'Manga OCR · 日本語',
       'ocr_zh_v5' => "Chinese OCR (Simplified + Traditional)".tl,
       'ocr_zh' => "Chinese / Latin OCR".tl,
       'ocr_en' => "English OCR".tl,
@@ -95,6 +155,13 @@ class _TranslationModelsPageState extends State<TranslationModelsPage> {
                 child: Text("Enable".tl),
               ),
             ).toSliver(),
+          _RecognitionSettings(
+            source: widget.sourceLang ?? TranslationConfig.global.sourceLang,
+            onChanged: () {
+              ImageTranslationService.instance.clearQueue();
+              setState(() {});
+            },
+          ).toSliver(),
           _buildSectionHeader(context, 'On-device translation'.tl).toSliver(),
           _buildComponent(
             context,

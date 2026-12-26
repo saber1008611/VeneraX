@@ -313,7 +313,9 @@ class _ReaderGestureDetectorState
         'tapZoneGrid',
       ),
     );
-    var action = grid[readerTapZoneIndexAt(location, Size(width, height))];
+    final box = context.findRenderObject() as RenderBox;
+    final local = box.globalToLocal(location);
+    var action = grid[readerTapZoneIndexAt(local, Size(width, height))];
     if (appdata.settings.getReaderSetting(
       reader.cid,
       reader.type.sourceKey,

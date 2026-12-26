@@ -205,11 +205,33 @@ abstract class TranslationModels {
   ];
   static bool get offlineReady => _offlineReady ??= hy.isInstalled;
   static bool? _offlineReady;
-  static bool get useV6 =>
-      appdata.settings['imageTranslationOcr'] != 'legacy' &&
-      fastOcr.isInstalled;
+  static String get recognition {
+    final value = appdata.settings['imageTranslationOcr'];
+    return value is String ? value : 'balanced';
+  }
+
+  static bool get useV6 => recognition != 'legacy' && fastOcr.isInstalled;
   static bool get mangaFirst =>
-      appdata.settings['imageTranslationOcr'] != 'fast' && ocrJa.isInstalled;
+      ocrJa.isInstalled &&
+      (!useV6 ||
+          recognition == 'manga' ||
+          (recognition == 'balanced' && !App.isMobile));
+
+  /// Explicit recognizers replace automatic language selection only for auto
+  /// or compatible source languages. Never read Korean with Japanese weights.
+  static String? fixedEngine(String source) {
+    if (TranslationSources.find(source) != null) return null;
+    return switch (recognition) {
+      'manga' when source == 'auto' || source == 'ja' => 'ja',
+      'english' when source == 'auto' || source == 'en' => 'en',
+      'zh5' when const {'auto', 'zh', 'zh-TW'}.contains(source) => 'zh5',
+      'zh' when source == 'auto' || source == 'zh' => 'zh',
+      'ko' when source == 'auto' || source == 'ko' => 'ko',
+      'fast' when const {'auto', 'ja', 'zh', 'zh-TW', 'en'}.contains(source) =>
+        'v6',
+      _ => null,
+    };
+  }
 
   static ModelComponent? find(String id) {
     for (var c in all) {
@@ -261,7 +283,10 @@ abstract class TranslationModels {
     final fast =
         useV6 && const {'auto', 'ja', 'en', 'zh', 'zh-TW'}.contains(sourceLang);
     if (fast) add('v6', fastOcr, sourceLang == 'ja' ? 'ja' : 'zh', 48);
-    var hasJa = ocrJa.isInstalled;
+    final fixed = fixedEngine(sourceLang);
+    final hasJa =
+        (sourceLang == 'ja' || sourceLang == 'auto') &&
+        (fixed == null ? mangaFirst : fixed == 'ja' && ocrJa.isInstalled);
     final engines = resolveOcrEngines(
       sourceLang,
       installed: {...recModels.keys, if (hasJa) 'ja'},
@@ -276,20 +301,34 @@ abstract class TranslationModels {
       recDicts: recDicts,
       recHeights: recHeights,
       recLanguages: recLanguages,
-      engines: !fast
+      engines: fixed != null
+          ? [fixed]
+          : !fast
           ? engines
           : [
-              if (sourceLang == 'ja' && mangaFirst) 'ja',
+              if (sourceLang == 'ja' && hasJa) 'ja',
               'v6',
-              ...engines.where((e) => e != 'ja' || !mangaFirst),
+              ...engines.where((e) => e != 'ja'),
             ],
-      preferFast: fast && !mangaFirst,
+      preferFast: fast && !hasJa,
+      fixedEngine: fixed,
     );
   }
 
   /// Components to flag "required" in the model management UI. With 'auto'
   /// any one OCR component suffices, so only the detector is required.
   static List<ModelComponent> requiredFor(String sourceLang) {
+    final fixed = fixedEngine(sourceLang);
+    if (fixed != null) {
+      return [
+        if (fixed != 'v6' ||
+            (activeDetector != fastOcr && activeDetector.isInstalled))
+          activeDetector,
+        if (fixed == 'v6') fastOcr,
+        if (fixed == 'ja') ocrJa,
+        if (_builtInRec.containsKey(fixed)) _builtInRec[fixed]!.$1,
+      ];
+    }
     var custom = TranslationSources.find(sourceLang);
     if (custom == null &&
         !isReadyFor(sourceLang) &&
@@ -300,7 +339,7 @@ abstract class TranslationModels {
     return [
       activeDetector,
       if (custom != null) custom.component,
-      if (!useV6 && sourceLang == 'ja') ocrJa,
+      if ((!useV6 || mangaFirst) && sourceLang == 'ja') ocrJa,
       if (!useV6 && sourceLang == 'zh-TW') ocrZhV5,
       if (!useV6 && sourceLang == 'zh') ocrZh.isInstalled ? ocrZh : ocrZhV5,
       if (!useV6 && sourceLang == 'en') ocrEn,
@@ -319,6 +358,9 @@ abstract class TranslationModels {
   }
 
   static bool _computeReady(String sourceLang) {
+    if (fixedEngine(sourceLang) != null) {
+      return requiredFor(sourceLang).every((c) => c.isInstalled);
+    }
     if (!activeDetector.isInstalled) return false;
     if (useV6 &&
         const {'auto', 'ja', 'en', 'zh', 'zh-TW'}.contains(sourceLang)) {

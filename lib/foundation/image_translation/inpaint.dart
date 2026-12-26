@@ -128,29 +128,38 @@ abstract final class TextInpainter {
     );
     if (maskCount == 0 || maskCount > allowedArea * 0.85) return null;
 
-    // Drop isolated speck components (threshold noise) before erasing: an
-    // erased+filled speck becomes a faint smudge on otherwise clean art. Only
-    // size is used — see [_filterComponents] for why a solid/large component is
-    // never rejected (it would erase bold lettering).
-    maskCount = _filterComponents(mask, rw, rh);
+    // Check whether connected components continue into the sampling ring.
+    // A line passing through the crop is usually artwork, not a glyph.
+    bool continues(int i) {
+      final l = lum[i];
+      return textIsDark
+          ? l <= threshold && bgLum - l >= minMargin
+          : l > threshold && l - bgLum >= minMargin;
+    }
+
+    int exits(int i) {
+      final x = i % rw, y = i ~/ rw;
+      var sides = 0;
+      if (x == allowedLeft && x > 0 && continues(i - 1)) sides |= 1;
+      if (x == allowedRight - 1 && x + 1 < rw && continues(i + 1)) sides |= 2;
+      if (y == allowedTop && y > 0 && continues(i - rw)) sides |= 4;
+      if (y == allowedBottom - 1 && y + 1 < rh && continues(i + rw)) sides |= 8;
+      return sides;
+    }
+
+    maskCount = _filterComponents(mask, rw, rh, exits);
     if (maskCount == 0) return null;
 
-    // Dilate to swallow the anti-aliased halo around each stroke — leftover
-    // grey fringe reads as "text not fully erased". The radius scales with the
-    // stroke thickness (approximated from the region size) so thin lettering
-    // gets a tight grow and bold/large text a wider one, instead of a fixed 2px
-    // that under-covers big glyphs.
-    var radius = math.max(2, (math.min(rw, rh) * 0.03).round()).clamp(2, 5);
-    mask = _dilate(mask, rw, rh, radius);
-    // Dilation covers anti-aliased glyph edges but must not grow into artwork.
-    for (var y = 0; y < rh; y++) {
-      for (var x = 0; x < rw; x++) {
-        if (x < allowedLeft ||
-            x >= allowedRight ||
-            y < allowedTop ||
-            y >= allowedBottom) {
-          mask[y * rw + x] = 0;
-        }
+    // Grow only over plausible antialiasing, never flat background or
+    // discarded components. One pixel suffices for normal sized lettering.
+    final radius = math.min(region.width, region.height) >= 64 ? 2 : 1;
+    final grown = _dilate(mask, rw, rh, radius);
+    for (var y = allowedTop; y < allowedBottom; y++) {
+      for (var x = allowedLeft; x < allowedRight; x++) {
+        final i = y * rw + x;
+        if (grown[i] == 0 || mask[i] != 0) continue;
+        final contrast = textIsDark ? bgLum - lum[i] : lum[i] - bgLum;
+        if (contrast >= 10 && !continues(i)) mask[i] = 1;
       }
     }
     return TextMask(left, top, rw, rh, mask);
@@ -221,12 +230,14 @@ abstract final class TextInpainter {
     return (lo, hi);
   }
 
-  /// Removes mask components that are not text strokes, in place, and returns
-  /// the surviving on-pixel count. Two rejects: a speck too small to be a glyph
-  /// (threshold noise), and a component that fills a large fraction of its own
-  /// bounding box (a solid blob — bubble edge or artwork the contrast test
-  /// caught — rather than thin lettering). 4-connected flood fill per component.
-  static int _filterComponents(Uint8List mask, int rw, int rh) {
+  /// Remove dust and line art crossing the crop, using 8-connectivity so
+  /// diagonal pen strokes are not broken into small pieces.
+  static int _filterComponents(
+    Uint8List mask,
+    int rw,
+    int rh,
+    int Function(int) exits,
+  ) {
     var n = rw * rh;
     var seen = Uint8List(n);
     var stack = <int>[];
@@ -242,6 +253,7 @@ abstract final class TextInpainter {
     var kept = 0;
     for (var start = 0; start < n; start++) {
       if (mask[start] == 0 || seen[start] != 0) continue;
+      var sides = 0;
       var count = 0;
       var members = <int>[];
       stack.add(start);
@@ -251,24 +263,19 @@ abstract final class TextInpainter {
         members.add(i);
         var x = i % rw;
         count++;
-        if (x > 0 && mask[i - 1] == 1 && seen[i - 1] == 0) {
-          seen[i - 1] = 1;
-          stack.add(i - 1);
-        }
-        if (x < rw - 1 && mask[i + 1] == 1 && seen[i + 1] == 0) {
-          seen[i + 1] = 1;
-          stack.add(i + 1);
-        }
-        if (i - rw >= 0 && mask[i - rw] == 1 && seen[i - rw] == 0) {
-          seen[i - rw] = 1;
-          stack.add(i - rw);
-        }
-        if (i + rw < n && mask[i + rw] == 1 && seen[i + rw] == 0) {
-          seen[i + rw] = 1;
-          stack.add(i + rw);
+        sides |= exits(i);
+        for (var row = i - rw; row <= i + rw; row += rw) {
+          if (row < 0 || row >= n) continue;
+          final end = x == rw - 1 ? row : row + 1;
+          for (var next = x == 0 ? row : row - 1; next <= end; next++) {
+            if (mask[next] != 0 && seen[next] == 0) {
+              seen[next] = 1;
+              stack.add(next);
+            }
+          }
         }
       }
-      if (count < minPixels) {
+      if (count < minPixels || (sides & (sides - 1)) != 0) {
         for (var i in members) {
           mask[i] = 0;
         }

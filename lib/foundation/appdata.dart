@@ -200,6 +200,7 @@ class Appdata with Init, ChangeNotifier {
     "imageTranslationEngine",
     "imageTranslationLocalComics",
     "imageTranslationOcr",
+    "imageTranslationAdultTerms",
     "imageTranslationPerformancePreset",
     "imageTranslationPreBatchPages",
     "imageTranslationOcrWorkers",
@@ -674,6 +675,7 @@ class Settings with ChangeNotifier {
     'imageTranslationEngine': 'api',
     'imageTranslationLocalComics': <String, dynamic>{},
     'imageTranslationOcr': 'balanced',
+    'imageTranslationAdultTerms': false,
     'imageTranslationSource': 'auto', // auto or a code from TranslationSources
     'imageTranslationTarget': 'zh', // a code from TranslationTargets
     // User-added target languages, [{code, name}]; synced like providers.
