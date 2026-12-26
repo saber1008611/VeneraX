@@ -17,6 +17,8 @@ class TranslationConfig {
     required this.targetLang,
     required this.mode,
     this.offline = false,
+    this.comicKey,
+    this.localOnly = false,
   });
 
   /// 'auto', or a concrete source language ('ja', 'zh', 'en', 'ko').
@@ -27,6 +29,22 @@ class TranslationConfig {
   /// Text-removal / render mode.
   final InpaintMode mode;
   final bool offline;
+  final String? comicKey;
+  final bool localOnly;
+
+  // A reader shortcut must never opt another device or a paid provider in.
+  static const localComicsKey = 'imageTranslationLocalComics';
+  static bool? localChoice(String comic) {
+    final choices = appdata.settings[localComicsKey];
+    final value = choices is Map ? choices[comic] : null;
+    return value is bool ? value : null;
+  }
+
+  bool get isCurrentEngine =>
+      (localOnly && offline) ||
+      offline ==
+          (useOffline || comicKey != null && localChoice(comicKey!) == true);
+
   static const engineKey = 'imageTranslationEngine';
   static bool get useOffline => appdata.settings[engineKey] == 'hy';
   static bool supportsOffline(String source, String target) =>
@@ -67,7 +85,11 @@ class TranslationConfig {
   /// [sourceKey] is nullable to match the cache-key call sites, which pass
   /// `ComicType.comicSource?.key` (null for local comics); it is normalized to
   /// the same identity the settings page writes under.
-  static TranslationConfig of(String cid, String? sourceKey) {
+  static TranslationConfig of(
+    String cid,
+    String? sourceKey, {
+    bool localOnly = false,
+  }) {
     var key = sourceKey ?? SourcePlatformResolver.localCanonicalKey;
     String read(String name, String fallback) {
       var value = appdata.settings.getReaderSetting(cid, key, name);
@@ -75,7 +97,9 @@ class TranslationConfig {
     }
 
     return TranslationConfig(
-      offline: useOffline,
+      comicKey: '$cid@$key',
+      localOnly: localOnly,
+      offline: localOnly || useOffline || localChoice('$cid@$key') == true,
       sourceLang: read(sourceKeyName, 'auto'),
       targetLang: read(targetKeyName, 'zh'),
       mode: InpaintMode.fromSettings(

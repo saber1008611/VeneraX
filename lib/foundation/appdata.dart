@@ -198,6 +198,7 @@ class Appdata with Init, ChangeNotifier {
     // Throughput presets and their raw values are device-local. A desktop's
     // custom concurrency must never replace a phone's memory-safe tuning.
     "imageTranslationEngine",
+    "imageTranslationLocalComics",
     "imageTranslationOcr",
     "imageTranslationPerformancePreset",
     "imageTranslationPreBatchPages",
@@ -671,6 +672,7 @@ class Settings with ChangeNotifier {
     // 消耗 token，绝不能一开即对所有漫画全局生效。此键为历史遗留，已不再读取。
     'enableImageTranslation': false,
     'imageTranslationEngine': 'api',
+    'imageTranslationLocalComics': <String, dynamic>{},
     'imageTranslationOcr': 'balanced',
     'imageTranslationSource': 'auto', // auto or a code from TranslationSources
     'imageTranslationTarget': 'zh', // a code from TranslationTargets

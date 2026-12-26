@@ -8,6 +8,9 @@ import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/comic_details_cache.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
+import 'package:venera/foundation/image_translation/translation_config.dart';
+import 'package:venera/pages/reader/reader.dart';
+import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/local.dart';
@@ -41,8 +44,6 @@ Future<void> hydrateTranslatedComicMetadata() async {
     var storedChapters = TranslationStore().chaptersFor(
       item.sourceKey,
       item.comicId,
-      sourceLang: item.sourceLang,
-      targetLang: item.targetLang,
     );
     var needsChapterNames = storedChapters.any(
       (chapter) => chapter.identity.chapterTitle.isEmpty,
@@ -56,7 +57,7 @@ Future<void> hydrateTranslatedComicMetadata() async {
       LocalComic? local;
       if (LocalManager().isInitialized) {
         local = LocalManager().find(
-          item.sourceKey,
+          item.comicId,
           ComicType.fromKey(item.sourceKey),
         );
       }
@@ -258,10 +259,15 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
         if (running != null) {
           PreTranslationTaskManager.instance.cancel(running.id);
         }
-        await ImageTranslationService.instance.retranslate(
-          comic.comicId,
+        final chapters = TranslationStore().chaptersFor(
           comic.sourceKey,
+          comic.comicId,
         );
+        for (final chapter in chapters) {
+          await ImageTranslationService.instance.invalidateScope(
+            chapter.identity.scopePrefix,
+          );
+        }
         PreTranslationTaskManager.instance.resetComicStatus(
           comic.comicId,
           comic.sourceKey,
@@ -335,25 +341,7 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
                         'count': item.translated!.chapterCount,
                       });
               },
-              onTap: (comic, _) {
-                var item = items.firstWhere(
-                  (entry) =>
-                      entry.comicId == comic.id &&
-                      entry.sourceKey == comic.sourceKey,
-                );
-                if (item.translated != null) {
-                  openTranslatedChaptersPage(context, item.translated!);
-                } else {
-                  context.to(
-                    () => ComicPage(
-                      id: item.comicId,
-                      sourceKey: item.sourceKey,
-                      cover: item.cover,
-                      title: item.title,
-                    ),
-                  );
-                }
-              },
+              onTap: (comic, _) => openTranslationReader(context, comic),
               menuBuilder: (comic) {
                 var item = items.firstWhere(
                   (entry) =>
@@ -361,6 +349,7 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
                       entry.sourceKey == comic.sourceKey,
                 );
                 return [
+                  retranslateMenuEntry(context, comic),
                   MenuEntry(
                     icon: Icons.info_outline_rounded,
                     text: 'Open comic details'.tl,
@@ -388,3 +377,204 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
     );
   }
 }
+
+final _openingTranslation = <(String, String)>{};
+
+/// Retain each chapter's most recent result even if the user has since changed
+/// the default translator. Reading these scopes never schedules a paid job.
+Map<String, String> storedTranslationScopes(String source, String id) {
+  final scopes = <String, String>{};
+  for (final row in TranslationStore().chaptersFor(source, id)) {
+    scopes.putIfAbsent(row.identity.chapterId, () => row.identity.scopePrefix);
+  }
+  return scopes;
+}
+
+Future<void> openTranslationReader(BuildContext context, Comic comic) async {
+  final key = (comic.sourceKey, comic.id);
+  if (!_openingTranslation.add(key)) return;
+  try {
+    final type = ComicType.fromKey(comic.sourceKey);
+    final local = LocalManager().find(comic.id, type);
+    final scopes = storedTranslationScopes(comic.sourceKey, comic.id);
+    final source = ComicSource.find(comic.sourceKey);
+    if (local == null && source?.loadComicPages == null) {
+      context.showMessage(message: 'Comic source not found'.tl);
+      return;
+    }
+    final history =
+        HistoryManager().find(comic.id, type) ??
+        History.fromMap({
+          'id': comic.id,
+          'type': type.value,
+          'title': comic.title,
+          'cover': comic.cover,
+          'ep': 1,
+          'page': 1,
+        });
+    ComicDetails? details;
+    if (local == null) {
+      details = ComicDetailsCache().find(comic.sourceKey, comic.id);
+      if (details == null && scopes.isEmpty && source?.loadComicInfo != null) {
+        final res = await source!.loadComicInfo!(comic.id);
+        if (res.error) throw res.errorMessage ?? 'Network error'.tl;
+        details = res.data;
+      }
+    }
+    if (!context.mounted) return;
+    var chapters = local?.chapters ?? details?.chapters;
+    if (chapters == null && scopes.keys.any((e) => e != '0')) {
+      final entries = TranslationStore().chaptersFor(comic.sourceKey, comic.id);
+      chapters = ComicChapters({
+        for (final c in entries.reversed)
+          c.identity.chapterId: c.identity.chapterTitle.isEmpty
+              ? c.identity.chapterId
+              : c.identity.chapterTitle,
+      });
+    }
+    final ids = chapters?.ids.toList() ?? ['0'];
+    int ep = history.ep > 0 ? history.ep : 1;
+    if (chapters != null && chapters.isGrouped && history.group != null) {
+      for (var i = 0; i < history.group! - 1 && i < chapters.groupCount; i++) {
+        ep += chapters.getGroupByIndex(i).length;
+      }
+    }
+    final active = ImageTranslationService.isEnabledForComic(
+      comic.id,
+      comic.sourceKey,
+    );
+    final useLocal =
+        active && TranslationConfig.of(comic.id, comic.sourceKey).offline;
+    final preferred = ids.indexWhere(
+      (eid) =>
+          scopes.containsKey(eid) &&
+          (local == null ||
+              !local.hasChapters ||
+              local.downloadedChapters.contains(eid)),
+    );
+    final resume =
+        ep <= ids.length &&
+        (scopes.isEmpty || scopes.containsKey(ids[ep - 1])) &&
+        (local == null ||
+            !local.hasChapters ||
+            local.downloadedChapters.contains(ids[ep - 1]));
+    if (!resume) {
+      final downloaded = ids.indexWhere(
+        (id) => local?.downloadedChapters.contains(id) == true,
+      );
+      ep = preferred >= 0
+          ? preferred + 1
+          : downloaded >= 0
+          ? downloaded + 1
+          : 1;
+    }
+    final preferredPage = resume && history.page > 0 ? history.page : 1;
+    final scope = ids.isEmpty ? null : scopes[ids[ep - 1]];
+    final page = scope == null
+        ? preferredPage
+        : TranslationStore().readingPage(scope, preferredPage);
+    final name = local?.title ?? details?.title ?? comic.title;
+    history.title = name;
+    if (comic.cover.isNotEmpty) history.cover = comic.cover;
+    await App.rootContext.toReader(
+      () => Reader(
+        type: type,
+        cid: comic.id,
+        name: name,
+        chapters: chapters,
+        history: history,
+        initialChapter: ep,
+        initialPage: page,
+        author: details?.findAuthor() ?? local?.subtitle ?? '',
+        tags: details?.plainTags ?? local?.tags ?? const [],
+        storedTranslations:
+            useLocal &&
+                scopes.values.every(
+                  (s) => s.startsWith(
+                    TranslationConfig.of(comic.id, comic.sourceKey).cachePrefix,
+                  ),
+                )
+            ? null
+            : scopes,
+      ),
+    );
+  } catch (e) {
+    if (context.mounted) context.showMessage(message: e.toString());
+  } finally {
+    _openingTranslation.remove(key);
+  }
+}
+
+MenuEntry retranslateMenuEntry(BuildContext context, Comic comic) => MenuEntry(
+  icon: Icons.refresh_rounded,
+  text: 'Re-translate'.tl,
+  onClick: () {
+    final source = comic.sourceKey;
+    final id = comic.id;
+    final manager = PreTranslationTaskManager.instance;
+    final type = ComicType.fromKey(source);
+    final scopes = storedTranslationScopes(source, id);
+    final local = LocalManager().find(id, type);
+    if (local == null && ComicSource.find(source)?.loadComicPages == null) {
+      context.showMessage(message: 'Comic source not found'.tl);
+      return;
+    }
+    final titles =
+        local?.chapters?.allChapters ??
+        ComicDetailsCache().find(source, id)?.chapters?.allChapters ??
+        const <String, String>{};
+    final ids = scopes.isNotEmpty
+        ? scopes.keys
+        : local?.hasChapters == true
+        ? local!.downloadedChapters
+        : titles.isEmpty
+        ? ['0']
+        : titles.keys;
+    final config = TranslationConfig.of(id, source, localOnly: true);
+    if (!ImageTranslationService.ready(config)) {
+      context.to(() => TranslationModelsPage(sourceLang: config.sourceLang));
+      return;
+    }
+    showConfirmDialog(
+      context: context,
+      title: 'Re-translate this comic?'.tl,
+      content:
+          'Re-translate these chapters locally? This replaces the current on-device translations.'
+              .tl,
+      onConfirm: () async {
+        if (manager.runningTaskFor(id, source) != null) {
+          context.showMessage(
+            message: 'A pre-translation task is already running'.tl,
+          );
+          return;
+        }
+        if (!ImageTranslationService.ready(config)) return;
+        ImageTranslationService.setLocalEnabled(id, source, true);
+        await ImageTranslationService.instance.retranslate(id, source);
+        manager.resetComicStatus(id, source);
+        final task = manager.start(
+          cid: id,
+          sourceKey: source,
+          comicType: type,
+          title: comic.title,
+          cover: comic.cover,
+          chapters: [
+            for (final eid in ids)
+              PreTranslationChapter(
+                eid: eid,
+                title: titles[eid] ?? comic.title,
+              ),
+          ],
+          localOnly: true,
+        );
+        App.rootContext.showMessage(
+          message:
+              (task == null
+                      ? 'Configure AI translation first'
+                      : 'Pre-translation started')
+                  .tl,
+        );
+      },
+    );
+  },
+);

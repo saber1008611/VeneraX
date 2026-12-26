@@ -14,6 +14,9 @@ import 'comic_type.dart';
 import 'download_cbz.dart';
 import 'download_keepalive.dart';
 import 'local.dart';
+import 'image_translation/pre_translation_tasks.dart';
+import 'image_translation/translated_download.dart';
+import 'image_translation/translation_service.dart';
 
 class CbzUpload {
   CbzUpload(this.record, {this.error});
@@ -171,6 +174,7 @@ class DownloadUploads extends ChangeNotifier {
   void cancel(CbzUpload job) {
     if (active == job) _stop();
     jobs.remove(job);
+    _watchWaitingJobs();
     _save();
   }
 
@@ -182,7 +186,7 @@ class DownloadUploads extends ChangeNotifier {
 
   bool sameTarget(CbzUpload job) => job.record['target'] == _binding;
 
-  void enqueue(PackedDownload packed) {
+  void enqueue(PackedDownload packed, {PreTranslationTask? translation}) {
     if (!enabled) return;
     final comic = packed.comic;
     for (final chapter in packed.chapters) {
@@ -198,10 +202,20 @@ class DownloadUploads extends ChangeNotifier {
         'name': chapter.fileName,
         'digest': chapter.digest,
         'delete': deleteAfter,
+        if (translation != null) ...{
+          'translationTask': translation.id,
+          'scope': ImageTranslationService.chapterScopePrefix(
+            comic.sourceKey,
+            comic.id,
+            comic.hasChapters ? chapter.chapter : '0',
+            config: translation.config,
+          ),
+        },
       });
       if (!jobs.any(
         (j) =>
             j.digest == job.digest &&
+            j.record['scope'] == job.record['scope'] &&
             sameTarget(j) &&
             j.record['book'] == comic.directory &&
             j.name == job.name,
@@ -251,13 +265,48 @@ class DownloadUploads extends ChangeNotifier {
     return comic;
   }
 
+  bool waitingForTranslation(CbzUpload job) {
+    final id = job.record['translationTask'];
+    return id != null &&
+        PreTranslationTaskManager.instance.currentTasks.any(
+          (task) => task.id == id,
+        );
+  }
+
+  bool _watching = false;
+  void _onTranslationChanged() {
+    if (jobs.any(
+      (job) =>
+          job.error == null && sameTarget(job) && !waitingForTranslation(job),
+    )) {
+      unawaited(_pump());
+    }
+  }
+
+  void _watchWaitingJobs() {
+    final watch = jobs.any(
+      (job) => job.error == null && waitingForTranslation(job),
+    );
+    if (watch == _watching) return;
+    _watching = watch;
+    final manager = PreTranslationTaskManager.instance;
+    if (watch) {
+      manager.addListener(_onTranslationChanged);
+    } else {
+      manager.removeListener(_onTranslationChanged);
+    }
+  }
+
   Future<void> _pump() async {
     if (_running || blocked || !enabled) return;
     _running = true;
     try {
       while (enabled && !blocked) {
         final job = jobs
-            .where((j) => j.error == null && sameTarget(j))
+            .where(
+              (j) =>
+                  j.error == null && sameTarget(j) && !waitingForTranslation(j),
+            )
             .firstOrNull;
         if (job == null) break;
         active = job;
@@ -274,6 +323,7 @@ class DownloadUploads extends ChangeNotifier {
         job.error = 'Upload interrupted';
         if (!_save()) break;
         DownloadKeepAlive.instance.refresh();
+        Directory? work;
         try {
           if (!configured) {
             throw const UploadError('Select the destination again');
@@ -282,11 +332,34 @@ class DownloadUploads extends ChangeNotifier {
           final file = File(
             comic.isSingleCbz ? comic.baseDir : p.join(comic.baseDir, job.name),
           );
+          var upload = (file, job.digest);
+          final scope = job.record['scope'];
+          if (job.record['translationTask'] != null || scope != null) {
+            if (scope is! String) {
+              throw const UploadError('Translation incomplete');
+            }
+            if (await cbzDigest(file) != job.digest) {
+              throw const UploadError('Local CBZ changed');
+            }
+            final cache = await Directory(
+              App.cachePath,
+            ).create(recursive: true);
+            work = await cache.createTemp('translated-upload-');
+            upload = await translatedDownload(
+              comic: comic,
+              chapter: job.chapter,
+              scope: scope,
+              original: file,
+              work: work,
+              allowed: allowed,
+            );
+            if (!allowed()) throw const UploadError('Upload stopped');
+          }
           final client = _client = DownloadWebDav(_endpoint(selected!));
           final verify = deleteAfter && job.record['delete'] == true;
           await client.create(
-            file: file,
-            digest: job.digest,
+            file: upload.$1,
+            digest: upload.$2,
             directory: directory,
             book: comic.isSingleCbz ? null : downloadName(comic.title),
             name: comic.isSingleCbz
@@ -319,6 +392,17 @@ class DownloadUploads extends ChangeNotifier {
                 !LocalManager().isDownloading(current.id, current.comicType)) {
               File(file.path).deleteSync();
               LocalManager().forgetUploadedChapter(current, job.chapter);
+              if (scope is String) {
+                try {
+                  await ImageTranslationService.instance.discardRenderedScope(
+                    scope,
+                  );
+                } catch (e) {
+                  // The verified move already succeeded. Normal cache expiry
+                  // can reclaim any remaining renders without repeating it.
+                  debugPrint('Translated image cache cleanup failed: $e');
+                }
+              }
             } else {
               notice = 'Uploaded, local copy retained';
             }
@@ -327,6 +411,7 @@ class DownloadUploads extends ChangeNotifier {
         } catch (e) {
           job.error = e is UploadError ? e.message : 'Upload failed';
         } finally {
+          await work?.deleteIgnoreError(recursive: true);
           active = null;
           _client = null;
           _save();
@@ -336,6 +421,7 @@ class DownloadUploads extends ChangeNotifier {
     } finally {
       _running = false;
       active = null;
+      _watchWaitingJobs();
     }
   }
 }

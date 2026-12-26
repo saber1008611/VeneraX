@@ -403,42 +403,85 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// per-comic setting.
   ({List<String> cacheKeys, InpaintMode mode})? _currentTranslationTargets() {
     final reader = context.reader;
-    if (!ImageTranslationService.enabledFor(
-      reader.cid,
-      reader.type.sourceKey,
-    )) {
-      return null;
-    }
+    if (!reader.translationEnabled) return null;
     final (start, end) = reader.pageImageRange;
     if (start >= end) return null;
     return (
       cacheKeys: [
         for (var i = start; i < end; i++)
-          ImageTranslationService.cacheKeyFor(
-            reader.type.comicSource?.key,
-            reader.cid,
-            reader.eid,
-            i + 1,
-          ),
+          reader.translationPageKey(reader.eid, i + 1),
       ],
       mode: TranslationConfig.of(reader.cid, reader.type.sourceKey).mode,
     );
   }
 
-  /// The top-bar translation affordances: a status badge (translating / failed
-  /// with retry) and a toggle to peek at the original art. Empty when
-  /// translation is off for this comic.
+  bool _openingModels = false;
+
+  Future<void> _toggleLocalTranslation(bool value) async {
+    if (_openingModels) return;
+    final reader = context.reader;
+    final cid = reader.cid;
+    final source = reader.type.sourceKey;
+    if (value) {
+      final config = TranslationConfig.of(cid, source);
+      if (!TranslationConfig.supportsOffline(
+        config.sourceLang,
+        config.targetLang,
+      )) {
+        context.showMessage(message: 'Offline language pair unavailable'.tl);
+        return;
+      }
+      bool ready() =>
+          TranslationModels.offlineReady &&
+          TranslationModels.isReadyFor(config.sourceLang);
+      if (!ready()) {
+        _openingModels = true;
+        try {
+          await context.to(
+            () => TranslationModelsPage(sourceLang: config.sourceLang),
+          );
+        } finally {
+          _openingModels = false;
+        }
+        if (!mounted ||
+            cid != reader.cid ||
+            source != reader.type.sourceKey ||
+            !ready()) {
+          return;
+        }
+      }
+    }
+    reader.useStoredTranslations = false;
+    reader.showOriginalPages = false;
+    reader.translationRetry++;
+    ImageTranslationService.setLocalEnabled(cid, source, value);
+  }
+
   List<Widget> buildTranslationControls() {
     final reader = context.reader;
-    if (!ImageTranslationService.enabledFor(
+    final enabled = ImageTranslationService.isEnabledForComic(
       reader.cid,
       reader.type.sourceKey,
-    )) {
-      return const [];
-    }
+    );
+    final local =
+        enabled &&
+        TranslationConfig.of(reader.cid, reader.type.sourceKey).offline;
     final service = ImageTranslationService.instance;
     final targets = _currentTranslationTargets();
-    final widgets = <Widget>[];
+    final widgets = <Widget>[
+      Tooltip(
+        message: 'On-device translation'.tl,
+        child: Switch(
+          key: const ValueKey('reader-local-translation'),
+          value: local,
+          thumbIcon: const WidgetStatePropertyAll(
+            Icon(Icons.translate_rounded, size: 16),
+          ),
+          onChanged: _toggleLocalTranslation,
+        ),
+      ),
+    ];
+    if (!reader.translationEnabled) return widgets;
 
     // Show-original toggle: lets the reader compare against the source art
     // without disabling translation in settings.
@@ -451,6 +494,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           icon: Icon(
             reader.showOriginalPages ? Icons.translate : Icons.image_outlined,
           ),
+          key: const ValueKey('reader-compare-translation'),
           onPressed: reader.toggleShowOriginalPages,
         ),
       ),
@@ -501,12 +545,8 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
     for (final key in cacheKeys) {
       service.clearFailure(key, mode);
     }
-    // Dropping the cached image entries makes the providers reload and
-    // re-schedule the pages; the failure back-off was just cleared so they run
-    // immediately.
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    if (mounted) setState(() {});
+    context.reader.translationRetry++;
+    context.reader.update();
     if (error != null) {
       context.showMessage(message: error);
     }
@@ -1142,12 +1182,7 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   Widget _translationProgress() {
     final reader = context.reader;
     final service = ImageTranslationService.instance;
-    if (!ImageTranslationService.isEnabledForComic(
-      reader.cid,
-      reader.type.sourceKey,
-    )) {
-      return const SizedBox.shrink();
-    }
+    if (!reader.translationEnabled) return const SizedBox.shrink();
     return ListenableBuilder(
       listenable: Listenable.merge([
         reader._pageNotifier,
@@ -1186,6 +1221,13 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
           return ReaderTranslationPill(label: label);
         }
         if (statuses.contains(PageTranslationStatus.idle)) {
+          if (reader.libraryScopes == null &&
+              !ImageTranslationService.isReadyForComic(
+                reader.cid,
+                reader.type.sourceKey,
+              )) {
+            return ReaderTranslationPill(label: 'Translation not ready'.tl);
+          }
           return const SizedBox.shrink();
         }
         return ReaderTranslationPill(

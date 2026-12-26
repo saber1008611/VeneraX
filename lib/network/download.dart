@@ -25,6 +25,9 @@ import 'package:venera/utils/io.dart';
 import 'file_downloader.dart';
 
 abstract class DownloadTask with ChangeNotifier {
+  // Persist user intent across pauses, restarts and retries. Only hand it to
+  // the translator after the downloaded pages have been committed.
+  bool translateAfterDownload = false;
   /// 0-1
   double get progress;
 
@@ -875,6 +878,7 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
   Map<String, dynamic> toJson() {
     return {
       "type": "ImagesDownloadTask",
+      if(translateAfterDownload) "translateAfterDownload": true,
       "source": source.key,
       "comicId": comicId,
       "comic": comic?.toJson(),
@@ -921,7 +925,8 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       comicCover: json["comicCover"],
       comicTitle: json["comicTitle"],
     )
-      ..path = json["path"]
+      ..translateAfterDownload = json["translateAfterDownload"] == true
+      ..path = (json["path"])
       ..wasRunning = json["wasRunning"] ?? false
       ..userPaused = json["userPaused"] ?? false
       .._cover = json["cover"]
@@ -1374,6 +1379,7 @@ class ArchiveDownloadTask extends DownloadTask {
   Map<String, dynamic> toJson() {
     return {
       "type": "ArchiveDownloadTask",
+      if(translateAfterDownload) "translateAfterDownload": true,
       "archiveUrl": archiveUrl,
       "comic": comic.toJson(),
       "path": path,
@@ -1390,7 +1396,8 @@ class ArchiveDownloadTask extends DownloadTask {
       json["archiveUrl"],
       ComicDetails.fromJson(json["comic"]),
     )
-      ..path = json["path"]
+      ..translateAfterDownload = json["translateAfterDownload"] == true
+      ..path = (json["path"])
       ..wasRunning = json["wasRunning"] ?? false
       ..userPaused = json["userPaused"] ?? false;
   }

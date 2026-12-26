@@ -385,38 +385,34 @@ ReaderImageProvider _createImageProviderFromKey(
   // readiness: a device without translation models can still render a translated
   // page from a stored result that synced across (see renderStoredPage). When
   // models ARE present, missing pages get translated on demand as before.
-  if (!reader.showOriginalPages &&
-      ImageTranslationService.isEnabledForComic(
-        reader.cid,
-        reader.type.sourceKey,
-      )) {
-    translationKey = ImageTranslationService.cacheKeyFor(
-      reader.type.comicSource?.key,
-      reader.cid,
-      eid,
-      page,
-    );
-    legacyTranslationKey = ImageTranslationService.legacyCacheKeyFor(
-      imageKey,
-      reader.type.comicSource?.key,
-      reader.cid,
-      eid,
-    );
+  String? letteringVariant;
+  final storedScope = reader.libraryScopes?[eid];
+  if (reader.showsTranslation && (reader.libraryScopes == null || storedScope != null)) {
+    translationKey = reader.translationPageKey(eid,page);
+    legacyTranslationKey = storedScope == null
+        ? ImageTranslationService.legacyCacheKeyFor(imageKey,reader.type.comicSource?.key,reader.cid,eid)
+        : '$storedScope$imageKey';
     translationConfig = TranslationConfig.of(
       reader.cid,
       reader.type.comicSource?.key,
     );
-    translated = ImageTranslationService.instance.isTranslated(
-      translationKey,
-      translationConfig.mode,
-    );
+    final service = ImageTranslationService.instance;
+    if (service.noContent(translationKey)) {
+      translationKey = null;
+      legacyTranslationKey = null;
+      translationConfig = null;
+    } else {
+      letteringVariant = service.enhancementVariant(translationKey, translationConfig.mode);
+      translated = letteringVariant != null;
+    }
   }
-  final diskCacheKey = ImageDownloader.imageCacheKey(
+  final originalKey = ImageDownloader.imageCacheKey(
     imageKey,
     reader.type.comicSource?.key,
     reader.cid,
     eid,
   );
+  final diskCacheKey = letteringVariant == null ? originalKey : '$originalKey@$letteringVariant';
   final admittedStamp = AcnetUpscaler.instance.upgradeStampFor(
     diskCacheKey,
     page,
@@ -459,9 +455,12 @@ ReaderImageProvider _createImageProviderFromKey(
         : _decodeWidthFor(context),
     previewMaxPixels: screenPreview ? _previewPixelBudget : 0,
     translationKey: translationKey,
+    storedOnly: storedScope != null,
     legacyTranslationKey: legacyTranslationKey,
     translationConfig: translationConfig,
     translated: translated,
+    letteringVariant: letteringVariant,
+    translationAttempt: reader.translationRetry,
     comicTitle: reader.book.name,
     comicCover: reader.book.history.cover,
     chapterTitle:
@@ -479,7 +478,7 @@ ReaderImageProvider _createImageProviderFromKey(
 /// The external texture the upscaler published for this page, when the C2
 /// zero-copy path is live. Null means "draw it the classic way".
 PageTextureSlot? _pageTextureFromKey(
-  String imageKey,
+  String diskKey,
   BuildContext context,
   int page, {
   int? chapter,
@@ -487,14 +486,6 @@ PageTextureSlot? _pageTextureFromKey(
   final reader = context.reader;
   if (!AcnetUpscaler.instance.isEnabled) return null;
   final chapterNumber = chapter ?? reader.chapter;
-  final eid =
-      reader.book.chapters?.ids.elementAtOrNull(chapterNumber - 1) ?? '0';
-  final diskKey = ImageDownloader.imageCacheKey(
-    imageKey,
-    reader.type.comicSource?.key,
-    reader.cid,
-    eid,
-  );
   final slot = AcnetUpscaler.instance.textureFor(diskKey);
   if (slot != null) {
     // Keep this slot from being recycled while the page is on screen.

@@ -1042,7 +1042,9 @@ class _GalleryModeState extends State<_GalleryMode>
     // page in over it. Without this the first frame of a turn was the page's
     // background (white in the light theme) for as long as a full scan took to
     // decode. It applies whether or not an enhanced copy exists.
-    final cachedBase = _rawProviders[imageKey];
+    final previous = _rawProviders[imageKey];
+    final cachedBase = previous?.translationKey == sharp.translationKey &&
+        previous?.letteringVariant == sharp.letteringVariant ? previous : null;
     final base = cachedBase ?? _previewProvider(page - 1);
     return RepaintBoundary(
       child: ReaderPageLayers(

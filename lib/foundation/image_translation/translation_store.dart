@@ -95,10 +95,7 @@ class StoredTranslationComic {
 }
 
 class TranslationMergeResult {
-  const TranslationMergeResult({
-    this.applied = 0,
-    this.changedKeys = const {},
-  });
+  const TranslationMergeResult({this.applied = 0, this.changedKeys = const {}});
 
   /// Incoming pages that are now stored here (new or newer than ours).
   final int applied;
@@ -184,14 +181,18 @@ class TranslationStore with ChangeNotifier {
     }
 
     try {
-      if (!_requiredColumns.every(_columnsOf(src, 'translated_page').contains)) {
+      if (!_requiredColumns.every(
+        _columnsOf(src, 'translated_page').contains,
+      )) {
         return const TranslationMergeResult();
       }
       var rows = src.select(
         "select cache_key, regions, time from translated_page;",
       );
       var indexRows =
-          _indexColumns.every(_columnsOf(src, 'translated_chapter_index').contains)
+          _indexColumns.every(
+            _columnsOf(src, 'translated_chapter_index').contains,
+          )
           ? src.select("select * from translated_chapter_index;")
           : const <Row>[];
       var tombstoneRows =
@@ -289,7 +290,10 @@ class TranslationStore with ChangeNotifier {
       src.dispose();
     }
     if (applied.isNotEmpty || changed.isNotEmpty) _notifyChanged();
-    return TranslationMergeResult(applied: applied.length, changedKeys: changed);
+    return TranslationMergeResult(
+      applied: applied.length,
+      changedKeys: changed,
+    );
   }
 
   static Set<String> _columnsOf(CommonDatabase db, String table) => db
@@ -331,8 +335,7 @@ class TranslationStore with ChangeNotifier {
     for (var t in tombstones) {
       var prefix = t['scope_prefix'] as String;
       var args = [prefix, _prefixEnd(prefix), t['deleted_at'] as int];
-      const where =
-          "cache_key >= ? and cache_key < ? and ifnull(time, 0) <= ?";
+      const where = "cache_key >= ? and cache_key < ? and ifnull(time, 0) <= ?";
       for (var row in _db.select(
         "select cache_key from translated_page where $where;",
         args,
@@ -736,13 +739,48 @@ class TranslationStore with ChangeNotifier {
     }).toList();
   }
 
-  List<StoredTranslationComic> get comics {
+  int readingPage(String scope, int preferred) {
+    if (!isInitialized) return preferred;
+    final start = '${scope}p';
+    final end = _prefixEnd(start);
+    // Page keys use decimal ordinals. Sort by length first so p10 follows p9.
+    final rows = _db.select(
+      'select cache_key from translated_page where cache_key >= ? and cache_key < ? '
+      'order by cache_key = ? desc, length(cache_key), cache_key limit 1',
+      [start, end, '$start$preferred@'],
+    );
+    if (rows.isEmpty) return preferred;
+    final key = rows.first['cache_key'] as String;
+    return int.tryParse(key.substring(start.length).replaceFirst('@', '')) ??
+        preferred;
+  }
+
+  List<StoredTranslationComic> get comics => _groupComics(chapters);
+
+  // Multiple language/engine generations share a cover. Count each chapter
+  // once, using the same newest-first selection as the reader.
+  List<StoredTranslationComic> get libraryComics {
+    final seen = <(String, String, String)>{};
+    return _groupComics(
+      chapters.where((row) {
+        final c = row.identity;
+        return seen.add((c.sourceKey, c.comicId, c.chapterId));
+      }),
+      combineLanguages: true,
+    );
+  }
+
+  List<StoredTranslationComic> _groupComics(
+    Iterable<StoredTranslationChapter> entries, {
+    bool combineLanguages = false,
+  }) {
     var grouped = <String, List<StoredTranslationChapter>>{};
-    for (var chapter in chapters) {
+    for (var chapter in entries) {
       var identity = chapter.identity;
-      var key =
-          '${identity.sourceLang}\u0000${identity.targetLang}\u0000'
-          '${identity.sourceKey}\u0000${identity.comicId}';
+      var key = combineLanguages
+          ? '${identity.sourceKey}\u0000${identity.comicId}'
+          : '${identity.sourceLang}\u0000${identity.targetLang}\u0000'
+                '${identity.sourceKey}\u0000${identity.comicId}';
       grouped.putIfAbsent(key, () => []).add(chapter);
     }
     var result = <StoredTranslationComic>[];
@@ -850,6 +888,15 @@ class TranslationStore with ChangeNotifier {
     }
   }
 
+  int renderedVersion(String cacheKey) {
+    if (!isInitialized) return 0;
+    final rows = _db.select(
+      'select time from translated_page where cache_key = ?',
+      [cacheKey],
+    );
+    return rows.isEmpty ? 0 : rows.first['time'] as int;
+  }
+
   /// Moves a page stored under the pre-#287 transport-derived key to the stable
   /// page-ordinal [cacheKey] and returns its regions, or null when no such row
   /// exists. The rewrite happens once per page, on the first read that can still
@@ -891,11 +938,13 @@ class TranslationStore with ChangeNotifier {
     if (!isInitialized) return 0;
     var args = [scopePrefix, _prefixEnd(scopePrefix)];
     var newest =
-        _db.select(
-              "select max(time) as t from translated_page "
-              "where cache_key >= ? and cache_key < ?;",
-              args,
-            ).first['t']
+        _db
+                .select(
+                  "select max(time) as t from translated_page "
+                  "where cache_key >= ? and cache_key < ?;",
+                  args,
+                )
+                .first['t']
             as int? ??
         0;
     // Recorded first: a crash right after still removes these pages on the next

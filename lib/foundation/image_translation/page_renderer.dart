@@ -245,7 +245,11 @@ const _minGlyphSize = 4.0;
 /// constraint, so comparing against a narrower value is never satisfiable.
 const _minLayoutWidth = 8.0;
 
+// Canvas lettering does not inherit the app's Material text theme.
+const _letteringFallbacks = ['Microsoft YaHei', 'Noto Sans CJK SC', 'PingFang SC', 'Yu Gothic', 'Malgun Gothic'];
+
 TextStyle _fillStyle(ui.Color color, double fontSize) => TextStyle(
+  fontFamilyFallback: _letteringFallbacks,
   color: color,
   fontSize: fontSize,
   height: 1.2,
@@ -253,6 +257,7 @@ TextStyle _fillStyle(ui.Color color, double fontSize) => TextStyle(
 );
 
 TextStyle _strokeStyle(ui.Color outline, double fontSize) => TextStyle(
+  fontFamilyFallback: _letteringFallbacks,
   fontSize: fontSize,
   height: 1.2,
   fontWeight: FontWeight.w500,

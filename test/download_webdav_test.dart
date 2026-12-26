@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:venera/foundation/image_translation/translation_store.dart';
+import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'dart:convert';
 import 'dart:ui' as ui;
 import 'package:archive/archive.dart';
@@ -43,6 +45,7 @@ void main() {
     await JsEngine().init();
     await ComicSourceManager().init();
     await LocalManager().init();
+    await TranslationStore().init();
     LocalManager().path = root.path;
     debugDefaultTargetPlatformOverride = null;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -106,6 +109,7 @@ void main() {
     expect(queue.enabled, isTrue);
   });
   tearDownAll(() async {
+    TranslationStore().close();
     await server.close(force: true);
     try {
       await root.delete(recursive: true);
@@ -244,6 +248,45 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
   }
+
+  test(
+    'machine translation waits, rejects missing results and protects originals on corrupt readback',
+    () async {
+      final packed = await prepare('offline');
+      final comic = packed.comic;
+      final original = File(comic.baseDir);
+      final tasks = PreTranslationTaskManager.instance;
+      final task = PreTranslationTask(
+        id: 'offline',
+        cid: comic.id,
+        sourceKey: comic.sourceKey,
+        comicType: comic.comicType,
+        title: comic.title,
+        chapters: [PreTranslationChapter(eid: '0', title: comic.title)],
+        createdAt: DateTime.now(),
+        localOnly: true,
+      );
+      tasks.currentTasks.add(task);
+      queue.enqueue(packed, translation: task);
+      expect(queue.active, isNull);
+      expect(calls, isEmpty);
+      tasks.currentTasks.remove(task);
+      tasks.clearHistory();
+      await finish(queue);
+      final job = queue.jobs.single;
+      expect(job.error, 'Translation incomplete');
+      expect(calls, isEmpty);
+      expect(await original.exists(), isTrue);
+      TranslationStore().put(job.record['scope'] + 'p1@', const []);
+      corrupt = true;
+      queue.retry(job);
+      await finish(queue);
+      expect(calls.last, startsWith('GET '));
+      expect(job.error, isNotNull);
+      expect(await cbzDigest(original), job.digest);
+      expect(LocalManager().find(comic.id, comic.comicType), isNotNull);
+    },
+  );
 
   test(
     'single uploaded then verified and removed from local library',

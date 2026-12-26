@@ -26,7 +26,7 @@ abstract final class TranslationEngine {
     void Function(int, int)? progress,
   }) async {
     if (texts.isEmpty) return const LlmTranslationResult([], {});
-    if (config.offline != TranslationConfig.useOffline) {
+    if (!config.isCurrentEngine) {
       throw StateError('Translation engine changed');
     }
     if (!config.offline) {

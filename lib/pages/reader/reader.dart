@@ -52,6 +52,7 @@ import 'package:venera/foundation/image_provider/base_image_provider.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
+import 'package:venera/foundation/image_translation/translation_models.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_types.dart';
 import 'package:venera/foundation/local.dart';
@@ -180,6 +181,7 @@ class Reader extends StatefulWidget {
     required this.name,
     required this.chapters,
     required this.history,
+    this.storedTranslations,
     this.initialPage,
     this.initialChapter,
     this.initialChapterGroup,
@@ -209,6 +211,10 @@ class Reader extends StatefulWidget {
   final int? initialChapterGroup;
 
   final History history;
+
+  /// Chapter ids mapped to the exact saved language/engine prefix.
+  /// Opening the translation library never authorizes new API requests.
+  final Map<String,String>? storedTranslations;
 
   @override
   State<Reader> createState() => _ReaderState();
@@ -710,14 +716,23 @@ class _ReaderState extends State<Reader>
   /// translation is enabled — a temporary, session-only toggle so the reader
   /// can check the source art without turning translation off in settings.
   bool showOriginalPages = false;
+  bool useStoredTranslations = true;
+  Map<String,String>? get libraryScopes => useStoredTranslations && cid == widget.cid
+      ? widget.storedTranslations : null;
+  bool get translationEnabled => libraryScopes != null ||
+      ImageTranslationService.isEnabledForComic(cid, type.sourceKey);
+  bool get showsTranslation => !showOriginalPages && translationEnabled;
+  String translationPageKey(String chapterId,int index) {
+    final stored=libraryScopes?[chapterId];
+    return stored == null
+        ? ImageTranslationService.cacheKeyFor(type.comicSource?.key,cid,chapterId,index)
+        : '${stored}p$index@';
+  }
+  int translationRetry = 0;
 
   void toggleShowOriginalPages() {
     showOriginalPages = !showOriginalPages;
-    // The provider key embeds the translation flag, so switching produces new
-    // providers; clear the live image cache so the toggled variant is shown
-    // immediately instead of a stale cached frame.
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
+    // Each variant has its own provider identity. Keep the other frame warm.
     if (mounted) update();
   }
 

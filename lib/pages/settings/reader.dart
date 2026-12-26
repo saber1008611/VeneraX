@@ -235,7 +235,7 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               ),
               section(
                 "How to use".tl,
-                "Enable Translate pages while reading for each comic in reader settings. You can also pre-translate chapters from comic details."
+                "Use the local switch beside Show original in the reader. From comic details, choose Download and translate on this device to translate in the background."
                     .tl,
               ),
               section(
@@ -1527,15 +1527,21 @@ class _ReaderSettingsState extends State<ReaderSettings> {
               // Translation is per-comic on purpose (it spends tokens): the
               // switch only appears when a specific comic is in context (opened
               // from the reader / detail page), and toggles that comic alone.
-              if (widget.comicId != null && widget.comicSource != null)
+              if (TranslationConfig.useOffline)
                 ListTile(
+                  leading: const Icon(Icons.offline_bolt_outlined),
                   title: Text("Translate pages while reading".tl),
+                  subtitle: Text("Use the local switch next to Show original in the reader.".tl),
+                )
+              else if (widget.comicId != null && widget.comicSource != null)
+                ListTile(
+                  title: Text("API translation while reading".tl),
                   subtitle: Text(
                     "Applies to this comic only. The original shows until a page finishes translating."
                         .tl,
                   ),
                   trailing: Switch(
-                    value: ImageTranslationService.isEnabledForComic(
+                    value: !_effectiveTranslationConfig().offline && ImageTranslationService.isEnabledForComic(
                       widget.comicId!,
                       widget.comicSource!,
                     ),

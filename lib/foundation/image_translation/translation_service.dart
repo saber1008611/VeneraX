@@ -107,7 +107,7 @@ class ImageTranslationService with ChangeNotifier {
   /// independent markers, and a mode change addresses different entries instead
   /// of needing the whole set cleared.
   final _failures = <String, DateTime>{};
-  final _completed = <String>{};
+  final _completed = <String, int>{};
 
   /// Last error message per failed page, for the reader's retry affordance.
   final _errors = <String, String>{};
@@ -122,17 +122,42 @@ class ImageTranslationService with ChangeNotifier {
   /// Feeds the provider identity so a finished background translation produces
   /// a new provider and the visible image swaps in place.
   bool isTranslated(String cacheKey, InpaintMode mode) {
-    return _completed.contains(renderedKey(cacheKey, mode));
+    return _completed.containsKey(renderedKey(cacheKey, mode));
   }
 
   void markTranslated(String cacheKey, InpaintMode mode) {
-    if (_completed.add(renderedKey(cacheKey, mode))) _progressChanged();
+    final key = renderedKey(cacheKey, mode);
+    if (!_completed.containsKey(key)) {
+      _completed[key] = TranslationStore().renderedVersion(cacheKey);
+      _progressChanged();
+      // A stored/pre-translated page may also arrive while a raw provider is live.
+      scheduleMicrotask(notifyListeners);
+    }
+  }
+
+  /// Never let a cached enhancement of the original cover newly drawn text.
+  /// The durable version changes when the user re-translates a page.
+  String? enhancementVariant(String cacheKey, InpaintMode mode) {
+    final key = renderedKey(cacheKey, mode);
+    final version = _completed[key];
+    return version == null ? null : '$key@$version';
+  }
+
+  bool noContent(String key) => _noContent.contains(key);
+
+  void _markEmpty(String key) {
+    if (_noContent.add(key)) {
+      _progressChanged();
+      scheduleMicrotask(notifyListeners);
+    }
   }
 
   /// Current per-page translation state, for the reader status badge.
   PageTranslationStatus statusOf(String cacheKey, InpaintMode mode) {
     var renderKey = renderedKey(cacheKey, mode);
-    if (_completed.contains(renderKey)) return PageTranslationStatus.translated;
+    if (_completed.containsKey(renderKey)) {
+      return PageTranslationStatus.translated;
+    }
     if (_noContent.contains(cacheKey)) return PageTranslationStatus.noContent;
     if (_progress.containsKey(renderKey) ||
         _active.any((t) => t.cacheKey == cacheKey && t.config.mode == mode)) {
@@ -230,6 +255,12 @@ class ImageTranslationService with ChangeNotifier {
 
   /// Whether the user turned translation on for this specific comic.
   static bool isEnabledForComic(String cid, String sourceKey) {
+    final local = TranslationConfig.localChoice('$cid@$sourceKey');
+    if (local != null) return local;
+    return apiEnabled(cid, sourceKey);
+  }
+
+  static bool apiEnabled(String cid, String sourceKey) {
     var stored = appdata.implicitData[_enabledComicsKey];
     if (stored is! Map) return false;
     return stored['$cid@$sourceKey'] == true;
@@ -240,15 +271,48 @@ class ImageTranslationService with ChangeNotifier {
   /// not part of the preference store and are resolved by the UI when known.
   static Set<String> get enabledComicKeys {
     var stored = appdata.implicitData[_enabledComicsKey];
-    if (stored is! Map) return const {};
-    return stored.entries
-        .where((entry) => entry.value == true)
-        .map((entry) => entry.key.toString())
-        .toSet();
+    final local = appdata.settings[TranslationConfig.localComicsKey];
+    return {
+      if (stored is Map)
+        for (final key in stored.keys)
+          if (stored[key] == true &&
+              TranslationConfig.localChoice(key.toString()) == null)
+            key.toString(),
+      if (local is Map)
+        for (final key in local.keys)
+          if (local[key] == true) key.toString(),
+    };
+  }
+
+  // An explicit OFF overrides the synced API flag: stopping the free
+  // translator must never silently start a billable request.
+  static void setLocalEnabled(String cid, String sourceKey, bool enabled) {
+    _writeLocalChoice('$cid@$sourceKey', enabled);
+    instance.clearQueue(comicKey: '$cid@$sourceKey');
+    instance.notifyListeners();
+  }
+
+  static void _writeLocalChoice(String key, bool? choice) {
+    final previous = appdata.settings[TranslationConfig.localComicsKey];
+    final choices = previous is Map
+        ? Map<String, dynamic>.from(previous)
+        : <String, dynamic>{};
+    if (choice == null) {
+      if (choices.remove(key) == null) return;
+    } else {
+      choices[key] = choice;
+    }
+    appdata.settings[TranslationConfig.localComicsKey] = choices;
+    unawaited(appdata.saveData(false));
   }
 
   /// Turns translation on/off for one comic only.
   static void setEnabledForComic(String cid, String sourceKey, bool enabled) {
+    if (TranslationConfig.useOffline) {
+      setLocalEnabled(cid, sourceKey, enabled);
+      return;
+    }
+    _writeLocalChoice('$cid@$sourceKey', null);
     var stored = appdata.implicitData[_enabledComicsKey];
     var map = stored is Map
         ? Map<String, dynamic>.from(stored)
@@ -280,7 +344,13 @@ class ImageTranslationService with ChangeNotifier {
   }
 
   /// Prefix covering every cached page of one chapter.
-  static String chapterScopePrefix(String? sourceKey, String cid, String eid) {
+  static String chapterScopePrefix(
+    String? sourceKey,
+    String cid,
+    String eid, {
+    TranslationConfig? config,
+  }) {
+    if (config != null) return '${config.cachePrefix}$sourceKey@$cid@$eid@';
     return '${comicScopePrefix(sourceKey, cid)}$eid@';
   }
 
@@ -294,7 +364,7 @@ class ImageTranslationService with ChangeNotifier {
     String chapterTitle = '',
   }) {
     return TranslationChapterIdentity(
-      scopePrefix: chapterScopePrefix(sourceKey, cid, eid),
+      scopePrefix: chapterScopePrefix(sourceKey, cid, eid, config: config),
       sourceKey: sourceKey ?? SourcePlatformResolver.localCanonicalKey,
       comicId: cid,
       chapterId: eid,
@@ -328,9 +398,10 @@ class ImageTranslationService with ChangeNotifier {
     String? sourceKey,
     String cid,
     String eid,
-    int page,
-  ) {
-    return '${chapterScopePrefix(sourceKey, cid, eid)}p$page@';
+    int page, {
+    TranslationConfig? config,
+  }) {
+    return '${chapterScopePrefix(sourceKey, cid, eid, config: config)}p$page@';
   }
 
   /// The key a page was stored under before [cacheKeyFor] switched to the page
@@ -341,9 +412,10 @@ class ImageTranslationService with ChangeNotifier {
     String imageKey,
     String? sourceKey,
     String cid,
-    String eid,
-  ) {
-    return '${chapterScopePrefix(sourceKey, cid, eid)}$imageKey';
+    String eid, {
+    TranslationConfig? config,
+  }) {
+    return '${chapterScopePrefix(sourceKey, cid, eid, config: config)}$imageKey';
   }
 
   /// Stored regions for a page, adopting a legacy transport-keyed row when the
@@ -357,14 +429,21 @@ class ImageTranslationService with ChangeNotifier {
     return TranslationStore().adoptLegacyKey(legacyCacheKey, cacheKey);
   }
 
+  /// Free image copies after a verified move. Keep language, regions and text
+  /// so the library can redraw the translation from the online source.
+  Future<int> discardRenderedScope(String scopePrefix) async {
+    final removed = await CacheManager().deleteByPrefix(scopePrefix);
+    _completed.removeWhere((k, _) => k.startsWith(scopePrefix));
+    return removed;
+  }
+
   /// Removes the rendered-image cache AND the durable stored text for every
   /// page under [scopePrefix], so the next view/pre-translate re-runs from
   /// scratch. Also clears the in-memory "done/empty/failed" markers for those
   /// keys. The store keys on the same prefix, so one call drops both levels.
   Future<int> invalidateScope(String scopePrefix) async {
-    var removed = await CacheManager().deleteByPrefix(scopePrefix);
+    var removed = await discardRenderedScope(scopePrefix);
     TranslationStore().deleteByPrefix(scopePrefix);
-    _completed.removeWhere((k) => k.startsWith(scopePrefix));
     _noContent.removeWhere((k) => k.startsWith(scopePrefix));
     _failures.removeWhere((k, _) => k.startsWith(scopePrefix));
     // Publish the deletion so other devices drop these pages too.
@@ -491,16 +570,8 @@ class ImageTranslationService with ChangeNotifier {
     );
   }
 
-  /// Indexed translated comics whose language pair still matches the comic's
-  /// current reader settings. Older language generations remain stored, but
-  /// are not presented as directly usable results for the current config.
-  static List<StoredTranslationComic> get translatedComics {
-    return TranslationStore().comics.where((comic) {
-      var config = TranslationConfig.of(comic.comicId, comic.sourceKey);
-      return comic.sourceLang == config.sourceLang &&
-          comic.targetLang == config.targetLang;
-    }).toList();
-  }
+  static List<StoredTranslationComic> get translatedComics =>
+      TranslationStore().libraryComics;
 
   /// Renders a page purely from an already-stored text result — no OCR, no LLM,
   /// no models. This is what lets a device that received another device's
@@ -520,7 +591,9 @@ class ImageTranslationService with ChangeNotifier {
     required TranslationChapterIdentity chapter,
     String? legacyCacheKey,
   }) async {
-    TranslationStore().recordExistingChapter(chapter);
+    if (cacheKey.startsWith(chapter.scopePrefix)) {
+      TranslationStore().recordExistingChapter(chapter);
+    }
     var renderKey = renderedKey(cacheKey, mode);
     var cached = await CacheManager().findCache(renderKey);
     if (cached != null) {
@@ -534,7 +607,7 @@ class ImageTranslationService with ChangeNotifier {
     }
     if (regions.isEmpty) {
       // Stored "no translatable text" result; nothing to render.
-      if (_noContent.add(cacheKey)) _progressChanged();
+      _markEmpty(cacheKey);
       return null;
     }
     var pipeline = _pipeline ??= PageTranslationPipeline();
@@ -633,7 +706,7 @@ class ImageTranslationService with ChangeNotifier {
     if (regions.isEmpty) {
       // Nothing translatable; the cached empty result keeps this page from
       // being re-analyzed, even across restarts.
-      _noContent.add(cacheKey);
+      _markEmpty(cacheKey);
       return _TranslateOutcome.noContent;
     }
     _progress[renderKey] = (1, 1);
@@ -731,7 +804,7 @@ class ImageTranslationService with ChangeNotifier {
       try {
         var renderKey = renderedKey(p.cacheKey, config.mode);
         if (await CacheManager().findCache(renderKey) != null) {
-          _completed.add(renderKey);
+          markTranslated(p.cacheKey, config.mode);
           success[i] = true;
           settled[i] = true;
           continue;
@@ -832,7 +905,7 @@ class ImageTranslationService with ChangeNotifier {
           TranslationStore().put(p.cacheKey, regions, chapter: chapter);
         }
         if (regions.isEmpty) {
-          _noContent.add(p.cacheKey);
+          _markEmpty(p.cacheKey);
           success[i] = true; // no translatable text still counts as handled
           continue;
         }
@@ -941,7 +1014,8 @@ class ImageTranslationService with ChangeNotifier {
       // in the queue; its key then belongs to a superseded language pair, so
       // drop it rather than paying for a translation nothing will read.
       var current = TranslationConfig.of(task.cid, task.sourceKey);
-      if (!task.cacheKey.startsWith(current.cachePrefix) ||
+      if (TranslationConfig.localChoice(current.comicKey!) == false ||
+          !task.cacheKey.startsWith(current.cachePrefix) ||
           current.mode != task.config.mode) {
         return;
       }
@@ -1254,13 +1328,12 @@ class ImageTranslationService with ChangeNotifier {
   }
 
   void _notifyDone(_TranslationTask task) {
-    _completed.add(task.cacheKey);
+    markTranslated(task.cacheKey, task.config.mode);
     for (var listener in task.listeners) {
       try {
         listener();
       } catch (_) {}
     }
-    notifyListeners();
   }
 
   /// Frees model memory after the reader has been idle for a while.
@@ -1275,8 +1348,12 @@ class ImageTranslationService with ChangeNotifier {
   }
 
   /// Drops queued-but-not-started work (e.g. when leaving the reader).
-  void clearQueue() {
-    _queue.removeWhere((task) => !_active.contains(task));
+  void clearQueue({String? comicKey}) {
+    _queue.removeWhere(
+      (task) =>
+          !_active.contains(task) &&
+          (comicKey == null || task.config.comicKey == comicKey),
+    );
     _progressChanged();
     if (_queue.isEmpty && _active.isEmpty) {
       _scheduleRelease();

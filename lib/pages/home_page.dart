@@ -1056,7 +1056,12 @@ class _TranslatedComicsState extends State<_TranslatedComics> {
                         ),
                         width: tileSize.width,
                         height: tileSize.height,
-                        onTap: () => openTranslatedChaptersPage(context, item),
+                        onTap: () => openTranslationReader(context, _asComic(item)),
+                        onMenu: (position) => showMenuX(context,position,[
+                          retranslateMenuEntry(context, _asComic(item)),
+                          MenuEntry(icon:Icons.info_outline_rounded,text:'Open comic details'.tl,
+                            onClick:()=>context.to(()=>ComicPage(id:item.comicId,sourceKey:item.sourceKey,title:item.title,cover:item.cover))),
+                        ]),
                       ).paddingHorizontal(8).paddingVertical(2);
                     },
                   ),

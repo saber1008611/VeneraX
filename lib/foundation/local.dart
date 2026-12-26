@@ -13,6 +13,7 @@ import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/download_keepalive.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/network/download.dart';
@@ -901,8 +902,7 @@ class LocalManager with ChangeNotifier {
     final packed=await DownloadCbz.pack(comic,counts);
     if(!current() || path!=root) return;
     await add(packed.comic);
-    DownloadUploads.instance.enqueue(packed);
-    _finishDownload(task);
+    _finishDownload(task, packed: packed);
     await saveCurrentDownloadingTasks();
     await packed.cleanStaging();
   }
@@ -912,9 +912,32 @@ class LocalManager with ChangeNotifier {
     _finishDownload(task);
   }
 
-  void _finishDownload(DownloadTask task){
+  void _finishDownload(DownloadTask task, {PackedDownload? packed}){
+    PreTranslationTask? translation;
     _retryRequested.remove(task);
     final finishedTitle = task.title;
+    if (task.translateAfterDownload) {
+      try {
+        final comic = find(task.id, task.comicType);
+        if (comic == null) throw StateError('Downloaded comic not found');
+        translation = PreTranslationTaskManager.instance.startDownloaded(
+          comic,
+          selected: task is ImagesDownloadTask ? task.chapters : null,
+          remoteCover: task is ImagesDownloadTask
+              ? task.comic?.cover ?? task.comicCover
+              : task.cover,
+        );
+        if (translation == null) throw StateError('Offline models unavailable');
+      } catch (e,s) {
+        Log.error('Download translation', 'Could not start offline translation: $e', s);
+        if (!App.isBackgroundTask) {
+          App.rootContext.showMessage(message:'Download complete. Check offline translation models.'.tl);
+        }
+      }
+    }
+    if (packed != null && (!task.translateAfterDownload || translation != null)) {
+      DownloadUploads.instance.enqueue(packed, translation: translation);
+    }
     downloadingTasks.remove(task);
     notifyListeners();
     saveCurrentDownloadingTasks();

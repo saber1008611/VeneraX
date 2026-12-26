@@ -17,6 +17,7 @@ import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/image_translation/translation_types.dart';
 import 'package:venera/foundation/local.dart';
+import 'package:venera/foundation/download_cbz.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/utils/data_sync.dart';
@@ -104,6 +105,7 @@ class PreTranslationTask {
     required this.chapters,
     required this.createdAt,
     this.cover = '',
+    this.localOnly = false,
     this.status = PreTranslationTaskStatus.running,
     this.finishedAt,
   });
@@ -124,7 +126,9 @@ class PreTranslationTask {
   /// This comic's own language pair + text-removal mode. Resolved live, exactly
   /// like [ImageTranslationService.cacheKeyFor] does, so the config and the
   /// cache keys a job writes to always describe the same generation.
-  TranslationConfig get config => TranslationConfig.of(cid, sourceKey);
+  final bool localOnly;
+  TranslationConfig get config =>
+      TranslationConfig.of(cid, sourceKey, localOnly: localOnly);
 
   bool get isRunning => status == PreTranslationTaskStatus.running;
 
@@ -161,6 +165,7 @@ class PreTranslationTask {
     'cid': cid,
     'sourceKey': sourceKey,
     'comicType': comicType.value,
+    'localOnly': localOnly,
     'title': title,
     'cover': cover,
     'createdAt': createdAt.toIso8601String(),
@@ -175,6 +180,7 @@ class PreTranslationTask {
       cid: json['cid']?.toString() ?? '',
       sourceKey: json['sourceKey']?.toString() ?? '',
       comicType: ComicType(json['comicType'] ?? 0),
+      localOnly: json['localOnly'] == true,
       title: json['title']?.toString() ?? '',
       cover: json['cover']?.toString() ?? '',
       createdAt: DateTime.tryParse(json['createdAt'] ?? '') ?? DateTime.now(),
@@ -344,9 +350,35 @@ class PreTranslationTaskManager with ChangeNotifier {
 
   void Function(PreTranslationTask task)? onTaskFinished;
 
-  /// Starts pre-translating [chapters] (source chapter ids) of a comic. Returns
-  /// null when translation is not usable (models/endpoint not configured) or a
-  /// job for the comic is already running.
+  /// Queue only the chapters saved by this download, using local models.
+  PreTranslationTask? startDownloaded(
+    LocalComic comic, {
+    List<String>? selected,
+    String? remoteCover,
+  }) {
+    final ids = comic.hasChapters
+        ? (selected ?? comic.downloadedChapters)
+              .where(comic.downloadedChapters.contains)
+              .toSet()
+        : {'0'};
+    if (ids.isEmpty) return null;
+    final titles = comic.chapters?.allChapters;
+    final chapters = [
+      for (final id in ids)
+        PreTranslationChapter(eid: id, title: titles?[id] ?? comic.title),
+    ];
+    ImageTranslationService.setLocalEnabled(comic.id, comic.sourceKey, true);
+    return start(
+      cid: comic.id,
+      sourceKey: comic.sourceKey,
+      comicType: comic.comicType,
+      title: comic.title,
+      cover: remoteCover ?? comic.cover,
+      chapters: chapters,
+      localOnly: true,
+    );
+  }
+
   PreTranslationTask? start({
     required String cid,
     required String sourceKey,
@@ -354,15 +386,30 @@ class PreTranslationTaskManager with ChangeNotifier {
     required String title,
     required List<PreTranslationChapter> chapters,
     String cover = '',
+    bool localOnly = false,
   }) {
-    if (!ImageTranslationService.isReadyForComic(cid, sourceKey) ||
-        chapters.isEmpty) {
+    final config = TranslationConfig.of(cid, sourceKey, localOnly: localOnly);
+    if (!ImageTranslationService.ready(config) || chapters.isEmpty) {
       return null;
     }
     var existing = currentTasks
-        .where((t) => t.comicKey == '$cid@$sourceKey' && t.isRunning)
+        .where(
+          (t) =>
+              t.comicKey == '$cid@$sourceKey' &&
+              t.isRunning &&
+              (!localOnly || t.localOnly),
+        )
         .firstOrNull;
     if (existing != null) {
+      if (localOnly) {
+        final known = existing.chapters
+            .where((c) => !c.canceled)
+            .map((c) => c.eid)
+            .toSet();
+        existing.chapters.addAll(chapters.where((c) => known.add(c.eid)));
+        _saveActive();
+        notifyListeners();
+      }
       return existing;
     }
     var task = PreTranslationTask(
@@ -372,7 +419,8 @@ class PreTranslationTaskManager with ChangeNotifier {
       comicType: comicType,
       title: title,
       cover: cover,
-      chapters: chapters,
+      chapters: List.of(chapters),
+      localOnly: config.offline,
       createdAt: DateTime.now(),
     );
     currentTasks.insert(0, task);
@@ -627,7 +675,8 @@ class PreTranslationTaskManager with ChangeNotifier {
     _refreshKeepAlive(task);
     var revision = TranslationStore().localRevision;
     try {
-      for (var chapter in task.chapters) {
+      for (var index = 0; index < task.chapters.length; index++) {
+        final chapter = task.chapters[index];
         if (_canceledIds.contains(task.id)) break;
         if (chapter.canceled) continue;
         await _waitWhilePaused(task);
@@ -870,7 +919,7 @@ class PreTranslationTaskManager with ChangeNotifier {
   /// so the forward path redoes them (rendered pages skip cheaply).
   Future<void> _retryFailedPasses(PreTranslationTask task) async {
     var groupSize = _batchPages;
-    for (var chapter in task.chapters) {
+    for (var chapter in task.chapters.toList()) {
       if (_canceledIds.contains(task.id)) return;
       if (chapter.canceled) continue;
       if (chapter.failed <= 0) continue;
@@ -987,12 +1036,14 @@ class PreTranslationTaskManager with ChangeNotifier {
         task.cid,
         chapter.eid,
         i + 1,
+        config: task.config,
       );
       var legacyCacheKey = ImageTranslationService.legacyCacheKeyFor(
         imageKey,
         task.sourceKey,
         task.cid,
         chapter.eid,
+        config: task.config,
       );
       try {
         if (await service.hasRenderedPage(cacheKey, task.config.mode)) {
@@ -1133,12 +1184,14 @@ class PreTranslationTaskManager with ChangeNotifier {
         task.cid,
         chapter.eid,
         i + 1,
+        config: task.config,
       );
       var legacyCacheKey = ImageTranslationService.legacyCacheKeyFor(
         imageKey,
         task.sourceKey,
         task.cid,
         chapter.eid,
+        config: task.config,
       );
       try {
         if (await service.hasRenderedPage(cacheKey, task.config.mode)) {
@@ -1233,16 +1286,18 @@ class PreTranslationTaskManager with ChangeNotifier {
     PreTranslationTask task,
     PreTranslationChapter chapter,
   ) async {
-    var downloaded = LocalManager().isDownloaded(
-      task.cid,
-      task.comicType,
-      chapter.eid == '0' ? 0 : null,
-    );
+    final local = LocalManager().find(task.cid, task.comicType);
+    final downloaded =
+        local != null &&
+        (!local.hasChapters
+            ? chapter.eid == '0'
+            : local.downloadedChapters.contains(chapter.eid));
     if (downloaded) {
       return await LocalManager().getImages(
         task.cid,
         task.comicType,
-        chapter.eid == '0' ? 0 : chapter.eid,
+        local.hasChapters ? chapter.eid : 0,
+        direct: true,
       );
     }
     var source = ComicSource.find(task.sourceKey);
@@ -1274,6 +1329,9 @@ class PreTranslationTaskManager with ChangeNotifier {
     String eid,
     String imageKey,
   ) async {
+    if (imageKey.startsWith(DownloadCbz.prefix)) {
+      return DownloadCbz.read(imageKey);
+    }
     if (imageKey.startsWith('file://')) {
       return await File(imageKey.substring(7)).readAsBytes();
     }

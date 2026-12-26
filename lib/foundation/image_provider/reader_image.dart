@@ -50,6 +50,9 @@ class ReaderImageProvider
     this.legacyTranslationKey,
     this.translationConfig,
     this.translated = false,
+    this.storedOnly = false,
+    this.letteringVariant,
+    this.translationAttempt = 0,
     this.comicTitle = '',
     this.comicCover = '',
     this.chapterTitle = '',
@@ -89,6 +92,15 @@ class ReaderImageProvider
   /// change the provider identity so the reader can swap the image in place
   /// once a background translation completes.
   final bool translated;
+  final bool storedOnly;
+  final String? letteringVariant;
+  final int translationAttempt;
+
+  String get enhancementKey => letteringVariant == null
+      ? diskCacheKey
+      : '$diskCacheKey@$letteringVariant';
+  bool get awaitingTranslation => translationKey != null && !translated;
+
 
   final String comicTitle;
   final String comicCover;
@@ -169,8 +181,8 @@ class ReaderImageProvider
     // 同一协议里 upscaled 从 13 页涨到 22 页——因为缓存 PNG 还没落盘时 load() 会
     // 再入队一次，等于把一页算两遍。滑动期 burst 掉帧两者无差别（2.22% vs 2.41%），
     // 所以保留内存像素路径。
-    if (upscaler.isEnabled && !preferRaw) {
-      final pixels = upscaler.peekPixels(diskCacheKey);
+    if (upscaler.isEnabled && !preferRaw && !awaitingTranslation) {
+      final pixels = upscaler.peekPixels(enhancementKey);
       // The raw path copies 12~15 MB into a ui.Image on the UI isolate. A page
       // the reader has not reached keeps the soft original until its external
       // texture lands or the cache writer hands over the JPEG, which the engine
@@ -205,6 +217,9 @@ class ReaderImageProvider
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     final bytes = await loadOriginal(chunkEvents, checkStop);
+    // Pending providers can find already rendered pages during load.
+    // Never submit their pixels under the original enhancement key.
+    if (awaitingTranslation) return bytes;
     final upscaler = AcnetUpscaler.instance;
     if (!upscaler.isEnabled || !upscaler.ownsSession(enhancementSession)) {
       return bytes;
@@ -212,7 +227,7 @@ class ReaderImageProvider
     if (preferRaw) {
       // A continuous bitmap base is never replaced in place. It still has
       // to submit its original bytes for the separate enhanced layer.
-      if (queueEnhancement && !upscaler.hasPendingOrResidentCopy(diskCacheKey)) {
+      if (queueEnhancement && !upscaler.hasPendingOrResidentCopy(enhancementKey)) {
         unawaited(_submitOriginal(bytes));
       }
       return bytes;
@@ -221,11 +236,11 @@ class ReaderImageProvider
     // original now and let the sharp copy swap in through [enhancedAt] when the
     // worker finishes. Waiting here is what turned every page into a spinner
     // and serialised the reader behind a 1.2 s inference.
-    final enhanced = await upscaler.cachedBytes(diskCacheKey);
+    final enhanced = await upscaler.cachedBytes(enhancementKey);
     if (enhanced != null) return enhanced;
     upscaler.enqueue(
       session: enhancementSession,
-      cacheKey: diskCacheKey,
+      cacheKey: enhancementKey,
       page: page,
       bytes: bytes,
       chapterEid: eid,
@@ -235,10 +250,10 @@ class ReaderImageProvider
 
   Future<void> _submitOriginal(Uint8List bytes) async {
     final upscaler = AcnetUpscaler.instance;
-    if (await upscaler.ensureStamp(diskCacheKey) != 0) return;
+    if (await upscaler.ensureStamp(enhancementKey) != 0) return;
     upscaler.enqueue(
       session: enhancementSession,
-      cacheKey: diskCacheKey,
+      cacheKey: enhancementKey,
       page: page,
       bytes: bytes,
       chapterEid: eid,
@@ -317,7 +332,7 @@ class ReaderImageProvider
           chapter: chapter,
           legacyCacheKey: legacyTranslationKey,
         ),
-        isEngineReady: ImageTranslationService.ready(config),
+        isEngineReady: !storedOnly && ImageTranslationService.ready(config),
         schedule: () {
           // No synced result exists, but local models are usable: show the
           // original for now and translate it in the background. When it lands
@@ -415,7 +430,7 @@ class ReaderImageProvider
       // (a rotation re-decoded pages that are drawn whole anyway).
       "${enableResize ? '@w$decodeMaxWidth' : ''}"
       "${previewMaxPixels == 0 ? '' : '@px$previewMaxPixels'}"
-      "${translationKey == null ? '' : '@tr:$translationKey:$translated'}"
+      "${translationKey == null ? '' : '@tr:$translationKey:$storedOnly:$translated:$letteringVariant:$translationAttempt'}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
       "${enhancementVariant.isEmpty ? '' : '@ac:$enhancementVariant'}"
       // An unenhanced cache hit bypasses load(), including queue submission.

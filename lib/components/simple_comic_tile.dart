@@ -5,6 +5,7 @@ class SimpleComicTile extends StatelessWidget {
     super.key,
     required this.comic,
     this.onTap,
+    this.onMenu,
     this.withTitle = false,
     this.heroID,
     this.showFavorite = false,
@@ -15,6 +16,7 @@ class SimpleComicTile extends StatelessWidget {
   final Comic comic;
 
   final void Function()? onTap;
+  final ValueChanged<Offset>? onMenu;
 
   final bool withTitle;
 
@@ -164,6 +166,13 @@ class SimpleComicTile extends StatelessWidget {
       child: child,
     );
 
+    if (onMenu != null) {
+      child=GestureDetector(
+        onLongPressStart:(e)=>onMenu!(e.globalPosition),
+        onSecondaryTapUp:(e)=>onMenu!(e.globalPosition),
+        child:child,
+      );
+    }
     if (withTitle) {
       child = Column(
         mainAxisSize: MainAxisSize.min,

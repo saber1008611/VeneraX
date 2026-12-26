@@ -1,189 +1,5 @@
 part of 'comic_page.dart';
 
-void openTranslatedChaptersPage(
-  BuildContext context,
-  StoredTranslationComic comic,
-) {
-  Future<void> open({ComicDetails? details}) async {
-    var stored = TranslationStore().chaptersFor(
-      comic.sourceKey,
-      comic.comicId,
-      sourceLang: comic.sourceLang,
-      targetLang: comic.targetLang,
-    );
-
-    var title = comic.title.isEmpty ? comic.comicId : comic.title;
-    var cover = comic.cover;
-    var chapterTitles = <String, String>{};
-    if (details != null) {
-      title = details.title.isEmpty ? title : details.title;
-      cover = details.cover.isEmpty ? cover : details.cover;
-      chapterTitles = details.chapters?.allChapters ?? {};
-      TranslationStore().updateComicMetadata(
-        comic.sourceKey,
-        comic.comicId,
-        comicTitle: details.title,
-        comicCover: details.cover,
-        chapterTitles: chapterTitles,
-      );
-      stored = TranslationStore().chaptersFor(
-        comic.sourceKey,
-        comic.comicId,
-        sourceLang: comic.sourceLang,
-        targetLang: comic.targetLang,
-      );
-    }
-
-    // The details cache is the chapter-list source of truth. The durable
-    // translation index only tells us which of those chapters have pages.
-    // Keep indexed chapters that disappeared from a stale source response so
-    // an old translation is never hidden from the user.
-    final storedById = <String, StoredTranslationChapter>{
-      for (var chapter in stored) chapter.identity.chapterId: chapter,
-    };
-    final sourceChapters =
-        details?.chapters?.allChapters ?? const <String, String>{};
-    final entries = <(String, String)>[];
-    final seenIds = <String>{};
-    for (var entry in sourceChapters.entries) {
-      seenIds.add(entry.key);
-      final storedTitle = storedById[entry.key]?.identity.chapterTitle ?? '';
-      entries.add((
-        entry.key,
-        entry.value.isNotEmpty
-            ? entry.value
-            : (storedTitle.isNotEmpty ? storedTitle : entry.key),
-      ));
-    }
-    for (var chapter in stored) {
-      if (seenIds.add(chapter.identity.chapterId)) {
-        entries.add((
-          chapter.identity.chapterId,
-          chapter.identity.chapterTitle.isEmpty
-              ? chapter.identity.chapterId
-              : chapter.identity.chapterTitle,
-        ));
-      }
-    }
-    if (entries.isEmpty) {
-      context.showMessage(message: 'No items'.tl);
-      return;
-    }
-
-    // A legacy page row may predate the chapter index. Hydrating it here makes
-    // the status tabs accurate without requiring a new translation run.
-    final translatedIds = <String>{...storedById.keys};
-    for (var entry in entries) {
-      if (translatedIds.contains(entry.$1)) continue;
-      final pages = ImageTranslationService.storedPageCount(
-        comic.comicId,
-        comic.sourceKey,
-        entry.$1,
-        comicTitle: title,
-        comicCover: cover,
-        chapterTitle: entry.$2,
-      );
-      if (pages > 0) translatedIds.add(entry.$1);
-    }
-    stored = TranslationStore().chaptersFor(
-      comic.sourceKey,
-      comic.comicId,
-      sourceLang: comic.sourceLang,
-      targetLang: comic.targetLang,
-    );
-    translatedIds.addAll(stored.map((chapter) => chapter.identity.chapterId));
-
-    List<(String, List<int>)>? groups;
-    if (details?.chapters?.isGrouped == true) {
-      var grouped = <(String, List<int>)>[];
-      final groupedIndices = <int>{};
-      for (var groupName in details!.chapters!.groups) {
-        var ids = details.chapters!.getGroup(groupName).keys.toSet();
-        var indices = [
-          for (var index = 0; index < entries.length; index++)
-            if (ids.contains(entries[index].$1)) index,
-        ];
-        if (indices.isNotEmpty) {
-          grouped.add((groupName, indices));
-          groupedIndices.addAll(indices);
-        }
-      }
-      final ungrouped = [
-        for (var index = 0; index < entries.length; index++)
-          if (!groupedIndices.contains(index)) index,
-      ];
-      if (ungrouped.isNotEmpty) {
-        grouped.add(('Other'.tl, ungrouped));
-      }
-      groups = grouped.isEmpty ? null : grouped;
-    }
-
-    void startJob(List<int> selected) {
-      var task = PreTranslationTaskManager.instance.start(
-        cid: comic.comicId,
-        sourceKey: comic.sourceKey,
-        comicType: ComicType.fromKey(comic.sourceKey),
-        title: title,
-        cover: cover,
-        chapters: [
-          for (var index in selected)
-            PreTranslationChapter(
-              eid: entries[index].$1,
-              title: entries[index].$2,
-            ),
-        ],
-      );
-      App.rootContext.showMessage(
-        message: task == null
-            ? (ImageTranslationService.isReadyForComic(
-                    comic.comicId,
-                    comic.sourceKey,
-                  )
-                  ? 'A pre-translation task is already running'.tl
-                  : 'Configure AI translation first'.tl)
-            : 'Pre-translation started'.tl,
-      );
-    }
-
-    context.to(
-      () => _SelectPreTranslateChapter(
-        cid: comic.comicId,
-        sourceKey: comic.sourceKey,
-        comicType: ComicType.fromKey(comic.sourceKey),
-        title: title,
-        cover: cover,
-        entries: entries,
-        groups: groups,
-        translatedChapterIds: translatedIds,
-        translatedView: true,
-        finishSelect: startJob,
-      ),
-    );
-  }
-
-  Future<void> hydrateAndOpen() async {
-    var cached = ComicDetailsCache().find(comic.sourceKey, comic.comicId);
-    if (cached != null) {
-      await open(details: cached);
-      return;
-    }
-    var source = ComicSource.find(comic.sourceKey);
-    if (source?.loadComicInfo != null) {
-      try {
-        var details = (await source!.loadComicInfo!(comic.comicId)).data;
-        ComicDetailsCache().update(comic.sourceKey, comic.comicId, details);
-        await open(details: details);
-        return;
-      } catch (e, s) {
-        Log.error('Translated Comics', 'Failed to load comic metadata: $e', s);
-      }
-    }
-    await open();
-  }
-
-  unawaited(hydrateAndOpen());
-}
-
 /// Chapter multi-select for background pre-translation. Mirrors
 /// [_SelectDownloadChapter] but has no "already done" disabled rows — a
 /// chapter can always be re-queued (cached pages are skipped at run time).
@@ -195,9 +11,7 @@ class _SelectPreTranslateChapter extends StatefulWidget {
     required this.title,
     required this.cover,
     required this.entries,
-    this.translatedChapterIds = const {},
     this.groups,
-    this.translatedView = false,
     required this.finishSelect,
   });
 
@@ -210,16 +24,10 @@ class _SelectPreTranslateChapter extends StatefulWidget {
   /// Ordered list of chapter entries (eid, display title).
   final List<(String, String)> entries;
 
-  /// Chapter ids that already have at least one durable translated page.
-  /// Used by the translated-comics view to split the picker into status tabs.
-  final Set<String> translatedChapterIds;
-
   /// When the source groups chapters (e.g. comick's English/Latin editions),
   /// each entry is (group name, flat indices into [entries]) so the picker can
   /// show a tab per group. Null when the comic has no groups.
   final List<(String, List<int>)>? groups;
-
-  final bool translatedView;
 
   final void Function(List<int>) finishSelect;
 
@@ -231,8 +39,6 @@ class _SelectPreTranslateChapter extends StatefulWidget {
 class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
     with TickerProviderStateMixin {
   List<int> selected = [];
-  final Set<String> _removedChapterIds = {};
-  late final Set<String> _translatedChapterIds;
 
   /// Entry indices hidden because their title repeats an earlier entry of the
   /// SAME group, and the comic's "hide duplicate chapters" switch is on. Scoping
@@ -241,25 +47,13 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
   /// cannot be reached while this picker is on top.
   late final Set<int> _hiddenEntryIndices;
 
-  late final TabController? _statusTabController;
   TabController? _groupTabController;
 
-  bool get _hasStatusTabs => widget.translatedView;
-
-  bool get _showTranslated =>
-      !_hasStatusTabs || _statusTabController!.index == 0;
-
-  /// Whether entry [index] is offered to the user at all: not deleted this
-  /// session, not hidden as a duplicate, and matching the active status tab.
-  bool _isVisible(int index) =>
-      !_removedChapterIds.contains(widget.entries[index].$1) &&
-      !_hiddenEntryIndices.contains(index) &&
-      _matchesStatus(index);
+  bool _isVisible(int index) => !_hiddenEntryIndices.contains(index);
 
   @override
   void initState() {
     super.initState();
-    _translatedChapterIds = {...widget.translatedChapterIds};
     _hiddenEntryIndices =
         ChapterDuplicatePrefs.isHidden(widget.cid, widget.sourceKey)
         ? findDuplicateTitleIndices(
@@ -268,10 +62,6 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
             scopes: widget.groups?.map((g) => g.$2).toList(),
           )
         : const {};
-    _statusTabController = _hasStatusTabs
-        ? (TabController(length: 2, vsync: this)
-            ..addListener(_onStatusTabChanged))
-        : null;
     _resetGroupTabController();
     PreTranslationTaskManager.instance.addListener(_onTaskUpdate);
     TranslationStore().addListener(_onStoreUpdate);
@@ -279,25 +69,12 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
 
   @override
   void dispose() {
-    _statusTabController
-      ?..removeListener(_onStatusTabChanged)
-      ..dispose();
     _groupTabController
       ?..removeListener(_onGroupTabChanged)
       ..dispose();
     PreTranslationTaskManager.instance.removeListener(_onTaskUpdate);
     TranslationStore().removeListener(_onStoreUpdate);
     super.dispose();
-  }
-
-  void _onStatusTabChanged() {
-    if (!mounted || _statusTabController!.indexIsChanging) return;
-    // A selection belongs to one status action. Do not accidentally re-run a
-    // translated chapter that was selected before switching to pending.
-    _resetGroupTabController();
-    setState(() {
-      selected.clear();
-    });
   }
 
   void _onGroupTabChanged() {
@@ -345,14 +122,6 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
             if (_isVisible(i)) i,
         ];
 
-  bool _matchesStatus(int index) {
-    if (!_hasStatusTabs) return true;
-    final isTranslated = _translatedChapterIds.contains(
-      widget.entries[index].$1,
-    );
-    return isTranslated == _showTranslated;
-  }
-
   bool get _allVisibleSelected {
     var visible = _visibleIndices;
     return visible.isNotEmpty && visible.every(selected.contains);
@@ -378,24 +147,7 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
   }
 
   void _onStoreUpdate() {
-    if (!mounted) return;
-    final config = TranslationConfig.of(widget.cid, widget.sourceKey);
-    final current = TranslationStore()
-        .chaptersFor(
-          widget.sourceKey,
-          widget.cid,
-          sourceLang: config.sourceLang,
-          targetLang: config.targetLang,
-        )
-        .map((chapter) => chapter.identity.chapterId)
-        .toSet();
-    setState(() {
-      _translatedChapterIds
-        ..clear()
-        ..addAll(current);
-      selected.removeWhere((index) => !_matchesStatus(index));
-    });
-    _resetGroupTabController();
+    if (mounted) setState(() {});
   }
 
   /// Opens the per-comic glossary editor from the pre-translate menu.
@@ -586,11 +338,12 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
     showConfirmDialog(
       context: context,
       title: "Start pre-translation?".tl,
-      content: TranslationConfig.useOffline
-          ? "Translate @count chapters on this device? This can take time and use battery.".tlParams({'count': selected.length})
+      content: TranslationConfig.of(widget.cid, widget.sourceKey).offline
+          ? "Translate @count chapters on this device? This can take time and use battery."
+                .tlParams({'count': selected.length})
           : "About to translate @count chapters. If your configured LLM "
-                  "endpoint is paid, this may cost money."
-              .tlParams({'count': selected.length}),
+                    "endpoint is paid, this may cost money."
+                .tlParams({'count': selected.length}),
       onConfirm: start,
     );
   }
@@ -645,15 +398,7 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
           App.rootContext.showMessage(
             message: "Translation results cleared".tl,
           );
-          if (widget.translatedView) {
-            setState(() {
-              selected.remove(index);
-              _removedChapterIds.add(eid);
-            });
-            if (_visibleIndices.isEmpty && mounted) context.pop();
-          } else {
-            setState(() {});
-          }
+          setState(() {});
         }
       },
     );
@@ -742,11 +487,7 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
           App.rootContext.showMessage(
             message: "Translation results cleared".tl,
           );
-          if (widget.translatedView) {
-            context.pop();
-          } else {
-            setState(() {});
-          }
+          setState(() {});
         }
       },
     );
@@ -857,28 +598,7 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
   }
 
   Widget _emptyChapterMessage() {
-    return Center(
-      child: Text(
-        _showTranslated
-            ? 'No translated chapters'.tl
-            : 'No chapters to translate'.tl,
-        style: ts.s16,
-      ),
-    );
-  }
-
-  Widget _buildStatusTabs() {
-    if (!_hasStatusTabs) return const SizedBox.shrink();
-    return Material(
-      color: context.colorScheme.surfaceContainerLow,
-      child: AppTabBar(
-        controller: _statusTabController,
-        tabs: [
-          Tab(text: 'Translated'.tl),
-          Tab(text: 'To translate'.tl),
-        ],
-      ),
-    );
+    return Center(child: Text('No chapters to translate'.tl, style: ts.s16));
   }
 
   List<MenuEntry> _menuEntries() {
@@ -889,11 +609,9 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
         onClick: _openGlossary,
       ),
       MenuEntry(
-        icon: _showTranslated
-            ? Icons.refresh_rounded
-            : Icons.play_arrow_rounded,
-        text: _showTranslated ? "Re-translate selected".tl : "Start".tl,
-        onClick: _showTranslated ? _reTranslate : _confirmAndStart,
+        icon: Icons.refresh_rounded,
+        text: "Re-translate selected".tl,
+        onClick: _reTranslate,
       ),
       MenuEntry(
         icon: Icons.delete_outline_rounded,
@@ -918,12 +636,9 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
   @override
   Widget build(BuildContext context) {
     final canStart = selected.isNotEmpty;
-    final usesRetranslate = widget.translatedView && _showTranslated;
     return Scaffold(
       appBar: Appbar(
-        title: Text(
-          widget.translatedView ? 'Comic Translation'.tl : "Pre-translate".tl,
-        ),
+        title: Text("Pre-translate".tl),
         backgroundColor: context.colorScheme.surfaceContainerLow,
         actions: [
           IconButton(
@@ -937,7 +652,6 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _buildStatusTabs(),
           Expanded(child: _buildChapterList()),
           Container(
             height: 50,
@@ -960,12 +674,8 @@ class _SelectPreTranslateChapterState extends State<_SelectPreTranslateChapter>
                 const SizedBox(width: 16),
                 Expanded(
                   child: FilledButton(
-                    onPressed: canStart
-                        ? (usesRetranslate ? _reTranslate : _confirmAndStart)
-                        : null,
-                    child: Text(
-                      usesRetranslate ? 'Re-translate'.tl : "Start".tl,
-                    ),
+                    onPressed: canStart ? _confirmAndStart : null,
+                    child: Text("Start".tl),
                   ),
                 ),
                 const SizedBox(width: 16),

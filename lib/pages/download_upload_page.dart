@@ -172,6 +172,8 @@ class DownloadUploadPage extends StatelessWidget {
                               color: Theme.of(context).colorScheme.error,
                             ),
                           )
+                        else if (queue.waitingForTranslation(job))
+                          Text('Waiting for on-device translation'.tl)
                         else
                           Text('Waiting'.tl),
                       ],

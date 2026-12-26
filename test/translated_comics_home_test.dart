@@ -6,7 +6,6 @@ import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_details_cache.dart';
-import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/home_layout.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/pages/home_page.dart';
@@ -84,7 +83,7 @@ void main() {
     },
   );
 
-  testWidgets('home card opens the comic list and reused chapter list', (
+  testWidgets('home opens the library and a long press offers re-translation', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(390, 844);
@@ -110,112 +109,40 @@ void main() {
     await tester.tap(find.text('Translated'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byType(ComicTile).first);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('Comic Translation'), findsOneWidget);
-    expect(find.text('To translate'), findsOneWidget);
-    expect(find.text('Chapter 1'), findsOneWidget);
-    expect(find.text('1 pages'), findsOneWidget);
-    expect(find.byTooltip('Open comic details'), findsOneWidget);
+    await tester.longPress(find.byType(ComicTile).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Re-translate'), findsOneWidget);
+    expect(find.text('Comic Translation'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('chapter picker splits cached chapters by translation status', (
-    tester,
-  ) async {
-    ComicDetailsCache().update(
-      'src',
-      'comic',
-      ComicDetails.fromJson({
-        'title': 'Comic',
-        'subtitle': null,
-        'cover': '',
-        'description': null,
-        'tags': <String, List<String>>{},
-        'chapters': {'ch1': 'Chapter 1', 'ch2': 'Chapter 2'},
-        'sourceKey': 'src',
-        'comicId': 'comic',
-        'thumbnails': null,
-        'recommend': null,
-        'isFavorite': false,
-        'subId': null,
-        'isLiked': false,
-        'likesCount': null,
-        'commentCount': null,
-        'uploader': null,
-        'uploadTime': null,
-        'updateTime': null,
-        'url': null,
-        'stars': null,
-        'maxPage': null,
-        'comments': null,
-      }),
+  test('the library remembers the actual engine of each chapter', () {
+    const chapter = TranslationChapterIdentity(
+      scopePrefix: 'pageTranslation@3@ja>zh@src@comic@ch2@',
+      sourceKey: 'src',
+      comicId: 'comic',
+      chapterId: 'ch2',
+      sourceLang: 'ja',
+      targetLang: 'zh',
     );
-
-    await tester.pumpWidget(const MaterialApp(home: TranslatedComicsPage()));
-    await tester.pump();
-    await tester.tap(find.byType(ComicTile).first);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-
-    expect(find.text('Comic Translation'), findsOneWidget);
-    expect(find.text('Chapter 1'), findsOneWidget);
-    expect(find.text('Chapter 2'), findsNothing);
-
-    await tester.tap(find.text('To translate'));
-    await tester.pumpAndSettle();
-    expect(find.text('Chapter 1'), findsNothing);
-    expect(find.text('Chapter 2'), findsOneWidget);
+    TranslationStore().put(
+      '${chapter.scopePrefix}p1@',
+      const [],
+      chapter: chapter,
+    );
+    expect(storedTranslationScopes('src', 'comic'), {
+      'ch1': 'pageTranslation@2@auto>zh@src@comic@ch1@',
+      'ch2': chapter.scopePrefix,
+    });
   });
 
-  testWidgets('group tabs only show groups for the active status', (
-    tester,
-  ) async {
-    ComicDetailsCache().update(
-      'src',
-      'comic',
-      ComicDetails.fromJson({
-        'title': 'Comic',
-        'subtitle': null,
-        'cover': '',
-        'description': null,
-        'tags': <String, List<String>>{},
-        'chapters': {
-          'Translated edition': {'ch1': 'Chapter 1'},
-          'Pending edition': {'ch2': 'Chapter 2'},
-        },
-        'sourceKey': 'src',
-        'comicId': 'comic',
-        'thumbnails': null,
-        'recommend': null,
-        'isFavorite': false,
-        'subId': null,
-        'isLiked': false,
-        'likesCount': null,
-        'commentCount': null,
-        'uploader': null,
-        'uploadTime': null,
-        'updateTime': null,
-        'url': null,
-        'stars': null,
-        'maxPage': null,
-        'comments': null,
-      }),
-    );
-
-    await tester.pumpWidget(const MaterialApp(home: TranslatedComicsPage()));
-    await tester.pump();
-    await tester.tap(find.byType(ComicTile).first);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-
-    expect(find.text('Translated edition'), findsOneWidget);
-    expect(find.text('Pending edition'), findsNothing);
-    await tester.tap(find.text('To translate'));
+  testWidgets('home cover long press exposes the same menu', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: HomePage()));
     await tester.pumpAndSettle();
-    expect(find.text('Translated edition'), findsNothing);
-    expect(find.text('Pending edition'), findsOneWidget);
+    await tester.longPress(find.byType(SimpleComicTile).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Re-translate'), findsOneWidget);
+    expect(find.text('Comic Translation'), findsNothing);
   });
 
   testWidgets('library page keeps comics matched by block rules', (

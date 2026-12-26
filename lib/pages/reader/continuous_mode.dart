@@ -556,10 +556,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
       _textureCacheFrame = frame;
       _textureCache.clear();
     }
-    final cached = _textureCache[key];
+    final cached = _textureCache[provider.enhancementKey];
     if (cached != null) return cached;
-    final slot = _pageTextureFromKey(key, context, page, chapter: chapter);
-    if (slot != null) _textureCache[key] = slot;
+    final slot = _pageTextureFromKey(provider.enhancementKey, context, page, chapter: chapter);
+    if (slot != null) _textureCache[provider.enhancementKey] = slot;
     return slot;
   }
 
@@ -2803,9 +2803,9 @@ class _ContinuousModeState extends State<_ContinuousMode>
     final upscaler = AcnetUpscaler.instance;
     int stamp(String? key, int page) {
       if (key == null) return 0;
-      final diskKey = ImageDownloader.imageCacheKey(
-        key, reader.type.comicSource?.key, reader.cid, eid,
-      );
+      final diskKey = reader.showsTranslation
+          ? _createImageProviderFromKey(key, context, page, chapter: entry.chapter, preferRaw: true).enhancementKey
+          : ImageDownloader.imageCacheKey(key, reader.type.comicSource?.key, reader.cid, eid);
       upscaler.rememberPageForKey(upscaler.cacheKeyOf(diskKey), page);
       return Object.hash(
         upscaler.upgradeStampFor(diskKey, page),
@@ -2885,6 +2885,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
   /// win over this, because those already avoid the full-page upload.
   Widget? _bandedRawFor(_ContinuousReaderEntry entry, Widget fallback) {
     if (!App.isAndroid ||
+        reader.showsTranslation ||
         reader.mode != ReaderMode.continuousTopToBottom ||
         entry.imageKey == null) {
       return null;
@@ -3101,9 +3102,10 @@ class _ContinuousModeState extends State<_ContinuousMode>
         },
       );
       final Widget raw = rawAndProvider.widget;
-      if (!upscaler.isEnabled) return raw;
+      if (!upscaler.isEnabled || rawAndProvider.provider.awaitingTranslation) return raw;
 
-      final sharpStamp = upscaler.upgradeStampFor(diskKey, page);
+      final enhancedKey = rawAndProvider.provider.enhancementKey;
+      final sharpStamp = upscaler.upgradeStampFor(enhancedKey, page);
       PageTextureSlot? textureSlot;
       if (_kUsePageTextures && _axis == Axis.vertical &&
           _widePageSplit == WidePageSplit.off) {
@@ -3118,7 +3120,8 @@ class _ContinuousModeState extends State<_ContinuousMode>
         );
       }
       final bands = textureSlot == null && _widePageSplit == WidePageSplit.off
-          ? _enhancedBandsOf(key, page)
+          ? (appdata.settings['readerAcnetBands'] == true && reader.mode == ReaderMode.continuousTopToBottom
+              ? upscaler.enhancedBandsSync(enhancedKey) : null)
           : null;
       final ReaderSharpLayerKind? kind = textureSlot != null
           ? ReaderSharpLayerKind.texture
@@ -3140,7 +3143,7 @@ class _ContinuousModeState extends State<_ContinuousMode>
         initiallyReady: kind != null && kind != ReaderSharpLayerKind.bitmap,
         // Changes only when the enhanced copy itself changes. Re-using the
         // same value across rebuilds is what keeps the raw layer faded out.
-        sharpIdentity: (variant, textureSlot?.textureId ?? sharpStamp),
+        sharpIdentity: (variant, enhancedKey, textureSlot?.textureId ?? sharpStamp),
         // Only hold a replacement if the full raw scan is already visible.
         // A blank or preview must be allowed to become readable immediately.
         deferWhile: () {

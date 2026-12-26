@@ -415,7 +415,34 @@ abstract mixin class _ComicPageActions {
 
   Future<void> download() => _once('download', _download);
 
-  Future<void> _download() async {
+  Future<void> _download({bool translate = false}) async {
+    if (translate) {
+      final config = TranslationConfig.of(
+        comic.id,
+        comic.sourceKey,
+        localOnly: true,
+      );
+      if (!TranslationConfig.supportsOffline(
+        config.sourceLang,
+        config.targetLang,
+      )) {
+        App.rootContext.showMessage(
+          message: 'Offline language pair unavailable'.tl,
+        );
+        return;
+      }
+      if (!ImageTranslationService.ready(config)) {
+        await App.rootContext.to(
+          () => TranslationModelsPage(sourceLang: config.sourceLang),
+        );
+        if (!mounted || !ImageTranslationService.ready(config)) return;
+      }
+    }
+    void enqueue(DownloadTask task) {
+      task.translateAfterDownload = translate;
+      LocalManager().addTask(task);
+    }
+
     final source = comicSource;
     if (source == null) {
       App.rootContext.showMessage(message: "Comic source not found".tl);
@@ -423,6 +450,26 @@ abstract mixin class _ComicPageActions {
     }
     if (LocalManager().isDownloading(comic.id, comic.comicType)) {
       App.rootContext.showMessage(message: "The comic is downloading".tl);
+      return;
+    }
+    final saved = LocalManager().find(comic.id, comic.comicType);
+    if (translate &&
+        saved != null &&
+        (!saved.hasChapters ||
+            (comic.chapters ?? saved.chapters)!.ids.every(
+              saved.downloadedChapters.contains,
+            ))) {
+      final task = PreTranslationTaskManager.instance.startDownloaded(
+        saved,
+        remoteCover: comic.cover,
+      );
+      App.rootContext.showMessage(
+        message:
+            (task == null
+                    ? 'Configure AI translation first'
+                    : 'Pre-translation started')
+                .tl,
+      );
       return;
     }
     if (comic.chapters == null &&
@@ -530,9 +577,7 @@ abstract mixin class _ComicPageActions {
                         });
                       } else if (context.mounted) {
                         if (res.data.isNotEmpty) {
-                          LocalManager().addTask(
-                            ArchiveDownloadTask(res.data, comic),
-                          );
+                          enqueue(ArchiveDownloadTask(res.data, comic));
                           App.rootContext.showMessage(
                             message: "Download started".tl,
                           );
@@ -574,7 +619,7 @@ abstract mixin class _ComicPageActions {
       return;
     }
     if (details.chapters == null) {
-      LocalManager().addTask(
+      enqueue(
         ImagesDownloadTask(source: source, comicId: comic.id, comic: details),
       );
     } else {
@@ -610,7 +655,7 @@ abstract mixin class _ComicPageActions {
         ),
       );
       if (!mounted || selected == null || selected!.isEmpty) return;
-      LocalManager().addTask(
+      enqueue(
         ImagesDownloadTask(
           source: source,
           comicId: comic.id,
@@ -645,32 +690,51 @@ abstract mixin class _ComicPageActions {
 
   void showMoreActions() {
     var context = App.rootContext;
-    final translationEnabled = ImageTranslationService.isEnabledForComic(
-      comic.id,
-      comic.sourceKey,
-    );
+    final translationEnabled =
+        !TranslationConfig.of(comic.id, comic.sourceKey).offline &&
+        ImageTranslationService.isEnabledForComic(comic.id, comic.sourceKey);
     showMenuX(context, Offset(context.width - 16, context.padding.top), [
-      // Per-comic AI translation switch. Toggling notifies the service, which
-      // the detail page listens to, so the pre-translate button appears/hides
-      // in sync (when the engine is also ready).
       MenuEntry(
         icon: Icons.translate_rounded,
-        text: translationEnabled
-            ? "Disable AI translation".tl
-            : "Enable AI translation".tl,
-        color: translationEnabled ? context.colorScheme.primary : null,
-        onClick: () {
-          ImageTranslationService.setEnabledForComic(
-            comic.id,
-            comic.sourceKey,
-            !translationEnabled,
-          );
-          context.showMessage(
-            message: translationEnabled
-                ? "AI translation disabled".tl
-                : "AI translation enabled".tl,
-          );
-        },
+        text: 'Enable AI translation'.tl,
+        onClick: () => showMenuX(
+          context,
+          Offset(context.width - 16, context.padding.top),
+          [
+            MenuEntry(
+              icon: Icons.download_for_offline_outlined,
+              text: 'Download and translate on this device'.tl,
+              subtitle:
+                  'Translate locally in the background. WebDAV auto-upload uses the translated CBZ.'
+                      .tl,
+              onClick: () =>
+                  _once('download', () => _download(translate: true)),
+            ),
+            if (!TranslationConfig.useOffline)
+              MenuEntry(
+                icon: Icons.cloud_outlined,
+                text:
+                    (translationEnabled
+                            ? 'Disable API translation'
+                            : 'Enable API translation')
+                        .tl,
+                onClick: () {
+                  ImageTranslationService.setEnabledForComic(
+                    comic.id,
+                    comic.sourceKey,
+                    !translationEnabled,
+                  );
+                  context.showMessage(
+                    message:
+                        (translationEnabled
+                                ? 'AI translation disabled'
+                                : 'AI translation enabled')
+                            .tl,
+                  );
+                },
+              ),
+          ],
+        ),
       ),
       // Only offered when this comic actually has repeats: a chapter list
       // without any would show a switch that visibly does nothing.
