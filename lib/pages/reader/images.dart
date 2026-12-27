@@ -461,6 +461,7 @@ ReaderImageProvider _createImageProviderFromKey(
     translated: translated,
     letteringVariant: letteringVariant,
     translationAttempt: reader.translationRetry,
+    translationSession: reader._translationSession,
     comicTitle: reader.book.name,
     comicCover: reader.book.history.cover,
     chapterTitle:

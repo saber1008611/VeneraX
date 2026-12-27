@@ -86,6 +86,7 @@ abstract final class CloudGridCover {
       source,
       id,
       !batch,
+      false,
     )) {
       final bytes = chunk.imageBytes;
       if (bytes != null && bytes.isNotEmpty) return bytes;

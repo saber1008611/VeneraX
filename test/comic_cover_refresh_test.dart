@@ -38,6 +38,10 @@ const _provider = CachedImageProvider(
   cid: _comicId,
 );
 
+// Widget tests install a mock HttpClient. Use dart:io only for the local
+// connection reuse test, never for the rest of the suite.
+class _LocalClient extends HttpOverrides {}
+
 class _GridDecoder extends CachedImageProvider {
   const _GridDecoder() : super(_coverUrl, coverPixels: (300, 450));
 
@@ -56,7 +60,10 @@ ComicDetails _details() => ComicDetails.fromJson({
   'chapters': <String, String>{'1': 'Chapter 1'},
 });
 
-ComicSource _source(LoadComicFunc loadDetails) => ComicSource(
+ComicSource _source(
+  LoadComicFunc loadDetails, {
+  GetThumbnailLoadingConfigFunc thumbnail,
+}) => ComicSource(
   'Cover refresh test',
   _sourceKey,
   null,
@@ -70,7 +77,7 @@ ComicSource _source(LoadComicFunc loadDetails) => ComicSource(
   null,
   null,
   null,
-  null,
+  thumbnail,
   '',
   '',
   '1.0.0',
@@ -156,6 +163,51 @@ void main() {
       expect(storage.libraries, isEmpty);
     },
   );
+
+  test('opted-in grid covers reuse one connection without leaking the transport header', () async {
+    final oldProxy = appdata.settings['proxy'];
+    appdata.settings['proxy'] = 'direct';
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final connections = <int>{};
+    final labels = <String?>[];
+    final markers = <String?>[];
+    server.listen((request) async {
+      connections.add(request.connectionInfo!.remotePort);
+      labels.add(request.headers.value('x-cover'));
+      markers.add(request.headers.value('http_client'));
+      request.response.contentLength = 6;
+      request.response.add([1, 2, 3]);
+      await request.response.flush();
+      request.response.add([4, 5, 6]);
+      await request.response.close();
+    });
+    ComicSourceManager().add(_source(
+      (_) async => Res(_details()),
+      thumbnail: (url, id) async => {
+        'headers': {'http_client': 'dart:io', 'x-cover': id},
+      },
+    ));
+    addTearDown(() async {
+      ComicSourceManager().remove(_sourceKey);
+      appdata.settings['proxy'] = oldProxy;
+      await server.close(force: true);
+    });
+    await HttpOverrides.runWithHttpOverrides(() async {
+      for (final id in ['a', 'b', 'c']) {
+        final events = await ImageDownloader.loadThumbnail(
+          'http://127.0.0.1:${server.port}/$id',
+          _sourceKey,
+          id,
+          true,
+          false,
+        ).toList();
+        expect(events.single.imageBytes, [1, 2, 3, 4, 5, 6]);
+      }
+    }, _LocalClient());
+    expect(connections, hasLength(1));
+    expect(labels, ['a', 'b', 'c']);
+    expect(markers, everyElement(isNull));
+  });
 
   test('grid decodes for the cover crop without enlarging the original', () {
     const decoder = _GridDecoder();
@@ -545,72 +597,82 @@ void main() {
     expect(find.byIcon(Icons.refresh), findsNothing);
   });
 
-  testWidgets(
-    'large folder keeps one lazy grid across appends and reverse scroll',
-    (tester) async {
-      final controller = ScrollController();
-      final pagination = ComicListPagination();
-      final calls = <int>[];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ComicList(
-              controller: controller,
-              pagination: pagination,
-              showPageSelector: false,
-              forceContinuous: true,
-              singleGrid: true,
-              loadPage: (page) async {
-                calls.add(page);
-                return Res(
-                  List.generate(
-                    20,
-                    (i) => Comic(
-                      'Book $page-$i',
-                      '',
-                      '$page-$i',
-                      null,
-                      const [],
-                      '',
-                      'remote_library_test',
-                      null,
-                      null,
+  for (final folder in [true, false]) {
+    testWidgets(
+      'large list (folder=$folder) keeps one lazy grid across appends and reverse scroll',
+      (tester) async {
+        final controller = ScrollController();
+        final pagination = ComicListPagination();
+        final calls = <int>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ComicList(
+                controller: controller,
+                pagination: pagination,
+                showPageSelector: false,
+                forceContinuous: true,
+                singleGrid: folder,
+                loadPage: (page) async {
+                  calls.add(page);
+                  return Res(
+                    List.generate(
+                      20,
+                      (i) => Comic(
+                        'Book $page-$i',
+                        '',
+                        '$page-$i',
+                        null,
+                        const [],
+                        '',
+                        folder ? 'remote_library_test' : _sourceKey,
+                        null,
+                        null,
+                      ),
                     ),
-                  ),
-                  subData: 12,
-                );
-              },
+                    subData: 12,
+                  );
+                },
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      for (var i = 0; i < 12; i++) {
-        controller.jumpTo(controller.position.maxScrollExtent);
+        );
         await tester.pumpAndSettle();
-        expect(find.byType(SliverGrid, skipOffstage: false), findsOneWidget);
-      }
-      expect(calls, List.generate(12, (i) => i + 1));
-      expect(pagination.page, 12);
-      expect(
-        find.byType(ComicTile, skipOffstage: false).evaluate().length,
-        lessThan(40),
-      );
-      controller.jumpTo(0);
-      await tester.pumpAndSettle();
-      expect(pagination.page, 1);
-      expect(
-        tester.widget<ComicTile>(find.byType(ComicTile).first).comic.id,
-        '1-0',
-      );
-      await tester.pumpWidget(const SizedBox.shrink());
-      controller.dispose();
-      pagination.dispose();
-    },
-  );
+        for (var i = 0; i < 12; i++) {
+          controller.jumpTo(controller.position.maxScrollExtent);
+          await tester.pumpAndSettle();
+          expect(find.byType(SliverGrid, skipOffstage: false), findsOneWidget);
+        }
+        expect(calls, List.generate(12, (i) => i + 1));
+        expect(pagination.page, 12);
+        expect(
+          find.byType(ComicTile, skipOffstage: false).evaluate().length,
+          lessThan(40),
+        );
+        controller.jumpTo(0);
+        await tester.pumpAndSettle();
+        expect(pagination.page, 1);
+        expect(
+          tester.widget<ComicTile>(find.byType(ComicTile).first).titleOnCover,
+          folder,
+        );
+        expect(
+          tester.widget<ComicTile>(find.byType(ComicTile).first).comic.id,
+          '1-0',
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+        pagination.dispose();
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.windows,
+      }),
+    );
+  }
 
   testWidgets(
-    'cloud page appends preserve the grid and track both directions',
+    'custom menus preserve grid state and track both directions',
     (tester) async {
       final controller = ScrollController();
       final pagination = ComicListPagination();
@@ -626,6 +688,7 @@ void main() {
               showPageSelector: false,
               forceContinuous: true,
               enablePageStorage: true,
+              menuBuilder: (_) => const [],
               loadPage: (page) async {
                 calls.add(page);
                 return Res(
@@ -651,17 +714,17 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final first = tester.widget<SliverGridComics>(
-        find.byType(SliverGridComics),
-      );
+      final firstGrid = find.byType(SliverGridComics);
+      final firstState = tester.state(firstGrid);
+      final grid = tester.renderObject<RenderSliverGrid>(find.byType(SliverGrid));
       controller.jumpTo(controller.position.maxScrollExtent - 100);
       await tester.pumpAndSettle();
       expect(calls, [1, 2]);
-      expect(tester.widget(find.byType(SliverGridComics).first), same(first));
-      final second = tester.renderObject<RenderSliverGrid>(
-        find.byType(SliverGrid, skipOffstage: false).at(1),
-      );
-      controller.jumpTo(second.constraints.precedingScrollExtent + 10);
+      expect(tester.state(firstGrid), same(firstState));
+      expect(tester.renderObject(find.byType(SliverGrid)), same(grid));
+      expect(tester.widget<SliverGridComics>(firstGrid).comics, hasLength(60));
+      final layout = grid.gridDelegate.getLayout(grid.constraints);
+      controller.jumpTo(layout.getGeometryForChildIndex(30).scrollOffset + 10);
       await tester.pumpAndSettle();
       expect(pagination.page, 2);
       controller.jumpTo(0);
@@ -683,6 +746,10 @@ void main() {
       controller.dispose();
       pagination.dispose();
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
   );
 
   test(

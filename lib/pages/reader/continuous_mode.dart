@@ -4711,6 +4711,7 @@ class ReaderScrollController extends ScrollController {
     required this.refreshRate,
     this.touchSpeed,
     this.handlesWheel = false,
+    this.brakeOnHold = false,
     required this.enabled,
     required this.redistribute,
   });
@@ -4719,6 +4720,7 @@ class ReaderScrollController extends ScrollController {
   final double Function() refreshRate;
   final double Function()? touchSpeed;
   final bool handlesWheel;
+  final bool brakeOnHold;
   final bool Function() enabled;
   final bool Function() redistribute;
 
@@ -4741,6 +4743,7 @@ class ReaderScrollController extends ScrollController {
       refreshRate: refreshRate,
       touchSpeed: touchSpeed,
       handlesWheel: handlesWheel,
+      brakeOnHold: brakeOnHold,
       enabled: enabled,
       redistribute: redistribute,
     );
@@ -4767,6 +4770,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     required this._refreshRate,
     required this._touchSpeed,
     required this.handlesWheel,
+    required this.brakeOnHold,
     required this._enabled,
     required this._redistribute,
   }) {
@@ -4780,6 +4784,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   final double Function() _refreshRate;
   final double Function()? _touchSpeed;
   final bool handlesWheel;
+  final bool brakeOnHold;
+  bool _brakeHeldTouch = false;
 
   // Scrollable resolves the signal after the reader Listener. Its default
   // pointerScroll cancels the just-started speed-scaled animation.
@@ -5001,6 +5007,21 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _stepCallback ??= SchedulerBinding.instance.scheduleFrameCallback(_onStep);
   }
 
+  // DragScrollActivity reports zero velocity even during a fast swipe.
+  // Let Flutter's ScrollAwareImageProvider skip uncached tiles that scroll
+  // past before the finger slows down. A held finger must resume loading.
+  @override
+  bool recommendDeferredLoading(BuildContext context) {
+    if (_brakeHeldTouch &&
+        activity is DragScrollActivity &&
+        _motion.pending &&
+        _lastAppliedStep != 0 &&
+        physics.recommendDeferredLoading(_pictureVelocity(), this, context)) {
+      return true;
+    }
+    return super.recommendDeferredLoading(context);
+  }
+
   void _onStep(Duration stamp) {
     _stepCallback = null;
     if (_disposed || !hasPixels || activity is! DragScrollActivity) return;
@@ -5015,7 +5036,10 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final input = _motion.input;
     // Velocity history expires after 50 ms, but the current pointer batch
     // still spans the real gap. Bound compensation for a suspended app.
-    final step = _motion.advance(_hz, elapsedFrames: dt.clamp(0.0, 0.1) * _hz);
+    final frames = dt.clamp(0.0, 0.1) * _hz;
+    final step = _brakeHeldTouch
+        ? _motion.advanceHeld(_hz, elapsedFrames: frames)
+        : _motion.advance(_hz, elapsedFrames: frames);
     final before = pixels;
     if (step != 0) {
       // Keep the subpixel remainder from rounding an incremental position.
@@ -5193,6 +5217,8 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   @override
   Drag drag(DragStartDetails details, VoidCallback dragCancelCallback) {
     _stopOwnFling();
+    _brakeHeldTouch =
+        brakeOnHold && App.isAndroid && details.kind == PointerDeviceKind.touch;
     final speed = details.kind == PointerDeviceKind.touch
         ? _touchSpeed?.call() ?? _listTouchSpeed()
         : 1.0;

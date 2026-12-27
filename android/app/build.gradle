@@ -65,14 +65,9 @@ android {
         }
     }
 
-    splits{
-        abi {
-            reset()
-            include 'armeabi-v7a', 'arm64-v8a', 'x86_64'
-            enable true
-            universalApk true
-        }
-    }
+    // AGENTS.md: Android builds ship arm64-v8a only. ABI splits override the
+    // arm64 abiFilters below and would package armeabi-v7a / x86_64 again,
+    // so keep splits disabled and let the filters produce one arm64 APK.
 
     externalNativeBuild {
         cmake {
@@ -111,7 +106,10 @@ android {
         ndk {
             // The reader's zero-copy path links our own android-26 ncnn build,
             // which only exists for arm64-v8a.
-            abiFilters "arm64-v8a"
+            // FlutterPlugin pre-fills this set with all default ABIs; clear it
+            // first so only arm64-v8a is packaged.
+            abiFilters.clear()
+            abiFilters.add("arm64-v8a")
         }
         // API 26 is required by the zero-copy path: ncnn's
         // VkAndroidHardwareBufferImageAllocator and the AHardwareBuffer

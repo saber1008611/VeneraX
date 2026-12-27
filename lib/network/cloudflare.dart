@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
@@ -67,28 +68,10 @@ class CloudflareException implements DioException {
 class CloudflareInterceptor extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    if (options.method.toUpperCase() == 'GET' &&
-        options.responseType != ResponseType.stream &&
-        options.responseType != ResponseType.bytes) {
-      var cachedHtml = _takeVerifiedHtml(options.uri);
-      if (cachedHtml != null) {
-        handler.resolve(
-          Response<dynamic>(
-            requestOptions: options,
-            data: cachedHtml.html,
-            statusCode: 200,
-            statusMessage: 'OK',
-            headers: Headers.fromMap({
-              'content-type': ['text/html; charset=utf-8'],
-            }),
-          ),
-        );
-        return;
-      }
-    }
-
     var cookieHeader = _readHeaderIgnoreCase(options.headers, 'cookie');
-    if (_containsCloudflareCookie(_parseCookieHeader(cookieHeader ?? '').keys) ||
+    if (_containsCloudflareCookie(
+          _parseCookieHeader(cookieHeader ?? '').keys,
+        ) ||
         _isCloudflareVerifiedHost(options.uri.host)) {
       _applyBrowserHeaders(options);
     }
@@ -123,10 +106,7 @@ class CloudflareInterceptor extends Interceptor {
       _cloudflareRequestHeaders[url] = _headersForBrowser(
         response.requestOptions.headers,
       );
-      SingleInstanceCookieJar.instance?.deleteByName(
-        uri,
-        'cf_clearance',
-      );
+      SingleInstanceCookieJar.instance?.deleteByName(uri, 'cf_clearance');
       _unmarkCloudflareVerifiedHost(uri.host);
       return CloudflareException(url, _cloudflareRequestHeaders[url]!);
     }
@@ -138,22 +118,12 @@ const _cloudflareVerifiedHostsKey = 'cloudflareVerifiedHosts';
 
 final _cloudflareRequestHeaders = <String, Map<String, String>>{};
 
-final _verifiedHtmlCache = <String, _VerifiedHtml>{};
-
-class _VerifiedHtml {
-  final String html;
-
-  final DateTime expiresAt;
-
-  _VerifiedHtml(this.html, this.expiresAt);
-}
-
 bool _isCloudflareCookieName(String cookieName) {
   var name = cookieName.trim().toLowerCase();
-  return name == 'cf_clearance' ||
-      name == '__cf_bm' ||
-      name == '_cfuvid' ||
-      name.startsWith('cf_chl_');
+  // Only cf_clearance is the actual clearance cookie. __cf_bm / _cfuvid can
+  // already be present while the JS challenge is still running, and treating
+  // them as success closes the webview before clearance is issued.
+  return name == 'cf_clearance';
 }
 
 bool _containsCloudflareCookie(Iterable<String> cookieNames) {
@@ -231,14 +201,11 @@ bool _isCloudflareChallengePage(String head, String body) {
   return content.contains('#challenge-success-text') ||
       content.contains("#challenge-error-text") ||
       content.contains("#challenge-form") ||
-      content.contains("challenge-platform") ||
-      content.contains("/cdn-cgi/challenge-platform/") ||
       content.contains("window._cf_chl_opt") ||
       content.contains("__cf_chl_opt") ||
       content.contains("cf-browser-verification") ||
       content.contains("cf-challenge-running") ||
       content.contains("cf-challenge") ||
-      content.contains("cf-turnstile") ||
       content.contains("cf_captcha_kind") ||
       content.contains("cf_chl_") ||
       content.contains("verify you are human") ||
@@ -272,29 +239,6 @@ String _normalizeDesktopWebviewValue(String? raw, String fallback) {
     return fallback;
   }
   return value;
-}
-
-String _verifiedHtmlCacheKey(Uri uri) => uri.toString();
-
-bool _cacheVerifiedHtml(Uri uri, String html) {
-  if (html.trim().isEmpty || _isCloudflareChallengePage('', html)) {
-    return false;
-  }
-  _verifiedHtmlCache[_verifiedHtmlCacheKey(uri)] = _VerifiedHtml(
-    html,
-    DateTime.now().add(const Duration(minutes: 2)),
-  );
-  Log.info("Cloudflare", "Cached verified WebView HTML for $uri");
-  return true;
-}
-
-_VerifiedHtml? _takeVerifiedHtml(Uri uri) {
-  var cached = _verifiedHtmlCache.remove(_verifiedHtmlCacheKey(uri));
-  if (cached == null || cached.expiresAt.isBefore(DateTime.now())) {
-    return null;
-  }
-  Log.info("Cloudflare", "Using cached verified WebView HTML for $uri");
-  return cached;
 }
 
 bool _sameSiteHost(String a, String b) {
@@ -387,10 +331,10 @@ void _resetCloudflareProfile(Uri uri) {
     if (dir.existsSync()) {
       dir.deleteSync(recursive: true);
     }
-  } catch (e, s) {
+  } catch (e) {
     Log.warning(
       "Cloudflare",
-      "Failed to reset Cloudflare webview profile\n$e\n$s",
+      "Failed to reset Cloudflare webview profile (${e.runtimeType})",
     );
   }
 }
@@ -401,6 +345,7 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
   var requestHeaders = e.headers;
   var completed = false;
   var verificationSucceeded = false;
+  Timer? pollTimer;
   SingleInstanceCookieJar.instance?.deleteByName(uri, 'cf_clearance');
   _resetCloudflareProfile(uri);
 
@@ -409,6 +354,8 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
       return;
     }
     completed = true;
+    pollTimer?.cancel();
+    pollTimer = null;
     if (verificationSucceeded) {
       _cloudflareRequestHeaders.remove(url);
       onFinished();
@@ -425,7 +372,15 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
     if (splits.length > 1) {
       domain = ".${splits[splits.length - 2]}.${splits[splits.length - 1]}";
     }
-    var hasCloudflareCookie = _containsCloudflareCookie(cookies.keys);
+    var hasCloudflareCookie = cookies.entries.any(
+      (entry) => entry.value.isNotEmpty && _isCloudflareCookieName(entry.key),
+    );
+    Log.info(
+      "Cloudflare",
+      "saveCookies host=${targetUri.host} count=${cookies.length} "
+          "jarNull=${SingleInstanceCookieJar.instance == null}",
+    );
+    if (!hasCloudflareCookie) return false;
     SingleInstanceCookieJar.instance?.deleteByName(targetUri, 'cf_clearance');
     SingleInstanceCookieJar.instance?.saveFromResponse(
       targetUri,
@@ -455,24 +410,29 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
   if (App.isDesktop && !_headersNeedInAppWebview(requestHeaders)) {
     try {
       useDesktopWebview = await DesktopWebview.isAvailable();
-    } catch (e, s) {
+    } catch (e) {
       Log.warning(
         "Cloudflare",
-        "Desktop webview is unavailable, fallback to AppWebview\n$e\n$s",
+        "Desktop webview is unavailable, fallback to AppWebview (${e.runtimeType})",
       );
     }
   }
 
   if (useDesktopWebview) {
+    var desktopPolling = false;
     var webview = DesktopWebview(
       initialUrl: url,
       userDataFolderWindows: _cloudflareProfilePath(uri),
       onTitleChange: (title, controller) async {
+        if (completed) {
+          return;
+        }
         var currentUrl = _normalizeDesktopWebviewValue(
           await controller.evaluateJavascript("location.href"),
           url,
         );
         var currentUri = Uri.tryParse(currentUrl) ?? uri;
+        if (!_sameSiteHost(currentUri.host, uri.host)) return;
         var head = _normalizeDesktopWebviewValue(
           await controller.evaluateJavascript(
             "(document.head && document.head.innerHTML) || ''",
@@ -485,13 +445,10 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
           ),
           '',
         );
-        Log.info("Cloudflare", "Checking head: $head");
+        Log.info("Cloudflare", "Checking browser challenge markers");
         var isChallenging = _isCloudflareChallengePage(head, body);
         if (!isChallenging) {
-          Log.info(
-            "Cloudflare",
-            "No Cloudflare challenge markers found",
-          );
+          Log.info("Cloudflare", "No Cloudflare challenge markers found");
           var ua = controller.userAgent;
           if (ua != null) {
             appdata.implicitData['ua'] = ua;
@@ -503,32 +460,103 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
             ),
             '',
           );
-          var hasVerifiedHtml = false;
-          if (_sameSiteHost(currentUri.host, uri.host)) {
-            hasVerifiedHtml = _cacheVerifiedHtml(uri, html);
-            hasVerifiedHtml =
-                _cacheVerifiedHtml(currentUri, html) || hasVerifiedHtml;
-          }
+          // Ordinary browser HTML alone is not proof of server clearance.
+          final hasOrdinaryHtml =
+              _sameSiteHost(currentUri.host, uri.host) &&
+              html.trim().isNotEmpty &&
+              !_isCloudflareChallengePage('', html);
           var cookiesMap = await controller.getCookies(currentUrl);
           try {
             var rawCookie = await controller.evaluateJavascript(
               "document.cookie",
             );
             cookiesMap.addAll(
-              _parseCookieHeader(
-                _normalizeDesktopWebviewValue(rawCookie, ''),
-              ),
+              _parseCookieHeader(_normalizeDesktopWebviewValue(rawCookie, '')),
             );
-          } catch (e, s) {
-            Log.warning("Cloudflare", "Read document.cookie failed\n$e\n$s");
+          } catch (e) {
+            Log.warning(
+              "Cloudflare",
+              "Read browser cookie failed (${e.runtimeType})",
+            );
           }
+          if (completed) return;
           var hasCloudflareCookie = saveCookies(currentUri, cookiesMap);
-          if (hasCloudflareCookie || hasVerifiedHtml) {
+          if (hasCloudflareCookie) {
             _markCloudflareVerifiedHost(uri.host);
             _markCloudflareVerifiedHost(currentUri.host);
             verificationSucceeded = true;
             controller.close();
             finish();
+          } else if (hasOrdinaryHtml && !desktopPolling) {
+            // The page HTML can already be the real site while Cloudflare's
+            // background JS challenge is still running. The cf_clearance
+            // cookie is written a few seconds later; closing the webview at
+            // this point loses it and every subsequent request fails with 403.
+            desktopPolling = true;
+            var attempts = 0;
+            Log.info("Cloudflare", "Waiting for Cloudflare cookie");
+            pollTimer = Timer.periodic(const Duration(seconds: 1), (
+              timer,
+            ) async {
+              if (completed) {
+                timer.cancel();
+                return;
+              }
+              attempts++;
+              try {
+                final latestUri = Uri.tryParse(
+                  _normalizeDesktopWebviewValue(
+                    await controller.evaluateJavascript('location.href'),
+                    '',
+                  ),
+                );
+                if (completed ||
+                    latestUri == null ||
+                    !_sameSiteHost(latestUri.host, uri.host)) {
+                  timer.cancel();
+                  desktopPolling = false;
+                  return;
+                }
+                var cookiesMap = await controller.getCookies(currentUrl);
+                try {
+                  var rawCookie = await controller.evaluateJavascript(
+                    "document.cookie",
+                  );
+                  cookiesMap.addAll(
+                    _parseCookieHeader(
+                      _normalizeDesktopWebviewValue(rawCookie, ''),
+                    ),
+                  );
+                } catch (e) {
+                  Log.warning(
+                    "Cloudflare",
+                    "Read browser cookie failed (${e.runtimeType})",
+                  );
+                }
+                if (completed) return;
+                var hasCloudflareCookie = saveCookies(currentUri, cookiesMap);
+                if (hasCloudflareCookie) {
+                  timer.cancel();
+                  _markCloudflareVerifiedHost(uri.host);
+                  _markCloudflareVerifiedHost(currentUri.host);
+                  verificationSucceeded = true;
+                  controller.close();
+                  finish();
+                } else if (attempts >= 20) {
+                  timer.cancel();
+                  desktopPolling = false;
+                  Log.info(
+                    "Cloudflare",
+                    "Clearance not confirmed; no automatic retry",
+                  );
+                }
+              } catch (e) {
+                Log.warning(
+                  "Cloudflare",
+                  "Polling Cloudflare cookie failed (${e.runtimeType})",
+                );
+              }
+            });
           } else {
             Log.info("Cloudflare", "Waiting for Cloudflare cookie or HTML");
           }
@@ -539,8 +567,9 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
     webview.open();
   } else {
     bool success = false;
+    var mobilePolling = false;
     void check(InAppWebViewController controller) async {
-      if (success) {
+      if (success || completed) {
         return;
       }
       var head =
@@ -553,13 +582,10 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
             source: "document.body.innerHTML",
           ))?.toString() ??
           "";
-      Log.info("Cloudflare", "Checking head: $head");
+      Log.info("Cloudflare", "Checking browser challenge markers");
       var isChallenging = _isCloudflareChallengePage(head, body);
       if (!isChallenging) {
-        Log.info(
-          "Cloudflare",
-          "No Cloudflare challenge markers found",
-        );
+        Log.info("Cloudflare", "No Cloudflare challenge markers found");
         var ua = await controller.getUA();
         if (ua != null) {
           appdata.implicitData['ua'] = ua;
@@ -567,18 +593,17 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
         }
         var currentUrl = (await controller.getUrl())?.toString() ?? url;
         var currentUri = Uri.tryParse(currentUrl) ?? uri;
+        if (completed || !_sameSiteHost(currentUri.host, uri.host)) return;
         var htmlText =
             (await controller.evaluateJavascript(
               source:
                   "(document.documentElement && document.documentElement.outerHTML) || ''",
             ))?.toString() ??
             '';
-        var hasVerifiedHtml = false;
-        if (_sameSiteHost(currentUri.host, uri.host)) {
-          hasVerifiedHtml = _cacheVerifiedHtml(uri, htmlText);
-          hasVerifiedHtml =
-              _cacheVerifiedHtml(currentUri, htmlText) || hasVerifiedHtml;
-        }
+        final hasOrdinaryHtml =
+            _sameSiteHost(currentUri.host, uri.host) &&
+            htmlText.trim().isNotEmpty &&
+            !_isCloudflareChallengePage('', htmlText);
         var cookies = <Cookie>[];
         for (var cookieUrl in {url, currentUrl}) {
           cookies.addAll(
@@ -600,29 +625,133 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
               return cookie;
             }),
           );
-        } catch (e, s) {
-          Log.warning("Cloudflare", "Read document.cookie failed\n$e\n$s");
+        } catch (e) {
+          Log.warning(
+            "Cloudflare",
+            "Read browser cookie failed (${e.runtimeType})",
+          );
         }
+        if (completed) return;
         var hasCloudflareCookie = cookies.any(
           (cookie) =>
               cookie.value.isNotEmpty && _isCloudflareCookieName(cookie.name),
         );
-        SingleInstanceCookieJar.instance?.deleteByName(
-          currentUri,
-          'cf_clearance',
+        Log.info(
+          "Cloudflare",
+          "mobile check count=${cookies.length} "
+              "jarNull=${SingleInstanceCookieJar.instance == null}",
         );
-        SingleInstanceCookieJar.instance?.saveFromResponse(currentUri, cookies);
+        if (hasCloudflareCookie) {
+          SingleInstanceCookieJar.instance?.deleteByName(
+            currentUri,
+            'cf_clearance',
+          );
+          SingleInstanceCookieJar.instance?.saveFromResponse(
+            currentUri,
+            cookies,
+          );
+        }
         Log.info(
           "Cloudflare",
           "Saved ${cookies.length} cookies, "
               "cloudflareCookie=$hasCloudflareCookie",
         );
-        if (hasCloudflareCookie || hasVerifiedHtml) {
+        if (hasCloudflareCookie) {
           _markCloudflareVerifiedHost(uri.host);
           _markCloudflareVerifiedHost(currentUri.host);
           success = true;
           verificationSucceeded = true;
           App.rootPop();
+        } else if (hasOrdinaryHtml && !mobilePolling) {
+          mobilePolling = true;
+          var attempts = 0;
+          Log.info("Cloudflare", "Waiting for Cloudflare cookie");
+          pollTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
+            if (success || completed) {
+              timer.cancel();
+              return;
+            }
+            attempts++;
+            try {
+              var cookies = <Cookie>[];
+              var latestUrl = (await controller.getUrl())?.toString() ?? url;
+              final latestUri = Uri.tryParse(latestUrl);
+              if (completed ||
+                  latestUri == null ||
+                  !_sameSiteHost(latestUri.host, uri.host)) {
+                timer.cancel();
+                mobilePolling = false;
+                return;
+              }
+              for (var cookieUrl in {url, currentUrl, latestUrl}) {
+                cookies.addAll(
+                  cookiesFromPlatformCookies(
+                    await controller.getCookies(cookieUrl),
+                    fallbackDomain: currentUri.host,
+                  ),
+                );
+              }
+              try {
+                var rawCookie = await controller.evaluateJavascript(
+                  source: "document.cookie",
+                );
+                var jsCookies = _parseCookieHeader(rawCookie?.toString() ?? '');
+                cookies.addAll(
+                  jsCookies.entries.map((e) {
+                    var cookie = Cookie(e.key, e.value);
+                    cookie.domain = currentUri.host;
+                    return cookie;
+                  }),
+                );
+              } catch (e) {
+                Log.warning(
+                  "Cloudflare",
+                  "Read browser cookie failed (${e.runtimeType})",
+                );
+              }
+              if (completed) return;
+              var hasCloudflareCookie = cookies.any(
+                (cookie) =>
+                    cookie.value.isNotEmpty &&
+                    _isCloudflareCookieName(cookie.name),
+              );
+              if (hasCloudflareCookie) {
+                SingleInstanceCookieJar.instance?.deleteByName(
+                  currentUri,
+                  'cf_clearance',
+                );
+                SingleInstanceCookieJar.instance?.saveFromResponse(
+                  currentUri,
+                  cookies,
+                );
+              }
+              Log.info(
+                "Cloudflare",
+                "Saved ${cookies.length} cookies, "
+                    "cloudflareCookie=$hasCloudflareCookie",
+              );
+              if (hasCloudflareCookie) {
+                timer.cancel();
+                _markCloudflareVerifiedHost(uri.host);
+                _markCloudflareVerifiedHost(currentUri.host);
+                success = true;
+                verificationSucceeded = true;
+                App.rootPop();
+              } else if (attempts >= 20) {
+                timer.cancel();
+                mobilePolling = false;
+                Log.info(
+                  "Cloudflare",
+                  "Clearance not confirmed; no automatic retry",
+                );
+              }
+            } catch (e) {
+              Log.warning(
+                "Cloudflare",
+                "Polling Cloudflare cookie failed (${e.runtimeType})",
+              );
+            }
+          });
         } else {
           Log.info("Cloudflare", "Waiting for Cloudflare cookie or HTML");
         }
@@ -647,18 +776,7 @@ void passCloudflare(CloudflareException e, void Function() onFinished) async {
             appdata.implicitData['ua'] = ua;
             appdata.writeImplicitData();
           }
-          var startedUrl = (await controller.getUrl())?.toString() ?? url;
-          var startedUri = Uri.tryParse(startedUrl) ?? uri;
-          var cookies = cookiesFromPlatformCookies(
-            await controller.getCookies(startedUrl),
-            fallbackDomain: startedUri.host,
-          );
-          if (cookies.isNotEmpty) {
-            SingleInstanceCookieJar.instance?.saveFromResponse(
-              startedUri,
-              cookies,
-            );
-          }
+          // Session cookies are persisted only after real clearance is observed.
         },
       ),
     );

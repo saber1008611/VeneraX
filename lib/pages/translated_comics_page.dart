@@ -7,6 +7,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/comic_details_cache.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/download_uploads.dart';
 import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/pages/reader/reader.dart';
@@ -179,6 +180,9 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
         add(comic.sourceKey, comic.id, comic.title, comic.cover);
       }
     }
+    for (final task in PreTranslationTaskManager.instance.currentTasks) {
+      add(task.sourceKey, task.cid, task.title, task.cover);
+    }
     return result;
   }
 
@@ -243,45 +247,6 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
     );
   }
 
-  void _delete(StoredTranslationComic comic) {
-    showConfirmDialog(
-      context: context,
-      title: 'Delete all translations for this comic?'.tl,
-      content:
-          'This removes every stored translation and rendered page of this comic. The original images are unaffected.'
-              .tl,
-      btnColor: context.colorScheme.error,
-      onConfirm: () async {
-        var running = PreTranslationTaskManager.instance.runningTaskFor(
-          comic.comicId,
-          comic.sourceKey,
-        );
-        if (running != null) {
-          PreTranslationTaskManager.instance.cancel(running.id);
-        }
-        final chapters = TranslationStore().chaptersFor(
-          comic.sourceKey,
-          comic.comicId,
-        );
-        for (final chapter in chapters) {
-          await ImageTranslationService.instance.invalidateScope(
-            chapter.identity.scopePrefix,
-          );
-        }
-        PreTranslationTaskManager.instance.resetComicStatus(
-          comic.comicId,
-          comic.sourceKey,
-        );
-        if (mounted) {
-          setState(() {});
-          App.rootContext.showMessage(
-            message: 'Translation results cleared'.tl,
-          );
-        }
-      },
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     var items = _allItems;
@@ -300,6 +265,7 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
               ),
             ),
           ),
+          const SliverToBoxAdapter(child: LibraryTranslationProgress()),
           SliverToBoxAdapter(
             child: Material(
               child: AppTabBar(
@@ -342,36 +308,186 @@ class _TranslatedComicsPageState extends State<TranslatedComicsPage>
                       });
               },
               onTap: (comic, _) => openTranslationReader(context, comic),
-              menuBuilder: (comic) {
-                var item = items.firstWhere(
-                  (entry) =>
-                      entry.comicId == comic.id &&
-                      entry.sourceKey == comic.sourceKey,
-                );
-                return [
-                  retranslateMenuEntry(context, comic),
-                  MenuEntry(
-                    icon: Icons.info_outline_rounded,
-                    text: 'Open comic details'.tl,
-                    onClick: () => context.to(
-                      () => ComicPage(
-                        id: item.comicId,
-                        sourceKey: item.sourceKey,
-                        title: item.title,
-                        cover: item.cover,
-                      ),
-                    ),
-                  ),
-                  if (item.translated != null)
-                    MenuEntry(
-                      icon: Icons.delete_outline_rounded,
-                      text: 'Delete all translations'.tl,
-                      color: context.colorScheme.error,
-                      onClick: () => _delete(item.translated!),
-                    ),
-                ];
-              },
+              menuBuilder: (comic) => translationLibraryMenu(context, comic),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Cancel dependent uploads first. Removing a translation from the active
+/// list wakes the WebDAV queue, including jobs with delete-after-upload set.
+void stopLibraryTranslation(PreTranslationTask task) {
+  final manager = PreTranslationTaskManager.instance;
+  if (!manager.currentTasks.contains(task)) return;
+  DownloadUploads.instance.cancelTranslations({task.id});
+  manager.cancel(task.id);
+}
+
+Future<void> removeLibraryTranslation(String id, String source) async {
+  final manager = PreTranslationTaskManager.instance;
+  final ids = {
+    for (final task in [...manager.currentTasks, ...manager.historyTasks])
+      if (task.cid == id && task.sourceKey == source) task.id,
+  };
+  DownloadUploads.instance.cancelTranslations(
+    ids,
+    comicId: id,
+    sourceKey: source,
+  );
+  for (final task in manager.currentTasks.toList()) {
+    if (ids.contains(task.id)) manager.cancel(task.id);
+  }
+  manager.resetComicStatus(id, source);
+  await ImageTranslationService.instance.removeFromLibrary(id, source);
+}
+
+void _confirmRemoval(BuildContext context, String id, String source) {
+  showConfirmDialog(
+    context: context,
+    title: 'Remove from translation library'.tl,
+    content:
+        'Stop translation and linked uploads, turn translation off and delete all translations for this book. Original images are kept.'
+            .tl,
+    btnColor: context.colorScheme.error,
+    onConfirm: () async {
+      try {
+        await removeLibraryTranslation(id, source);
+        if (context.mounted) {
+          context.showMessage(message: 'Translation results cleared'.tl);
+        }
+      } catch (error) {
+        if (context.mounted) context.showMessage(message: error.toString());
+      }
+    },
+  );
+}
+
+List<MenuEntry> translationLibraryMenu(BuildContext context, Comic comic) {
+  final tasks = PreTranslationTaskManager.instance.currentTasks
+      .where((t) => t.cid == comic.id && t.sourceKey == comic.sourceKey)
+      .toList();
+  return [
+    if (tasks.isNotEmpty)
+      MenuEntry(
+        icon: Icons.stop_circle_outlined,
+        text: 'Stop translation'.tl,
+        onClick: () => tasks.forEach(stopLibraryTranslation),
+      )
+    else
+      retranslateMenuEntry(context, comic),
+    MenuEntry(
+      icon: Icons.info_outline_rounded,
+      text: 'Open comic details'.tl,
+      onClick: () => context.to(
+        () => ComicPage(
+          id: comic.id,
+          sourceKey: comic.sourceKey,
+          title: comic.title,
+          cover: comic.cover,
+        ),
+      ),
+    ),
+    MenuEntry(
+      icon: Icons.delete_outline_rounded,
+      text: 'Remove from translation library'.tl,
+      color: context.colorScheme.error,
+      onClick: () => _confirmRemoval(context, comic.id, comic.sourceKey),
+    ),
+  ];
+}
+
+/// Keep frequent stage updates local to the progress rows, away from the
+/// cover grid and its metadata lookups.
+class LibraryTranslationProgress extends StatelessWidget {
+  const LibraryTranslationProgress({super.key, this.limit});
+
+  final int? limit;
+
+  @override
+  Widget build(BuildContext context) {
+    final manager = PreTranslationTaskManager.instance;
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) {
+        final tasks = manager.currentTasks;
+        if (tasks.isEmpty) return const SizedBox.shrink();
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final task in tasks.take(limit ?? tasks.length))
+              _taskRow(context, task, manager.activityOf(task.id)),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _taskRow(
+    BuildContext context,
+    PreTranslationTask task,
+    PreTranslationActivity? activity,
+  ) {
+    final fraction = (activity?.liveProgress(task) ?? task.progress).clamp(
+      0.0,
+      1.0,
+    );
+    final pages = activity?.liveProcessed(task) ?? task.done + task.failed;
+    final paused = task.status == PreTranslationTaskStatus.paused;
+    final status = paused ? 'Paused'.tl : 'Translating'.tl;
+    final percent = (fraction * 100).floor();
+    final progress = task.total == 0
+        ? status
+        : '$status  $percent% · $pages/${task.total}';
+    return Padding(
+      key: ValueKey('translation-task-${task.id}'),
+      padding: const EdgeInsets.fromLTRB(16, 2, 8, 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  task.title.isEmpty ? task.cid : task.title,
+                  style: Theme.of(context).textTheme.titleSmall,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  progress,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 6),
+                LinearProgressIndicator(
+                  value: task.total == 0 && !paused ? null : fraction,
+                  minHeight: 4,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ],
+            ),
+          ),
+          if (paused)
+            IconButton(
+              tooltip: 'Resume'.tl,
+              icon: const Icon(Icons.play_circle_outline),
+              onPressed: () =>
+                  PreTranslationTaskManager.instance.resume(task.id),
+            ),
+          IconButton(
+            tooltip: 'Stop translation'.tl,
+            icon: const Icon(Icons.stop_circle_outlined),
+            onPressed: () => stopLibraryTranslation(task),
+          ),
+          IconButton(
+            tooltip: 'Remove from translation library'.tl,
+            icon: const Icon(Icons.delete_outline_rounded),
+            onPressed: () => _confirmRemoval(context, task.cid, task.sourceKey),
+          ),
         ],
       ),
     );

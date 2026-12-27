@@ -389,6 +389,7 @@ class _ReaderState extends State<Reader>
   @override
   bool _readerRouteVisible = false;
   late int _enhancementSession;
+  final _translationSession = ReaderTranslationSession();
   bool _appIsForeground = true;
   bool _readingStatisticsChanged = false;
 
@@ -860,7 +861,7 @@ class _ReaderState extends State<Reader>
     _einkRefresher.dispose();
     focusNode.dispose();
     ImageTranslationService.instance.removeListener(_onPageTranslated);
-    ImageTranslationService.instance.clearQueue();
+    _translationSession.close();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     stopVolumeEvent();
     Future.microtask(() {
@@ -918,6 +919,7 @@ class _ReaderState extends State<Reader>
 
   @override
   void didPop() {
+    _translationSession.close();
     AcnetUpscaler.instance.endReaderSession(_enhancementSession);
     _readerRouteVisible = false;
     ReadingWidgetService.instance.setReaderVisible(this, false);

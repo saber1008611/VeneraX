@@ -227,13 +227,12 @@ void showSourceMigrationDialog(BuildContext context, FavoriteItem comic) {
                                                       color: context.colorScheme.onSurfaceVariant,
                                                     ),
                                                   )
-                                                : AnimatedImage(
-                                                    image: CachedImageProvider(
+                                                : comicCoverImage(
+                                                    CachedImageProvider(
                                                       link.comicCoverUri!,
                                                       sourceKey: _sourceKeyFromPlatformId(link.platformId),
                                                       cid: link.sourceComicId,
                                                     ),
-                                                    fit: BoxFit.cover,
                                                   ),
                                           ),
                                         ),
@@ -925,13 +924,12 @@ class _MigrationSearchResultTile extends StatelessWidget {
         child: SizedBox(
           width: 42,
           height: 56,
-          child: AnimatedImage(
-            image: CachedImageProvider(
+          child: comicCoverImage(
+            CachedImageProvider(
               comic.cover,
               sourceKey: comic.sourceKey,
               cid: comic.id,
             ),
-            fit: BoxFit.cover,
           ),
         ),
       ),

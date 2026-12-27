@@ -46,6 +46,21 @@ enum _TranslateOutcome {
   noContent,
 }
 
+/// Kept by image providers without retaining the reader widget. A download
+/// that finishes after navigation must not start another translation.
+class ReaderTranslationSession {
+  static int _nextId = 0;
+  final int id = ++_nextId;
+  bool _closed = false;
+  bool get closed => _closed;
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    ImageTranslationService.instance.clearQueue(session: this);
+  }
+}
+
 class _TranslationTask {
   _TranslationTask(
     this.cacheKey,
@@ -55,8 +70,11 @@ class _TranslationTask {
     this.config,
     this.chapter,
     this.legacyCacheKey,
+    this.session,
   );
 
+  final ReaderTranslationSession? session;
+  bool canceled = false;
   final String cacheKey;
 
   /// Pre-#287 transport-derived key for the same page, when the scheduling path
@@ -160,7 +178,9 @@ class ImageTranslationService with ChangeNotifier {
     }
     if (_noContent.contains(cacheKey)) return PageTranslationStatus.noContent;
     if (_progress.containsKey(renderKey) ||
-        _active.any((t) => t.cacheKey == cacheKey && t.config.mode == mode)) {
+        _active.any(
+          (t) => !t.canceled && t.cacheKey == cacheKey && t.config.mode == mode,
+        )) {
       return PageTranslationStatus.translating;
     }
     if (_failures.containsKey(renderKey)) return PageTranslationStatus.failed;
@@ -306,6 +326,52 @@ class ImageTranslationService with ChangeNotifier {
     unawaited(appdata.saveData(false));
   }
 
+  /// Removing a library entry also removes a hidden API choice. Turning
+  /// off only the local override would otherwise re-enable paid translation.
+  Future<void> removeFromLibrary(String cid, String sourceKey) async {
+    final key = '$cid@$sourceKey';
+    clearQueue(comicKey: key);
+    _writeLocalChoice(key, null);
+    final stored = appdata.implicitData[_enabledComicsKey];
+    if (stored is Map && stored.containsKey(key)) {
+      appdata.implicitData[_enabledComicsKey] = Map<String, dynamic>.from(
+        stored,
+      )..remove(key);
+      await appdata.writeImplicitData();
+    }
+    // Group chapters that share a language/engine prefix. Large downloads
+    // should not scan the entire rendered cache once for every chapter.
+    final scopes = <String>{};
+    final chapters = TranslationStore().chapters;
+    for (final row in chapters) {
+      if (row.identity.sourceKey != sourceKey || row.identity.comicId != cid) {
+        continue;
+      }
+      final identity = row.identity;
+      final prefix = identity.scopePrefix;
+      final suffix = '${identity.chapterId}@';
+      final book = prefix.endsWith('@$cid@$suffix')
+          ? prefix.substring(0, prefix.length - suffix.length)
+          : null;
+      if (book != null && scopes.contains(book)) continue;
+      // Older keys did not escape '@' in comic IDs. Never broaden a
+      // deletion if a different comic shares this prefix.
+      final overlaps =
+          book == null ||
+          chapters.any(
+            (c) =>
+                (c.identity.sourceKey != sourceKey ||
+                    c.identity.comicId != cid) &&
+                c.identity.scopePrefix.startsWith(book),
+          );
+      scopes.add(overlaps ? prefix : book);
+    }
+    for (final scope in scopes) {
+      await invalidateScope(scope);
+    }
+    notifyListeners();
+  }
+
   /// Turns translation on/off for one comic only.
   static void setEnabledForComic(String cid, String sourceKey, bool enabled) {
     if (TranslationConfig.useOffline) {
@@ -446,6 +512,7 @@ class ImageTranslationService with ChangeNotifier {
     TranslationStore().deleteByPrefix(scopePrefix);
     _noContent.removeWhere((k) => k.startsWith(scopePrefix));
     _failures.removeWhere((k, _) => k.startsWith(scopePrefix));
+    _errors.removeWhere((k, _) => k.startsWith(scopePrefix));
     // Publish the deletion so other devices drop these pages too.
     DataSync().onTranslationsChanged();
     return removed;
@@ -671,18 +738,27 @@ class ImageTranslationService with ChangeNotifier {
     String? legacyCacheKey,
     bool Function()? shouldCancel,
   }) async {
+    void checkCanceled() {
+      if (shouldCancel?.call() == true) throw const PipelineCanceled();
+    }
+
+    checkCanceled();
     TranslationStore().recordExistingChapter(chapter);
     var renderKey = renderedKey(cacheKey, config.mode);
     if (await CacheManager().findCache(renderKey) != null) {
       return _TranslateOutcome.alreadyCached;
     }
+    checkCanceled();
     var pipeline = _pipeline ??= PageTranslationPipeline();
     // The store is the durable source of truth: a hit (local, or merged from
     // another device via WebDAV) skips OCR and the paid LLM request entirely.
     var regions = _storedRegions(cacheKey, legacyCacheKey);
     if (regions == null) {
       void updateProgress(int done, int total) {
-        if (_progress[renderKey] == (done, total)) return;
+        if (shouldCancel?.call() == true ||
+            _progress[renderKey] == (done, total)) {
+          return;
+        }
         _progress[renderKey] = (done, total);
         _progressChanged();
       }
@@ -693,8 +769,10 @@ class ImageTranslationService with ChangeNotifier {
         sourceLang: _effectiveSourceFor(comicKey, config),
         config: config,
         onProgress: updateProgress,
+        shouldCancel: shouldCancel,
         glossary: _glossaryFor(comicKey),
       );
+      checkCanceled();
       _updateLanguageLock(comicKey, analysis.languageVotes, config);
       _mergeGlossary(comicKey, analysis.newGlossary);
       regions = analysis.regions;
@@ -716,7 +794,9 @@ class ImageTranslationService with ChangeNotifier {
       regions,
       mode: config.mode,
     );
+    checkCanceled();
     await CacheManager().writeCache(renderKey, rendered, _imageCacheDuration);
+    checkCanceled();
     return _TranslateOutcome.translated;
   }
 
@@ -825,7 +905,9 @@ class ImageTranslationService with ChangeNotifier {
           p.imageBytes,
           sourceLang: sourceLang,
           targetLang: config.targetLang,
+          shouldCancel: shouldCancel,
         );
+        await waitForResume();
         freshOcr[i] = true;
       } on PipelineCanceled {
         rethrow;
@@ -864,9 +946,13 @@ class ImageTranslationService with ChangeNotifier {
           config,
           glossary: _glossaryFor(comicKey),
           sourceLang: _effectiveSourceFor(comicKey, config),
+          shouldCancel: shouldCancel,
         );
+        await waitForResume();
         _mergeGlossary(comicKey, result.glossary);
         translated = result.texts;
+      } on PipelineCanceled {
+        rethrow;
       } catch (e, s) {
         Log.warning('Image Translation', 'Batch translate failed: $e\n$s');
         batchOk = false;
@@ -914,14 +1000,18 @@ class ImageTranslationService with ChangeNotifier {
           regions,
           mode: config.mode,
         );
+        await waitForResume();
         var renderKey = renderedKey(p.cacheKey, config.mode);
         await CacheManager().writeCache(
           renderKey,
           rendered,
           _imageCacheDuration,
         );
+        await waitForResume();
         markTranslated(p.cacheKey, config.mode);
         success[i] = true;
+      } on PipelineCanceled {
+        rethrow;
       } catch (e, s) {
         Log.warning('Image Translation', 'Batch render failed: $e\n$s');
         // success[i] stays false; mark it resolved so the group's reported
@@ -951,10 +1041,13 @@ class ImageTranslationService with ChangeNotifier {
     Uint8List imageBytes,
     TranslationConfig config,
     VoidCallback onTranslated, {
+    ReaderTranslationSession? session,
     required TranslationChapterIdentity chapter,
     String? legacyCacheKey,
   }) {
-    if (_noContent.contains(cacheKey)) {
+    if (session?.closed == true ||
+        (session != null && !isEnabledForComic(cid, chapter.sourceKey)) ||
+        _noContent.contains(cacheKey)) {
       return;
     }
     var renderKey = renderedKey(cacheKey, config.mode);
@@ -966,7 +1059,12 @@ class ImageTranslationService with ChangeNotifier {
       _failures.remove(renderKey);
     }
     var existing = _queue
-        .where((t) => t.cacheKey == cacheKey && t.config.mode == config.mode)
+        .where(
+          (t) =>
+              t.session == session &&
+              t.cacheKey == cacheKey &&
+              t.config.mode == config.mode,
+        )
         .firstOrNull;
     if (existing != null) {
       existing.listeners.add(onTranslated);
@@ -990,6 +1088,7 @@ class ImageTranslationService with ChangeNotifier {
         config,
         chapter,
         legacyCacheKey,
+        session,
       )..listeners.add(onTranslated),
     );
     _releaseTimer?.cancel();
@@ -1026,7 +1125,9 @@ class ImageTranslationService with ChangeNotifier {
         task.config,
         chapter: task.chapter,
         legacyCacheKey: task.legacyCacheKey,
+        shouldCancel: () => task.canceled,
       );
+      if (task.canceled) return;
       _errors.remove(renderKey);
       if (outcome != _TranslateOutcome.noContent) {
         _notifyDone(task);
@@ -1034,6 +1135,7 @@ class ImageTranslationService with ChangeNotifier {
     } on PipelineCanceled {
       // ignore
     } catch (e, s) {
+      if (task.canceled) return;
       _failures[renderKey] = DateTime.now();
       _errors[renderKey] = _briefError(e);
       Log.error('Image Translation', 'Failed to translate page: $e', s);
@@ -1043,7 +1145,7 @@ class ImageTranslationService with ChangeNotifier {
     } finally {
       _queue.remove(task);
       _active.remove(task);
-      _progress.remove(renderKey);
+      if (!task.canceled) _progress.remove(renderKey);
       _progressChanged();
       if (_queue.isEmpty && _active.isEmpty) {
         _scheduleRelease();
@@ -1350,17 +1452,26 @@ class ImageTranslationService with ChangeNotifier {
     });
   }
 
-  /// Drops queued-but-not-started work (e.g. when leaving the reader).
-  void clearQueue({String? comicKey}) {
-    _queue.removeWhere(
-      (task) =>
-          !_active.contains(task) &&
-          (comicKey == null || task.config.comicKey == comicKey),
-    );
+  /// Only reader-owned work goes through this queue. Explicit background
+  /// tasks use translatePageGroup and have their own cancellation predicate.
+  void clearQueue({String? comicKey, ReaderTranslationSession? session}) {
+    final before = _queue.length;
+    _queue.removeWhere((task) {
+      if (session != null && task.session != session) return false;
+      if (comicKey != null &&
+          task.comicKey != comicKey &&
+          '${task.cid}@${task.chapter.sourceKey}' != comicKey) {
+        return false;
+      }
+      task.canceled = true;
+      task.listeners.clear();
+      _progress.remove(renderedKey(task.cacheKey, task.config.mode));
+      return true;
+    });
+    if (_queue.length == before) return;
+    TranslationEngine.cancelStoppedGeneration();
     _progressChanged();
-    if (_queue.isEmpty && _active.isEmpty) {
-      _scheduleRelease();
-    }
+    releaseIfIdle();
   }
 
   /// Evicts a provider's stale image-cache entry so the next resolve loads

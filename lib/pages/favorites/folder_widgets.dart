@@ -43,12 +43,7 @@ class _FolderCard extends StatelessWidget {
       color: colors.surfaceContainerHighest,
       child: image == null
           ? Icon(icon, color: colors.onSurfaceVariant)
-          : AnimatedImage(
-              image: image,
-              fit: BoxFit.cover,
-              width: double.infinity,
-              height: double.infinity,
-            ),
+          : comicCoverImage(image),
     );
   }
 

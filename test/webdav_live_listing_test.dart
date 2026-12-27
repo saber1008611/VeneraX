@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:venera/features/webdav_library/webdav_library_cache.dart';
 import 'package:venera/features/webdav_library/webdav_library_source.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/network/remote_storage/remote_storage.dart';
@@ -120,6 +121,109 @@ void main() {
     expect(again.data.first, same(first.data.first));
     expect(store.requests, ['/root/']);
     expect((await engine.loadComicsInRoot('/other/', 1)).data, isEmpty);
+  });
+
+  test('switching folders reuses order until the listing is refreshed', () async {
+    final store = FakeLibraryStore({
+      '/root/': [
+        for (var i = 25; i > 0; i--)
+          RemoteEntry(
+            name: 'Book $i.cbz',
+            path: '/root/Book $i.cbz',
+            isDirectory: false,
+            size: i,
+          ),
+      ],
+      '/other/': [
+        const RemoteEntry(name: 'Other', path: '/other/Other/', isDirectory: true),
+      ],
+    });
+    final engine = engineFor(store);
+    final first = (await engine.loadComicsInRoot('/root/', 1)).data.first;
+    await engine.loadComicsInRoot('/other/', 1);
+    final again = await engine.loadComicsInRoot('/root/', 1);
+    expect(again.data.first, same(first));
+    expect(again.data.first.title, 'Book 1');
+    expect(store.requests, ['/root/', '/other/']);
+    store.files['/root/'] = [
+      const RemoteEntry(name: 'New', path: '/root/New/', isDirectory: true),
+    ];
+    await engine.synchronize(force: true);
+    final fresh = await engine.loadComicsInRoot('/root/', 1);
+    expect(fresh.data.single.title, 'New');
+  });
+
+  test('indexed grid skips snapshots but preserves roots, order and full reads', () async {
+    WebDavLibrarySource.liveModeOverride = false;
+    final cache = WebDavLibraryCache.instance;
+    const key = 'remote-library:live-test';
+    const snapshot = {
+      'formatVersion': webDavLibrarySnapshotFormatVersion,
+      'pages': ['a.jpg', 'b.jpg'],
+    };
+    cache.setLastSuccessfulSync(key, DateTime.now().millisecondsSinceEpoch);
+    for (var i = 1; i <= 3; i++) {
+      cache.upsertSnapshot(key, WebDavLibraryCachedComic(
+        id: 'book-$i',
+        sortIndex: 4 - i,
+        title: 'Book $i',
+        author: 'Author',
+        tags: ['tag-$i'],
+        cover: 'cover-$i',
+        snapshot: snapshot,
+        remoteETag: null,
+        remoteModifiedAt: null,
+      ));
+    }
+    cache.addPageMemberships(key, {'book-1': '/root/', 'book-2': '/root/'});
+    cache.addPageMemberships(key, {'book-2': '/other/', 'book-3': '/other/'});
+    final grid = cache.page(
+      key, page: 1, pageSize: 10, roots: ['/root/', '/other/'],
+      includeSnapshot: false,
+    );
+    expect(grid.map((c) => c.id), ['book-3', 'book-2', 'book-1']);
+    expect(grid.every((c) => c.snapshot == null), isTrue);
+    expect(cache.page(key, page: 1, pageSize: 1).single.snapshot, snapshot);
+    expect(cache.find(key, 'book-2')!.snapshot, snapshot);
+    final engine = engineFor(FakeLibraryStore({}));
+    final result = await engine.loadComicsInRoot('/root/', 1);
+    expect(result.data.map((c) => c.id), ['book-2', 'book-1']);
+    expect(result.data.first.cover, 'cover-2');
+    expect(result.data.first.tags, ['tag-2']);
+  });
+
+  test('same virtual path in two libraries resolves each natural cover', () async {
+    FakeLibraryStore files(List<String> names) => FakeLibraryStore({
+      '/root/': [
+        const RemoteEntry(name: 'Book', path: '/root/Book/', isDirectory: true),
+      ],
+      '/root/Book/': [
+        for (final name in names)
+          RemoteEntry(name: name, path: '/root/Book/$name', isDirectory: false),
+      ],
+    });
+    final a = engineFor(files(['10.jpg', '.0.png', '2.jpg', '1.txt']));
+    final b = WebDavLibraryEngine(
+      library: const RemoteLibrary(
+        id: 'another',
+        sourceKey: 'remote_library_another',
+        accountId: 'fake-account',
+        directories: ['/root/'],
+        name: 'Another',
+        autoRefresh: false,
+      ),
+      store: files(['cover.png', '00.jpg', 'cover.jpg']),
+    );
+    Future<String> cover(WebDavLibraryEngine engine) async {
+      final book = (await engine.loadComicsInRoot('/root/', 1)).data.single;
+      final config = await engine.create().getThumbnailLoadingConfig!(
+        book.cover, book.id,
+      );
+      return config['url'] as String;
+    }
+    expect(await cover(a), 'https://fake.invalid/root/Book/2.jpg');
+    expect(await cover(b), 'https://fake.invalid/root/Book/cover.jpg');
+    expect(await cover(a), 'https://fake.invalid/root/Book/2.jpg');
   });
 
   test('continuation follows mixed formats and skips empty roots without wrapping', () async {

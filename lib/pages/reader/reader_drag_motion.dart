@@ -28,6 +28,56 @@ class ReaderDragMotion {
     _input += delta;
   }
 
+  int _inputFrames = 0;
+  int _emptyFrames = 0;
+  int _sinceGap = 12;
+  int _sinceDoubleGap = 0;
+
+  // Allow ordinary input batching, including alternating 2/3-tick periods.
+  int get _gapAllowance => _sinceDoubleGap < 5 ? 2 : (_sinceGap < 12 ? 1 : 0);
+
+  /// Only for a finger still touching an Android list. Learn the spacing
+  /// between batches before treating a silent display tick as a stop.
+  /// A regular 72 or 48 Hz stream on a 144 Hz panel needs one or two
+  /// interpolated frames respectively. Keep the original filter on those
+  /// ticks, on every input tick, and throughout a fling.
+  double advanceHeld(double hz, {double elapsedFrames = 1}) {
+    if (hasInput) {
+      if (_emptyFrames > _gapAllowance && (remaining - _input) * _input < 0) {
+        // The user reversed during the grace period. Never play the old
+        // direction into the start of the new stroke.
+        final delta = _input;
+        reset();
+        add(delta);
+      }
+      _sinceGap = _emptyFrames >= 1 ? 0 : _sinceGap + 1;
+      _sinceDoubleGap = _emptyFrames >= 2 ? 0 : _sinceDoubleGap + 1;
+      _emptyFrames = 0;
+      _inputFrames++;
+    } else {
+      _emptyFrames += elapsedFrames.round().clamp(1, 3);
+      // Keep individual adjustments intact. After sustained motion give
+      // late input two ticks to arrive without losing the filter history.
+      if (_inputFrames >= 2 &&
+          _emptyFrames > _gapAllowance &&
+          remaining.abs() > 0.5) {
+        // One missing sample on a high-refresh panel is ambiguous. Spend
+        // only a bounded part of the next tap, never the stall backlog.
+        // Deduct it in place so a late batch cannot cause a catch-up jump.
+        if (hz >= 110 && _emptyFrames == 1) {
+          final bridge = (_next * 0.75).clamp(-2.5, 2.5);
+          _next -= bridge;
+          return bridge;
+        }
+        if (_emptyFrames >= 3) reset();
+        return 0;
+      }
+    }
+    final step = advance(hz, elapsedFrames: elapsedFrames);
+    if (!pending) reset();
+    return step;
+  }
+
   /// At 120+ Hz the convolution of two- and three-frame moving averages
   /// removes both alternate-frame and every-third-frame batching. The delay
   /// is 1.5 frames (10.4 ms at 144 Hz). Shorter windows keep latency bounded
@@ -137,6 +187,8 @@ class ReaderDragMotion {
   }
 
   void reset() {
+    _inputFrames = _emptyFrames = _sinceDoubleGap = 0;
+    _sinceGap = 12;
     _previousStep = _residual = 0;
     _steadyTicks = 0;
     _input = _next = _second = _third = _delayed = _normalBatch = 0;

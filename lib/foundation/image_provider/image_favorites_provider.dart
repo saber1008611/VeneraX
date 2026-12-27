@@ -10,12 +10,21 @@ import 'package:venera/network/images.dart';
 import 'package:venera/utils/io.dart';
 import '../history.dart';
 import 'base_image_provider.dart';
+import 'cover_decode.dart';
 import 'image_favorites_provider.dart' as image_provider;
 
 class ImageFavoritesProvider
-    extends BaseImageProvider<image_provider.ImageFavoritesProvider> {
+    extends BaseImageProvider<image_provider.ImageFavoritesProvider>
+    with CoverDecode<ImageFavoritesProvider> {
   /// Image provider for imageFavorites
-  const ImageFavoritesProvider(this.imageFavorite);
+  const ImageFavoritesProvider(this.imageFavorite, {this.coverPixels});
+
+  @override
+  final (int, int)? coverPixels;
+
+  @override
+  ImageFavoritesProvider withCoverSize((int, int)? size) =>
+      ImageFavoritesProvider(imageFavorite, coverPixels: size);
 
   final ImageFavorite imageFavorite;
 
@@ -65,18 +74,18 @@ class ImageFavoritesProvider
   }
 
   Future<void> writeToCache(Uint8List image) async {
-    var fileName = md5.convert(key.codeUnits).toString();
+    var fileName = md5.convert(_originalKey.codeUnits).toString();
     var file = File(FilePath.join(App.cachePath, 'image_favorites', fileName));
-    if (!file.existsSync()) {
-      file.createSync(recursive: true);
+    if (!await file.exists()) {
+      await file.create(recursive: true);
     }
     await file.writeAsBytes(image);
   }
 
   Future<Uint8List?> readFromCache() async {
-    var fileName = md5.convert(key.codeUnits).toString();
+    var fileName = md5.convert(_originalKey.codeUnits).toString();
     var file = File(FilePath.join(App.cachePath, 'image_favorites', fileName));
-    if (!file.existsSync()) {
+    if (!await file.exists()) {
       return null;
     }
     return await file.readAsBytes();
@@ -84,10 +93,10 @@ class ImageFavoritesProvider
 
   /// Delete a image favorite cache
   static Future<void> deleteFromCache(ImageFavorite imageFavorite) async {
-    var key = "ImageFavorites ${imageFavorite.imageKey}@${imageFavorite.sourceKey}@${imageFavorite.id}@${imageFavorite.eid}@${imageFavorite.page}";
+    final key = ImageFavoritesProvider(imageFavorite).key;
     var fileName = md5.convert(key.codeUnits).toString();
     var file = File(FilePath.join(App.cachePath, 'image_favorites', fileName));
-    if (file.existsSync()) {
+    if (await file.exists()) {
       await file.delete();
     }
   }
@@ -119,7 +128,7 @@ class ImageFavoritesProvider
     await for (var progress
         in ImageDownloader.loadComicImage(imageKey, sourceKey, cid, eid)) {
       checkStop?.call();
-      if (chunkEvents != null) {
+      if (coverPixels == null && chunkEvents != null) {
         chunkEvents.add(ImageChunkEvent(
           cumulativeBytesLoaded: progress.currentBytes,
           expectedTotalBytes: progress.totalBytes,
@@ -150,9 +159,13 @@ class ImageFavoritesProvider
     return SynchronousFuture(this);
   }
 
+  String get _originalKey =>
+      "ImageFavorites ${imageFavorite.imageKey}@${imageFavorite.sourceKey}@${imageFavorite.id}@${imageFavorite.eid}@${imageFavorite.page}";
+
   @override
   String get key =>
-      "ImageFavorites ${imageFavorite.imageKey}@${imageFavorite.sourceKey}@${imageFavorite.id}@${imageFavorite.eid}@${imageFavorite.page}";
+      "$_originalKey"
+      "${coverPixels == null ? '' : '@cover$coverPixels'}";
 
   @override
   String get diskCacheKey => ImageDownloader.imageCacheKey(

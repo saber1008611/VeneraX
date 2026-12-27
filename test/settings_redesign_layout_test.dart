@@ -285,11 +285,7 @@ void main() {
               home: Material(
                 child: Row(
                   children: [
-                    for (final style in [
-                      GlassStyle.clear,
-                      GlassStyle.mist,
-                      GlassStyle.frost,
-                    ])
+                    for (final style in GlassStyle.values)
                       Expanded(
                         child: Padding(
                           padding: const EdgeInsets.all(8),

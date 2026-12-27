@@ -15,6 +15,7 @@ import 'components/components.dart';
 import 'components/window_frame.dart';
 import 'foundation/app.dart';
 import 'foundation/appdata.dart';
+import 'foundation/image_provider/cover_activity.dart';
 import 'foundation/launcher_icon.dart';
 import 'foundation/ohos_follow_worker.dart';
 import 'foundation/download_keepalive.dart';
@@ -466,7 +467,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                   child: widget);
             }
 
-            widget = OverlayWidget(widget);
+            widget = CoverActivity(child: OverlayWidget(widget));
             if (App.isDesktop) {
               widget = Shortcuts(
                 shortcuts: {

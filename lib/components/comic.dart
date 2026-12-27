@@ -217,13 +217,15 @@ Widget comicCoverImage(ImageProvider? image, {bool shelf = false}) {
     builder: (context, constraints) {
       final dpr = MediaQuery.devicePixelRatioOf(context);
       final size = constraints.biggest;
-      return Image(
-        image: image is GridCover && size.isFinite && !size.isEmpty
-            ? (image as GridCover).forCover(
-                (size.width * dpr).ceil(),
-                (size.height * dpr).ceil(),
-              )
-            : image,
+      final sized = image is GridCover && size.isFinite && !size.isEmpty;
+      final provider = sized
+          ? (image as GridCover).forCover(
+              (size.width * dpr).ceil(),
+              (size.height * dpr).ceil(),
+            )
+          : image;
+      final cover = Image(
+        image: provider,
         fit: BoxFit.cover,
         width: double.infinity,
         height: double.infinity,
@@ -242,8 +244,99 @@ Widget comicCoverImage(ImageProvider? image, {bool shelf = false}) {
         errorBuilder: (_, _, _) =>
             clip(const ComicCoverPlaceholder(error: true)),
       );
+      if (!sized) return cover;
+      return _PendingCover(image: cover, shelf: shelf);
     },
   );
+}
+
+/// ImageCache retains a listener once a load starts, even if a grid cell
+/// has already left the viewport. Queue *before* resolution during motion
+/// and drop unmounted cells instead of starting stale disk/network work.
+class _PendingCover extends StatefulWidget {
+  const _PendingCover({required this.image, required this.shelf});
+
+  final Image image;
+  final bool shelf;
+
+  @override
+  State<_PendingCover> createState() => _PendingCoverState();
+}
+
+class _PendingCoverState extends State<_PendingCover> {
+  static final _waiting = <_PendingCoverState>{};
+  static int? _callback;
+  bool _ready = false;
+
+  static void _schedule() {
+    if (_waiting.isNotEmpty) {
+      _callback ??= SchedulerBinding.instance.scheduleFrameCallback(_drain);
+    }
+  }
+
+  static void _drain(Duration _) {
+    _callback = null;
+    final moving = CoverActivity.moving;
+    final cache = PaintingBinding.instance.imageCache;
+    var slots = moving ? 1 : 4;
+    while (slots > 0 && _waiting.isNotEmpty) {
+      final cell = _waiting.first;
+      if (moving && !cache.containsKey(cell.widget.image.image)) {
+        if (cache.pendingImageCount >= 8 ||
+            Scrollable.recommendDeferredLoadingForContext(cell.context)) {
+          break;
+        }
+      }
+      _waiting.remove(cell);
+      cell.setState(() => cell._ready = true);
+      slots--;
+    }
+    _schedule();
+  }
+
+  void _resolve() {
+    _waiting.remove(this);
+    // All GridCover implementations use the sized provider as the key.
+    _ready = !CoverActivity.moving ||
+        PaintingBinding.instance.imageCache.containsKey(widget.image.image);
+    if (!_ready) {
+      _waiting.add(this);
+      _schedule();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(_PendingCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.image.image != widget.image.image) _resolve();
+  }
+
+  @override
+  void dispose() {
+    _waiting.remove(this);
+    if (_waiting.isEmpty && _callback != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(_callback!);
+      _callback = null;
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_ready) return widget.image;
+    return widget.shelf
+        ? const ClipRRect(
+            borderRadius: BorderRadius.all(Radius.circular(8)),
+            child: ComicCoverPlaceholder(),
+          )
+        : const ComicCoverPlaceholder();
+  }
 }
 
 class ComicCoverPlaceholder extends StatelessWidget {
@@ -600,18 +693,13 @@ class ComicTile extends StatelessWidget {
         ? HistoryManager().find(comic.id, comicType)
         : null;
     final tileHistory = showHistoryOnTile ? history : null;
-    // A tile without history never displays the episode badge. Avoid
-    // looking up its chapter list while a row is entering the viewport.
-    final chapterProgress = history == null
-        ? const ComicChapterProgressInfo()
-        : const ComicStateRepository().chapterProgressFor(comic, history);
     if (tileHistory?.page == 0) {
       tileHistory!.page = 1;
     }
 
     // Only the grid (brief) card exists: the wide horizontal row layout and its
     // setting were removed.
-    Widget child = _buildBriefMode(context, tileHistory, chapterProgress);
+    Widget child = _buildBriefMode(context, tileHistory);
 
     if (!isFavorite && !isReadLater && tileHistory == null) {
       return child;
@@ -819,15 +907,10 @@ class ComicTile extends StatelessWidget {
   Widget _buildBriefMode(
     BuildContext context,
     History? history,
-    ComicChapterProgressInfo chapterProgress,
   ) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final shelf =
-            comic is History ||
-            comic is LocalComic ||
-            WebDavLibrarySource.isCloudLibrarySourceKey(comic.sourceKey);
-        Widget image = shelf && !_isCollection
+        Widget image = !_isCollection
             ? comicCoverImage(findImageProvider(comic), shelf: true)
             : ClipRRect(
                 borderRadius: BorderRadius.circular(8),
@@ -840,30 +923,44 @@ class ComicTile extends StatelessWidget {
 
         final overlayTitle = titleOnCover && useWorkspaceFrame(context) && constraints.maxWidth >= 85;
         if (overlayTitle) {
-          image = DecoratedBox(
-            decoration: const BoxDecoration(
-              color: Color(0xff787883),
-              borderRadius: BorderRadius.all(Radius.circular(8)),
-              boxShadow: [BoxShadow(color: Color(0x35000000), blurRadius: 7, offset: Offset(0, 4))],
-            ),
-            child: Stack(fit: StackFit.expand, children: [
+          // Avoid a blurred shadow and full-tile gradient behind every
+          // cover. Only the title area needs a contrast layer.
+          final titleStyle = TextStyle(
+            fontSize: constraints.maxWidth < 125 ? 12 : 14,
+            color: Colors.white,
+            height: 1.22,
+            fontWeight: FontWeight.w600,
+          );
+          image = Stack(
+            fit: StackFit.expand,
+            children: [
               image,
-              const DecoratedBox(decoration: BoxDecoration(
-                borderRadius: BorderRadius.all(Radius.circular(8)),
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter, end: Alignment.bottomCenter,
-                  stops: [.52, .8, 1],
-                  colors: [Color(0x00000000), Color(0x57000000), Color(0xD9000000)],
-                ),
-              )),
               Positioned(
-                left: 8, right: 8, bottom: history == null ? 9 : 25,
-                child: Text(comic.title.replaceAll('\n', ' '), maxLines: 2, overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: constraints.maxWidth < 125 ? 12 : 14,
-                    color: Colors.white, height: 1.22, fontWeight: FontWeight.w600,
-                    shadows: const [Shadow(color: Colors.black54, blurRadius: 3)])),
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: DecoratedBox(
+                  decoration: const BoxDecoration(
+                    borderRadius: BorderRadius.vertical(bottom: Radius.circular(8)),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: [0, .45, 1],
+                      colors: [Color(0x00000000), Color(0x87000000), Color(0xD9000000)],
+                    ),
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(8, 24, 8, history == null ? 9 : 25),
+                    child: Text(
+                      comic.title.replaceAll('\n', ' '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: titleStyle,
+                    ),
+                  ),
+                ),
               ),
-            ]),
+            ],
           );
         }
 
@@ -975,16 +1072,16 @@ class ComicTile extends StatelessWidget {
                         );
                       })(),
                     ),
-                    Positioned(
-                      left: 2,
-                      bottom: 2,
-                      child: _buildEpisodeBadge(
-                        context,
-                        chapterProgress,
-                        constraints.maxWidth * 0.72,
-                        history,
+                    if (history != null)
+                      Positioned(
+                        left: 2,
+                        bottom: 2,
+                        child: _ChapterBadge(
+                          tile: this,
+                          history: history,
+                          maxWidth: constraints.maxWidth * .72,
+                        ),
                       ),
-                    ),
                     if (coverOverlay != null)
                       Positioned.fill(child: IgnorePointer(child: coverOverlay)),
                   ],
@@ -1028,6 +1125,37 @@ class ComicTile extends StatelessWidget {
             .findAncestorStateOfType<_SliverGridComicsState>()
             ?.update();
       },
+    );
+  }
+}
+
+// Query chapter metadata only for tiles which survive the scroll. Defer
+// the badge alone so neither the cover nor the title has to be rebuilt.
+class _ChapterBadge extends StatelessWidget {
+  const _ChapterBadge({
+    required this.tile,
+    required this.history,
+    required this.maxWidth,
+  });
+
+  final ComicTile tile;
+  final History history;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget badge() => tile._buildEpisodeBadge(
+      context,
+      const ComicStateRepository().chapterProgressFor(tile.comic, history),
+      maxWidth,
+      history,
+    );
+    if (!CoverActivity.moving) return badge();
+    return FutureBuilder<void>(
+      future: CoverActivity.idle,
+      builder: (_, snapshot) => snapshot.connectionState == ConnectionState.done
+          ? badge()
+          : const SizedBox.shrink(),
     );
   }
 }

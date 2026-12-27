@@ -448,8 +448,8 @@ void main() {
           final image = tester.widget<Image>(
             find.descendant(of: option(id), matching: find.byType(Image)),
           );
-          final provider =
-              (image.image as ResizeImage).imageProvider as CachedImageProvider;
+          final provider = image.image as CachedImageProvider;
+          expect(provider.coverPixels, isNotNull);
           expect(provider.sourceKey, 'comic_collection_$id');
           expect(provider.cid, id);
           if (id != 'broken') expect(provider.url, coverPath);

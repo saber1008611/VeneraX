@@ -12,6 +12,8 @@ import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/home_layout.dart';
+import 'package:venera/foundation/comic_type.dart';
+import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/read_later.dart';
@@ -101,12 +103,6 @@ class _HomeSectionSurface extends StatelessWidget {
       horizontal: fullWidth ? 0 : 8,
       vertical: 6,
     );
-    if (GlassStyle.of(context) == GlassStyle.full) {
-      return Padding(
-        padding: padding,
-        child: GlassSurface(radius: radius, blur: false, child: child),
-      );
-    }
     return Padding(
       padding: padding,
       // A shaped Material creates a physical layer the size of the shelf.
@@ -944,70 +940,80 @@ class _TranslatedComics extends StatefulWidget {
 }
 
 class _TranslatedComicsState extends State<_TranslatedComics> {
-  List<StoredTranslationComic> items = const [];
-  var count = 0;
+  List<Comic> items = const [];
+  int count = 0;
+  final manager = PreTranslationTaskManager.instance;
+  List<String> _taskIds = const [];
+
+  void _onTasksChanged() {
+    final ids = manager.currentTasks.map((task) => task.id).toList();
+    if (ids.length == _taskIds.length &&
+        ids.indexed.every((entry) => entry.$2 == _taskIds[entry.$1])) {
+      return;
+    }
+    _taskIds = ids;
+    _reload();
+  }
 
   void _reload() {
-    if (!TranslationStore().isInitialized) return;
-    var all = ImageTranslationService.translatedComics;
-    var translatedKeys = {
-      for (var item in all) '${item.sourceKey}\u0000${item.comicId}',
-    };
-    var enabledOnly = ImageTranslationService.enabledComicKeys.where((key) {
-      var separator = key.lastIndexOf('@');
-      if (separator <= 0 || separator == key.length - 1) return false;
-      var comicId = key.substring(0, separator);
-      var sourceKey = key.substring(separator + 1);
-      return !translatedKeys.contains('$sourceKey\u0000$comicId');
-    }).length;
-    if (mounted) {
-      setState(() {
-        items = all.take(20).toList();
-        count = all.length + enabledOnly;
-      });
+    if (!mounted) return;
+    setState(_readItems);
+  }
+
+  void _readItems() {
+    final seen = <(String, String)>{};
+    final visible = <Comic>[];
+    void add(String source, String id, String title, String cover) {
+      if (!seen.add((source, id)) || visible.length >= 20) return;
+      if (title.isEmpty || cover.isEmpty) {
+        final type = ComicType.fromKey(source);
+        final local = LocalManager().isInitialized
+            ? LocalManager().find(id, type)
+            : null;
+        final history = HistoryManager().isInitialized
+            ? HistoryManager().find(id, type)
+            : null;
+        if (title.isEmpty) title = local?.title ?? history?.title ?? id;
+        if (cover.isEmpty) cover = local?.cover ?? history?.cover ?? '';
+      }
+      visible.add(
+        Comic(title, cover, id, null, const [], '', source, null, null),
+      );
     }
+
+    for (final task in manager.currentTasks) {
+      add(task.sourceKey, task.cid, task.title, task.cover);
+    }
+    for (final item in ImageTranslationService.translatedComics) {
+      add(item.sourceKey, item.comicId, item.title, item.cover);
+    }
+    for (final key in ImageTranslationService.enabledComicKeys) {
+      final sep = key.lastIndexOf('@');
+      if (sep > 0 && sep < key.length - 1) {
+        add(key.substring(sep + 1), key.substring(0, sep), '', '');
+      }
+    }
+    items = visible;
+    count = seen.length;
   }
 
   @override
   void initState() {
-    var all = ImageTranslationService.translatedComics;
-    items = all.take(20).toList();
-    var translatedKeys = {
-      for (var item in all) '${item.sourceKey}\u0000${item.comicId}',
-    };
-    var enabledOnly = ImageTranslationService.enabledComicKeys.where((key) {
-      var separator = key.lastIndexOf('@');
-      if (separator <= 0 || separator == key.length - 1) return false;
-      var comicId = key.substring(0, separator);
-      var sourceKey = key.substring(separator + 1);
-      return !translatedKeys.contains('$sourceKey\u0000$comicId');
-    }).length;
-    count = all.length + enabledOnly;
+    super.initState();
+    _taskIds = manager.currentTasks.map((task) => task.id).toList();
+    _readItems();
+    manager.addListener(_onTasksChanged);
     TranslationStore().addListener(_reload);
     ImageTranslationService.instance.addListener(_reload);
     unawaited(hydrateTranslatedComicMetadata());
-    super.initState();
   }
 
   @override
   void dispose() {
+    manager.removeListener(_onTasksChanged);
     TranslationStore().removeListener(_reload);
     ImageTranslationService.instance.removeListener(_reload);
     super.dispose();
-  }
-
-  Comic _asComic(StoredTranslationComic item) {
-    return Comic(
-      item.title.isEmpty ? item.comicId : item.title,
-      item.cover,
-      item.comicId,
-      null,
-      const [],
-      '',
-      item.sourceKey,
-      null,
-      null,
-    );
   }
 
   @override
@@ -1038,6 +1044,7 @@ class _TranslatedComicsState extends State<_TranslatedComics> {
                   ],
                 ),
               ).paddingHorizontal(16),
+              const LibraryTranslationProgress(limit: 2),
               if (items.isNotEmpty)
                 SizedBox(
                   height: tileSize.height + 4,
@@ -1047,21 +1054,20 @@ class _TranslatedComicsState extends State<_TranslatedComics> {
                     itemBuilder: (context, index) {
                       var item = items[index];
                       return SimpleComicTile(
-                        comic: _asComic(item),
+                        comic: item,
                         heroID: Object.hash(
+                          'translation',
                           item.sourceKey,
-                          item.comicId,
-                          item.sourceLang,
-                          item.targetLang,
+                          item.id,
                         ),
                         width: tileSize.width,
                         height: tileSize.height,
-                        onTap: () => openTranslationReader(context, _asComic(item)),
-                        onMenu: (position) => showMenuX(context,position,[
-                          retranslateMenuEntry(context, _asComic(item)),
-                          MenuEntry(icon:Icons.info_outline_rounded,text:'Open comic details'.tl,
-                            onClick:()=>context.to(()=>ComicPage(id:item.comicId,sourceKey:item.sourceKey,title:item.title,cover:item.cover))),
-                        ]),
+                        onTap: () => openTranslationReader(context, item),
+                        onMenu: (position) => showMenuX(
+                          context,
+                          position,
+                          translationLibraryMenu(context, item),
+                        ),
                       ).paddingHorizontal(8).paddingVertical(2);
                     },
                   ),

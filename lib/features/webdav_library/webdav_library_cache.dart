@@ -236,15 +236,26 @@ class WebDavLibraryCache {
     required int page,
     required int pageSize,
     Iterable<String>? roots,
+    bool includeSnapshot = true,
   }) {
     final offset = (page - 1) * pageSize;
     final rootList = roots?.toList(growable: false);
     if (rootList != null && rootList.isEmpty) return const [];
     final hasRoots = rootList != null || _hasRootMembership(configKey);
+    // A single root has one membership per comic by primary key. Overlapping
+    // roots still need deduplication before applying the page boundaries.
+    final distinct = hasRoots && rootList?.length != 1;
+    // Grid rows only need metadata. Keep the ready-snapshot predicate but
+    // avoid copying and parsing every archive index and page list on scroll.
+    final columns = includeSnapshot
+        ? 'c.*'
+        : 'c.id, c.sort_index, c.title, c.author, c.tags, c.cover, '
+              'NULL AS snapshot_json, c.remote_etag, c.remote_modified_at, '
+              'c.updated_at';
     return _database
         .select(
           '''
-          SELECT ${hasRoots ? 'DISTINCT c.*' : '*'}
+          SELECT ${distinct ? 'DISTINCT ' : ''}$columns
           FROM webdav_library_comics c
           ${hasRoots ? 'INNER JOIN webdav_library_root_membership m ON m.config_key = c.config_key AND m.comic_id = c.id' : ''}
           WHERE c.config_key = ?

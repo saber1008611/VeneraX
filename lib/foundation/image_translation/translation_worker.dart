@@ -351,6 +351,7 @@ class TranslationWorker {
     RgbaImage image, {
     required String sourceLang,
     required WorkerModelPaths paths,
+    bool Function()? shouldCancel,
   }) {
     var poolSize = _poolSize(sourceLang, paths);
     _trimIdleWorkers(poolSize);
@@ -364,6 +365,7 @@ class TranslationWorker {
           sourceLang: sourceLang,
           paths: paths,
           intraThreads: intraThreads,
+          shouldCancel: shouldCancel,
         )
         .whenComplete(() => _isWarm = true);
   }
@@ -423,7 +425,12 @@ class _IsolateWorker {
   final _pending = <int, Completer<Object?>>{};
   int _nextId = 0;
 
-  int get pendingCount => _pending.length;
+  // The isolate handles one synchronous ONNX call at a time. Keep the wait
+  // here so canceled requests never enter its mailbox or copy their pixels.
+  Future<void> _tail = Future.value();
+  int _scheduled = 0;
+  bool _disposed = false;
+  int get pendingCount => _scheduled;
 
   Future<void> _ensureStarted() async {
     if (_sendPort != null) return;
@@ -475,18 +482,29 @@ class _IsolateWorker {
     required String sourceLang,
     required WorkerModelPaths paths,
     required int intraThreads,
+    bool Function()? shouldCancel,
   }) {
-    return _request<List<OcrBlock>>(
-      (id) => _OcrPageRequest(
-        id,
-        TransferableTypedData.fromList([image.pixels]),
-        image.width,
-        image.height,
-        sourceLang,
-        paths,
-        intraThreads,
-      ),
-    );
+    _scheduled++;
+    final job = _tail.then((_) {
+      if (_disposed || shouldCancel?.call() == true) {
+        throw const PipelineCanceled();
+      }
+      return _request<List<OcrBlock>>(
+        (id) => _OcrPageRequest(
+          id,
+          TransferableTypedData.fromList([image.pixels]),
+          image.width,
+          image.height,
+          sourceLang,
+          paths,
+          intraThreads,
+        ),
+      );
+    });
+    _tail = job.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+      _scheduled--;
+    });
+    return job;
   }
 
   void release() {
@@ -494,6 +512,7 @@ class _IsolateWorker {
   }
 
   void dispose() {
+    _disposed = true;
     _isolate?.kill(priority: Isolate.immediate);
     _isolate = null;
     _sendPort = null;

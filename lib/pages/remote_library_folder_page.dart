@@ -75,6 +75,7 @@ class _RemoteLibraryFolderPageState extends State<RemoteLibraryFolderPage> {
     refreshRate: () => _view.display.refreshRate,
     enabled: () => true,
     redistribute: () => true,
+    brakeOnHold: true,
   );
 
   @override

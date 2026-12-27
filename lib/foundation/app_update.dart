@@ -1,5 +1,31 @@
 import 'package:venera/foundation/guide_document.dart';
 
+/// Android builds ship arm64 only. Prefer a matching release APK regardless
+/// of asset order. Older releases also used universal or unqualified names.
+String? selectAndroidUpdateApk(Iterable<String> names) {
+  String? universal;
+  String? generic;
+  for (final name in names) {
+    final lower = name.toLowerCase();
+    if (!lower.endsWith('.apk') ||
+        lower.contains('debug') ||
+        lower.contains('profile') ||
+        lower.contains('unsigned')) {
+      continue;
+    }
+    if (lower.contains('arm64') || lower.contains('aarch64')) return name;
+    if (lower.contains('universal')) {
+      universal ??= name;
+    } else if (!lower.contains('x86') &&
+        !lower.contains('armeabi') &&
+        !lower.contains('armv7') &&
+        !lower.contains('arm32')) {
+      generic ??= name;
+    }
+  }
+  return universal ?? generic;
+}
+
 /// Keeps release-note sections and their order using the existing Markdown parser.
 List<GuideBlock> parseAppChangelog(String markdown) {
   final blocks = parseGuideMarkdown(markdown);

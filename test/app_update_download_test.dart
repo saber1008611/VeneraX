@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:venera/foundation/app_update.dart';
 import 'package:venera/network/app_update_download.dart';
 
 class _ResponseAdapter implements HttpClientAdapter {
@@ -21,6 +22,38 @@ class _ResponseAdapter implements HttpClientAdapter {
 }
 
 void main() {
+  test(
+    'Android prefers the signed arm64 release in a mixed GitHub release',
+    () {
+      const apk = 'VeneraX-4.40.44+80057-arm64.apk';
+      expect(
+        selectAndroidUpdateApk([
+          'VeneraX-4.40.44+80057-win64.zip',
+          'VeneraX-universal.apk',
+          'VeneraX-arm64-v8a-debug.apk',
+          'VeneraX-armeabi-v7a.apk',
+          apk,
+        ]),
+        apk,
+      );
+      expect(selectAndroidUpdateApk(['app-release.apk']), 'app-release.apk');
+      expect(
+        selectAndroidUpdateApk(['app.apk', 'universal.apk']),
+        'universal.apk',
+      );
+      expect(
+        selectAndroidUpdateApk([
+          'app-x86_64.apk',
+          'app-armeabi-v7a.apk',
+          'app-arm64-unsigned.apk',
+          'app-arm64-profile.apk',
+          'win64.zip',
+        ]),
+        isNull,
+      );
+    },
+  );
+
   late Directory directory;
   late File file;
   setUp(() async {

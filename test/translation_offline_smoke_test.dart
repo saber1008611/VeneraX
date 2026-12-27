@@ -7,6 +7,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_engine.dart';
+import 'package:venera/foundation/image_translation/translation_types.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_worker.dart';
 import 'package:venera/foundation/image_translation/translation_pipeline.dart';
@@ -69,6 +70,22 @@ void main() {
           img.dispose();
           line.dispose();
         }
+        // Cancel the reader during native decoding. The download already
+        // waiting behind it must still use the same model successfully.
+        var closed = false;
+        final reader = TranslationEngine.translate(
+          ['こんにちは。', '今日はいい天気です。', '学校に行ってきます。', '帰りましょう。'],
+          TranslationConfig.global,
+          sourceLang: 'ja',
+          shouldCancel: () => closed,
+          progress: (done, total) {
+            if (done > 0 && !closed) {
+              closed = true;
+              TranslationEngine.cancelStoppedGeneration();
+            }
+          },
+        );
+        final canceled = expectLater(reader, throwsA(isA<PipelineCanceled>()));
         final steps = <int>[];
         final batch = await TranslationEngine.translate(
           ['こんにちは。', '明日も学校に行くの？', 'ちょっと待って！'],
@@ -76,6 +93,8 @@ void main() {
           sourceLang: 'ja',
           progress: (done, total) => steps.add(done),
         );
+        await canceled;
+        expect(closed, isTrue);
         expect(batch.texts, hasLength(3));
         expect(steps.last, 3);
         debugPrint('Translated ${batch.texts} progress $steps');

@@ -498,9 +498,17 @@ class CacheManager {
   /// translated pages of one comic) without touching unrelated entries.
   Future<int> deleteByPrefix(String prefix) async {
     await ready;
+    // A page that just finished rendering may still be writing when the
+    // user removes its book. Wait only for writes belonging to this scope.
+    await Future.wait([
+      for (final entry in _writes.entries)
+        if (entry.key.startsWith(prefix)) entry.value,
+    ]);
+    // SQLite LIKE is case insensitive for ASCII. Source IDs can differ by
+    // case, and literal '%' and '_' are valid parts of chapter identifiers.
     final rows = await _db.select(
-      "SELECT key, dir, name FROM cache WHERE key LIKE ? ESCAPE '\\'",
-      ['${_escapeLike(prefix)}%'],
+      'SELECT key, dir, name FROM cache WHERE instr(key, ?) = 1',
+      [prefix],
     );
     for (final row in rows) {
       final dir = row['dir'] as String;
@@ -516,19 +524,9 @@ class CacheManager {
       }
     }
     if (rows.isNotEmpty) {
-      await _db.execute("DELETE FROM cache WHERE key LIKE ? ESCAPE '\\'", [
-        '${_escapeLike(prefix)}%',
-      ]);
+      await _db.execute('DELETE FROM cache WHERE instr(key, ?) = 1', [prefix]);
     }
     return rows.length;
-  }
-
-  /// Escapes LIKE wildcards so a prefix containing '%' or '_' matches literally.
-  static String _escapeLike(String value) {
-    return value
-        .replaceAll('\\', '\\\\')
-        .replaceAll('%', '\\%')
-        .replaceAll('_', '\\_');
   }
 
   /// Delete ordinary page and translation cache only.

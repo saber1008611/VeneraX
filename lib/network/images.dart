@@ -150,6 +150,7 @@ abstract class ImageDownloader {
     String? sourceKey, [
     String? cid,
     bool cacheOriginal = true,
+    bool reportProgress = true,
   ]) async* {
     // 没有封面时上游会传空字符串。若照原样交给源去拼地址，会拼出服务器根目录
     // （例如 WebDAV 的 `/dav/`）并拿到 405，日志里全是噪音，因此直接跳过。
@@ -216,6 +217,15 @@ abstract class ImageDownloader {
         configs['headers']['User-Agent'] == null) {
       configs['headers']['user-agent'] = webUA;
     }
+    // Covers use the same per-source opt-in as comic pages. Consume the
+    // internal marker before it reaches the wire, and keep sources which do
+    // not opt in on their existing transport.
+    final thumbnailHeaders = Map<String, dynamic>.from(
+      configs['headers'] as Map,
+    );
+    final thumbnailUseDartIo =
+        thumbnailHeaders.remove('http_client') == 'dart:io';
+    configs['headers'] = thumbnailHeaders;
     final loadBytes = configs['loadBytes'] as ComicImageBytesLoader?;
 
     if (loadBytes == null &&
@@ -223,7 +233,13 @@ abstract class ImageDownloader {
         sourceKey != null) {
       if (comicSource != null) {
         var comicInfo = await comicSource.loadComicInfo!(cid!);
-        yield* loadThumbnail(comicInfo.data.cover, sourceKey);
+        yield* loadThumbnail(
+          comicInfo.data.cover,
+          sourceKey,
+          null,
+          cacheOriginal,
+          reportProgress,
+        );
         return;
       }
     }
@@ -236,18 +252,24 @@ abstract class ImageDownloader {
       return;
     }
 
-    var buffer = <int>[];
+    List<int> buffer;
     if (loadBytes != null) {
       buffer = await priority.run(() => loadBytes(CancelToken()));
     } else {
       var dio = AppDio(
         BaseOptions(
-          headers: Map<String, dynamic>.from(configs['headers']),
+          headers: thumbnailHeaders,
           method: configs['method'] ?? 'GET',
           responseType: ResponseType.stream,
           extra: const {'allowImageHttp3Fallback': true},
         ),
       );
+      if (thumbnailUseDartIo) {
+        // A cover grid can request dozens of thumbnails at once. Reuse one
+        // pool instead of building a separate transport for every cover.
+        final proxy = await getProxy();
+        dio.httpClientAdapter = sharedIOImageAdapter(proxy: proxy);
+      }
 
       String requestUrl = normalizedUrl;
       var req = await requestImageWithHeaderTimeout(
@@ -260,22 +282,26 @@ abstract class ImageDownloader {
       if (expectedBytes == -1) {
         expectedBytes = null;
       }
-      await for (var data in stream.timeout(_imageStreamIdleTimeout)) {
-        buffer.addAll(data);
-        if (expectedBytes != null) {
+      // Keep typed network chunks until the one contiguous buffer needed
+      // by the decoder. A grid consumes only the final image.
+      final chunks = BytesBuilder(copy: false);
+      await for (final data in stream.timeout(_imageStreamIdleTimeout)) {
+        chunks.add(data);
+        if (reportProgress && expectedBytes != null) {
           yield ImageDownloadProgress(
-            currentBytes: buffer.length,
+            currentBytes: chunks.length,
             totalBytes: expectedBytes,
           );
         }
       }
+      buffer = chunks.takeBytes();
     }
 
     // Matches the comic-image path below: an async hook must be awaited, and an
     // unchecked return would cache a Future/JS object as if it were image bytes.
     if (configs['onResponse'] is JSInvokable) {
       dynamic result = (configs['onResponse'] as JSInvokable)([
-        Uint8List.fromList(buffer),
+        buffer is Uint8List ? buffer : Uint8List.fromList(buffer),
       ]);
       if (result is Future) {
         result = await result;

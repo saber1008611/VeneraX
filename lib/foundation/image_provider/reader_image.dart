@@ -53,6 +53,7 @@ class ReaderImageProvider
     this.storedOnly = false,
     this.letteringVariant,
     this.translationAttempt = 0,
+    this.translationSession,
     this.comicTitle = '',
     this.comicCover = '',
     this.chapterTitle = '',
@@ -95,6 +96,7 @@ class ReaderImageProvider
   final bool storedOnly;
   final String? letteringVariant;
   final int translationAttempt;
+  final ReaderTranslationSession? translationSession;
 
   String get enhancementKey => letteringVariant == null
       ? diskCacheKey
@@ -304,7 +306,7 @@ class ReaderImageProvider
     if (imageBytes == null) {
       throw "Error: Empty response body.";
     }
-    if (translationKey != null) {
+    if (translationKey != null && translationSession?.closed != true) {
       var config = translationConfig ?? TranslationConfig.of(cid, sourceKey);
       var chapter = ImageTranslationService.chapterIdentity(
         cid: cid,
@@ -347,6 +349,7 @@ class ReaderImageProvider
               ImageTranslationService.evictImage(this);
             },
             chapter: chapter,
+            session: translationSession,
             legacyCacheKey: legacyTranslationKey,
           );
         },
@@ -431,6 +434,7 @@ class ReaderImageProvider
       "${enableResize ? '@w$decodeMaxWidth' : ''}"
       "${previewMaxPixels == 0 ? '' : '@px$previewMaxPixels'}"
       "${translationKey == null ? '' : '@tr:$translationKey:$storedOnly:$translated:$letteringVariant:$translationAttempt'}"
+      "${translationKey != null && !storedOnly && !translated && translationSession != null ? '@translationSession:${translationSession!.id}' : ''}"
       "${enhanceStamp == 0 ? '' : '@en:$enhanceStamp'}"
       "${enhancementVariant.isEmpty ? '' : '@ac:$enhancementVariant'}"
       // An unenhanced cache hit bypasses load(), including queue submission.

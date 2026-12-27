@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:llamadart/llamadart.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'dialogue_terms.dart';
+import 'translation_types.dart';
 import 'package:venera/foundation/image_translation/llm_translator.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_models.dart';
@@ -25,8 +26,10 @@ abstract final class TranslationEngine {
     TranslationConfig config, {
     required String sourceLang,
     Map<String, String> glossary = const {},
+    bool Function()? shouldCancel,
     void Function(int, int)? progress,
   }) async {
+    if (shouldCancel?.call() == true) throw const PipelineCanceled();
     if (texts.isEmpty) return const LlmTranslationResult([], {});
     if (!config.isCurrentEngine) {
       throw StateError('Translation engine changed');
@@ -50,9 +53,12 @@ abstract final class TranslationEngine {
       config.targetLang,
       glossary,
       progress,
+      shouldCancel: shouldCancel,
     );
     return LlmTranslationResult(translated, const {});
   }
+
+  static void cancelStoppedGeneration() => _local.cancelStoppedGeneration();
 
   static final _local = HyTranslator();
   static Future<void> release() => _local.release();
@@ -68,15 +74,24 @@ class HyTranslator {
   Future<void> _tail = Future.value();
   int _pending = 0;
 
+  // Only the job holding the model can cancel native generation. Other
+  // queued jobs check their own token when they reach the head of the queue.
+  bool Function()? _activeCancellation;
+  void cancelStoppedGeneration() {
+    if (_activeCancellation?.call() == true) _engine?.cancelGeneration();
+  }
+
   Future<List<String>> translate(
     List<String> lines,
     String target,
     Map<String, String> glossary,
-    void Function(int, int)? progress,
-  ) {
+    void Function(int, int)? progress, {
+    bool Function()? shouldCancel,
+  }) {
     _timer?.cancel();
     _pending++;
     final job = _tail.then((_) async {
+      if (shouldCancel?.call() == true) throw const PipelineCanceled();
       final engine = _engine ??= await LlamaEngine.load(
         LlamaModel(
           ModelSource.path(path ?? TranslationModels.hy.filePath('hy.gguf')),
@@ -88,26 +103,35 @@ class HyTranslator {
           numberOfThreadsBatch: 4,
         ),
       );
-      final result = <String>[];
-      for (final group in groups(lines)) {
-        result.addAll(
-          await _translateGroup(
-            engine,
-            group,
-            target,
-            glossary,
-            (done) => progress?.call(result.length + done, lines.length),
-          ),
-        );
-        progress?.call(result.length, lines.length);
+      _activeCancellation = shouldCancel;
+      try {
+        final result = <String>[];
+        for (final group in groups(lines)) {
+          result.addAll(
+            await _translateGroup(
+              engine,
+              group,
+              target,
+              glossary,
+              (done) => progress?.call(result.length + done, lines.length),
+              shouldCancel,
+            ),
+          );
+          progress?.call(result.length, lines.length);
+        }
+        return result;
+      } catch (_) {
+        if (shouldCancel?.call() == true) throw const PipelineCanceled();
+        rethrow;
+      } finally {
+        _activeCancellation = null;
       }
-      return result;
     });
     _tail = job
         .then<void>(
           (_) {},
           onError: (Object e) async {
-            await _dispose();
+            if (e is! PipelineCanceled) await _dispose();
           },
         )
         .whenComplete(() {
@@ -153,7 +177,9 @@ class HyTranslator {
     String target,
     Map<String, String> glossary, [
     void Function(int)? onLine,
+    bool Function()? shouldCancel,
   ]) async {
+    if (shouldCancel?.call() == true) throw const PipelineCanceled();
     final text = lines.join('\n').replaceAll('’', "'");
     final terms = DialogueTerms.select(
       text,
@@ -185,6 +211,7 @@ class HyTranslator {
     final reply = StringBuffer();
     var completed = 0;
     await for (final delta in deltas) {
+      if (shouldCancel?.call() == true) throw const PipelineCanceled();
       reply.write(delta);
       if (onLine != null && delta.contains('\n')) {
         final parts = reply.toString().split('\n')..removeLast();
@@ -195,14 +222,29 @@ class HyTranslator {
         if (done > completed) onLine(completed = done);
       }
     }
+    if (shouldCancel?.call() == true) throw const PipelineCanceled();
     final parsed = aligned(reply.toString(), lines.length);
     if (parsed != null) return parsed;
     // Avoid shifting every speech bubble when the model merges two lines.
     if (lines.length == 1) throw const FormatException('Empty translation');
     final mid = lines.length ~/ 2;
     return [
-      ...await _translateGroup(engine, lines.sublist(0, mid), target, glossary),
-      ...await _translateGroup(engine, lines.sublist(mid), target, glossary),
+      ...await _translateGroup(
+        engine,
+        lines.sublist(0, mid),
+        target,
+        glossary,
+        null,
+        shouldCancel,
+      ),
+      ...await _translateGroup(
+        engine,
+        lines.sublist(mid),
+        target,
+        glossary,
+        null,
+        shouldCancel,
+      ),
     ];
   }
 

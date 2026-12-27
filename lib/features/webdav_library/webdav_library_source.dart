@@ -982,15 +982,14 @@ class WebDavLibrarySource {
       _state.metadataPendingVersion;
   static final _cache = WebDavLibraryCache.instance;
   static final _dirListings = <String, _WebDavDirListing>{};
-  // Retain only the most recently paged folder. Background refresh replaces
-  // the listing object, so its previous order cannot leak into fresh results.
-  static ({String source, _WebDavDirListing listing, List<Comic> comics})?
-      _sortedFolder;
+  // Browsing another folder or preparing its covers should not force a
+  // full re-sort on the next page. A refresh replaces the listing object.
+  static final _sortedFolders = <(String, _WebDavDirListing), List<Comic>>{};
   static final _dirListingInFlight =
       <String, Future<List<WebDavLibraryEntry>>>{};
   static final _dirReadLimiter = _AsyncLimiter(4);
-  static final _coverCache = <String, _WebDavResolvedCover>{};
-  static final _coverInFlight = <String, Future<String?>>{};
+  static final _coverCache = <(String, String), _WebDavResolvedCover>{};
+  static final _coverInFlight = <(String, String), Future<String?>>{};
   static final _coverLimiter = _AsyncLimiter(2);
   @visibleForTesting
   static bool coverPrefetchEnabled = true;
@@ -1115,7 +1114,7 @@ class WebDavLibrarySource {
     _snapshotInFlight.clear();
     _state.snapshotContexts.clear();
     _state.workVolumeLoads.clear();
-    _sortedFolder = null;
+    _sortedFolders.clear();
     _dirListings.clear();
     _coverCache.clear();
   }
@@ -1370,6 +1369,7 @@ class WebDavLibrarySource {
             page: page,
             pageSize: pageSize,
             roots: effectiveRoots,
+            includeSnapshot: false,
           )
           .map(
             (comic) => Comic(
@@ -1417,11 +1417,11 @@ class WebDavLibrarySource {
           final listing = _dirListings[_dirListingKey(config, root)];
           if (listing != null && identical(listing.entries, entries)) {
             singleListing = listing;
-            final previous = _sortedFolder;
-            if (previous != null &&
-                previous.source == _activeSourceKey &&
-                identical(previous.listing, listing)) {
-              return _livePage(config, previous.comics, page, (_) => root);
+            final key = (_activeSourceKey, listing);
+            final previous = _sortedFolders.remove(key);
+            if (previous != null) {
+              _sortedFolders[key] = previous;
+              return _livePage(config, previous, page, (_) => root);
             }
           }
         }
@@ -1466,11 +1466,10 @@ class WebDavLibrarySource {
         return byTitle != 0 ? byTitle : compareComicFileNames(a.id, b.id);
       });
     if (singleListing != null) {
-      _sortedFolder = (
-        source: _activeSourceKey,
-        listing: singleListing,
-        comics: comics,
-      );
+      _sortedFolders[(_activeSourceKey, singleListing)] = comics;
+      if (_sortedFolders.length > 3) {
+        _sortedFolders.remove(_sortedFolders.keys.first);
+      }
     }
     return _livePage(config, comics, page, (id) => rootById[id]!);
   }
@@ -1498,8 +1497,12 @@ class WebDavLibrarySource {
   static Iterable<WebDavLibraryEntry> _liveListingEntries(
     List<WebDavLibraryEntry> entries,
   ) sync* {
-    yield* _sortedDirectories(entries);
-    yield* _archiveFiles(entries);
+    // The caller sorts the combined list by title and ID. Avoid sorting the
+    // same large directory twice, keeping directory/archive precedence.
+    for (final entry in entries) {
+      if (entry.isDirectory && !_isIgnoredEntry(entry.name)) yield entry;
+    }
+    yield* _archiveFiles(entries, sorted: false);
   }
 
   static String _dirListingKey(WebDavLibraryConfig config, String path) =>
@@ -1686,13 +1689,14 @@ class WebDavLibrarySource {
     WebDavLibraryConfig config, {
     String? path,
   }) {
-    _sortedFolder = null;
-    _dirListings.removeWhere((key, _) {
+    _dirListings.removeWhere((key, listing) {
       try {
         final value = jsonDecode(key);
         if (value is! List || value.length < 2) return false;
         if (value[0] != config.cacheKey) return false;
-        return path == null || value[1] == path;
+        if (path != null && value[1] != path) return false;
+        _sortedFolders.remove((_activeSourceKey, listing));
+        return true;
       } catch (_) {
         return false;
       }
@@ -1760,7 +1764,8 @@ class WebDavLibrarySource {
     );
     _clearDirListings(config);
     _snapshotCache.clear();
-    _coverCache.clear();
+    final cacheKey = config.cacheKey;
+    _coverCache.removeWhere((key, _) => key.$1 == cacheKey);
     _cache.invalidateSnapshots(config.cacheKey);
     Res<bool>? failure;
     for (final root in config.directories) {
@@ -2675,8 +2680,9 @@ class WebDavLibrarySource {
   }
 
   static List<WebDavLibraryEntry> _archiveFiles(
-    List<WebDavLibraryEntry> entries,
-  ) {
+    List<WebDavLibraryEntry> entries, {
+    bool sorted = true,
+  }) {
     final files = entries
         .where(
           (entry) =>
@@ -2695,7 +2701,8 @@ class WebDavLibrarySource {
         'Skipping ${files.length - readable.length} empty archive file(s)',
       );
     }
-    return readable..sort((a, b) => compareComicFileNames(a.name, b.name));
+    if (sorted) readable.sort((a, b) => compareComicFileNames(a.name, b.name));
+    return readable;
   }
 
   static RemoteComicVolume _archiveVolume(
@@ -4910,23 +4917,26 @@ class WebDavLibrarySource {
     WebDavLibraryConfig config,
     String key,
   ) {
-    final parsed = _parseVirtualCoverKey(key);
-    if (parsed == null) return Future.value();
+    // Virtual keys encode only kind and path. Two libraries can have
+    // identical paths but different covers. Look up before parsing the key.
+    final cacheKey = (config.cacheKey, key);
     final now = DateTime.now().millisecondsSinceEpoch;
-    final cached = _coverCache[key];
+    final cached = _coverCache[cacheKey];
     if (cached != null) {
       final ttl = cached.missing ? 60 * 1000 : _dirListingFreshMs;
       if (now - cached.fetchedAt <= ttl) {
         return Future.value(cached.missing ? null : cached.key);
       }
     }
-    final existing = _coverInFlight[key];
+    final existing = _coverInFlight[cacheKey];
     if (existing != null) return existing;
+    final parsed = _parseVirtualCoverKey(key);
+    if (parsed == null) return Future.value();
     late final Future<String?> future;
     future = _coverLimiter
         .run(() => _resolveCoverKeyUncached(config, parsed))
         .then<String?>((resolved) {
-          _coverCache[key] = _WebDavResolvedCover(
+          _coverCache[cacheKey] = _WebDavResolvedCover(
             resolved,
             DateTime.now().millisecondsSinceEpoch,
             missing: resolved == null,
@@ -4934,11 +4944,11 @@ class WebDavLibrarySource {
           return resolved;
         })
         .whenComplete(() {
-          if (identical(_coverInFlight[key], future)) {
-            _coverInFlight.remove(key);
+          if (identical(_coverInFlight[cacheKey], future)) {
+            _coverInFlight.remove(cacheKey);
           }
         });
-    _coverInFlight[key] = future;
+    _coverInFlight[cacheKey] = future;
     return future;
   }
 
@@ -5028,10 +5038,27 @@ class WebDavLibrarySource {
   static WebDavLibraryEntry? _coverFileIn(
     List<WebDavLibraryEntry> entries,
   ) {
-    return _findNamedCover(entries) ??
-        _imageEntries(
-          entries,
-        ).where((entry) => !isNamedComicCover(entry.name)).firstOrNull;
+    // Only the first natural-order match matters. Picking the minimum
+    // avoids sorting the whole chapter twice for each uncached thumbnail.
+    WebDavLibraryEntry? first;
+    WebDavLibraryEntry? named;
+    for (final entry in entries) {
+      final name = entry.name;
+      if (entry.isDirectory ||
+          isIgnoredComicStorageEntry(name) ||
+          !isComicImageFileName(name)) {
+        continue;
+      }
+      if (isNamedComicCover(name)) {
+        if (named == null || compareComicFileNames(name, named.name) < 0) {
+          named = entry;
+        }
+      } else if (named == null &&
+          (first == null || compareComicFileNames(name, first.name) < 0)) {
+        first = entry;
+      }
+    }
+    return named ?? first;
   }
 
   static List<WebDavLibraryEntry> _imageEntries(

@@ -119,6 +119,7 @@ class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
                 refreshRate: () => View.of(context).display.refreshRate,
                 enabled: () => true,
                 redistribute: () => true,
+                brakeOnHold: true,
               )
             : ScrollController());
     super.initState();
@@ -311,9 +312,7 @@ class _AppScrollBarState extends State<AppScrollBar> {
   DateTime _lastActivityAt = DateTime.now();
   static const _hideDuration = Duration(seconds: 2);
 
-  /// Repaint signal for the thumb. The scroll listener fires on every scrolled
-  /// frame; poking this rebuilds only the thumb subtree instead of setState on
-  /// the whole scrollbar (which re-ran the LayoutBuilder and Stack each frame).
+  /// The moving thumb only needs a paint transform, not a stack layout.
   final _thumbSignal = _RepaintSignal();
 
   @override
@@ -420,57 +419,53 @@ class _AppScrollBarState extends State<AppScrollBar> {
         return Stack(
           children: [
             Positioned.fill(child: widget.child),
-            ListenableBuilder(
-              listenable: _thumbSignal,
-              builder: (context, thumb) {
-                var scrollHeight = (maxExtent - minExtent);
-                var top = scrollHeight == 0
-                    ? 0.0
-                    : (position - minExtent) /
-                          scrollHeight *
-                          (height - _scrollIndicatorSize);
-                return Positioned(
-                  top: top + widget.topPadding,
-                  right: 0,
-                  child: thumb!,
-                );
-              },
-              child: AnimatedOpacity(
-                opacity: _isVisible ? 1.0 : 0.0,
-                duration: const Duration(milliseconds: 200),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  onEnter: (_) => _showScrollbar(holdOpen: true),
-                  onExit: (_) => _scheduleHide(),
-                  child: Listener(
-                    behavior: HitTestBehavior.translucent,
-                    onPointerDown: (event) {
-                      // A faded-out thumb still hit-tests, so without this
-                      // it would fight page gestures (reorder handles,
-                      // swipe actions) for drags near the right edge.
-                      if (!_isVisible) return;
-                      _dragGestureRecognizer.addPointer(event);
-                    },
-                    child: SizedBox(
-                      width: _scrollIndicatorSize / 2,
-                      height: _scrollIndicatorSize,
-                      child: CustomPaint(
-                        painter: _ScrollIndicatorPainter(
-                          backgroundColor: context.colorScheme.surface,
-                          shadowColor: context.colorScheme.shadow,
+            Positioned(
+              right: 0,
+              top: 0,
+              bottom: 0,
+              width: _scrollIndicatorSize / 2,
+              child: Flow(
+                clipBehavior: Clip.none,
+                delegate: _ScrollThumbFlow(this),
+                children: [
+                  AnimatedOpacity(
+                    opacity: _isVisible ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 200),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      onEnter: (_) => _showScrollbar(holdOpen: true),
+                      onExit: (_) => _scheduleHide(),
+                      child: Listener(
+                        behavior: HitTestBehavior.translucent,
+                        onPointerDown: (event) {
+                          // A faded-out thumb still hit-tests, so without this
+                          // it would fight page gestures (reorder handles,
+                          // swipe actions) for drags near the right edge.
+                          if (!_isVisible) return;
+                          _dragGestureRecognizer.addPointer(event);
+                        },
+                        child: SizedBox(
+                          width: _scrollIndicatorSize / 2,
+                          height: _scrollIndicatorSize,
+                          child: CustomPaint(
+                            painter: _ScrollIndicatorPainter(
+                              backgroundColor: context.colorScheme.surface,
+                              shadowColor: context.colorScheme.shadow,
+                            ),
+                            child: Column(
+                              children: [
+                                const Spacer(),
+                                Icon(Icons.arrow_drop_up, size: 18),
+                                Icon(Icons.arrow_drop_down, size: 18),
+                                const Spacer(),
+                              ],
+                            ).paddingLeft(4),
+                          ),
                         ),
-                        child: Column(
-                          children: [
-                            const Spacer(),
-                            Icon(Icons.arrow_drop_up, size: 18),
-                            Icon(Icons.arrow_drop_down, size: 18),
-                            const Spacer(),
-                          ],
-                        ).paddingLeft(4),
                       ),
                     ),
                   ),
-                ),
+                ],
               ),
             ),
           ],
@@ -480,8 +475,28 @@ class _AppScrollBarState extends State<AppScrollBar> {
   }
 }
 
-/// A [ChangeNotifier] whose only job is exposing [notifyListeners] as a
-/// public repaint signal for a scoped [ListenableBuilder].
+class _ScrollThumbFlow extends FlowDelegate {
+  _ScrollThumbFlow(this.bar) : super(repaint: bar._thumbSignal);
+
+  final _AppScrollBarState bar;
+
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
+      constraints.loosen();
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final extent = bar.maxExtent - bar.minExtent;
+    final fraction = extent <= 0 ? 0.0 : (bar.position - bar.minExtent) / extent;
+    final y = bar.widget.topPadding +
+        fraction * (bar.viewHeight - bar._scrollIndicatorSize);
+    context.paintChild(0, transform: Matrix4.translationValues(0, y, 0));
+  }
+
+  @override
+  bool shouldRepaint(_ScrollThumbFlow oldDelegate) => true;
+}
+
 class _RepaintSignal extends ChangeNotifier {
   void notify() => notifyListeners();
 }

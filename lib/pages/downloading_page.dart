@@ -312,14 +312,12 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
             clipBehavior: Clip.antiAlias,
             child: t.cover == null
                 ? null
-                : Image(
-                    image: CachedImageProvider(
+                : comicCoverImage(
+                    CachedImageProvider(
                       t.cover!,
                       sourceKey: t.comicType.sourceKey,
                       cid: t.id,
                     ),
-                    filterQuality: FilterQuality.medium,
-                    fit: BoxFit.cover,
                   ),
           ),
           const SizedBox(width: 12),

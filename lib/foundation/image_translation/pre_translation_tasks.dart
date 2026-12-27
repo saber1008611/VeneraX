@@ -11,6 +11,7 @@ import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/image_translation/ordered_group_committer.dart';
 import 'package:venera/foundation/image_translation/rate_limiter.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
+import 'package:venera/foundation/image_translation/translation_engine.dart';
 import 'package:venera/foundation/image_translation/translation_models.dart';
 import 'package:venera/foundation/image_translation/translation_performance_config.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
@@ -528,13 +529,11 @@ class PreTranslationTaskManager with ChangeNotifier {
   }
 
   void cancel(String id) {
+    final task = currentTasks.where((t) => t.id == id).firstOrNull;
+    if (task == null) return;
     _backgroundPausedIds.remove(id);
     _canceledIds.add(id);
-    var task = currentTasks.where((t) => t.id == id).firstOrNull;
-    if (task == null) {
-      notifyListeners();
-      return;
-    }
+    TranslationEngine.cancelStoppedGeneration();
     task.status = PreTranslationTaskStatus.canceled;
     _moveToHistory(task);
     _refreshKeepAlive();

@@ -740,13 +740,12 @@ void _showRelatedComicPreview({
                         ? ColoredBox(
                             color: context.colorScheme.surfaceContainerHigh,
                           )
-                        : AnimatedImage(
-                            image: CachedImageProvider(
+                        : comicCoverImage(
+                            CachedImageProvider(
                               cover,
                               sourceKey: sourceKey,
                               cid: id,
                             ),
-                            fit: BoxFit.cover,
                           ),
                   ),
                 ),
@@ -865,13 +864,12 @@ class _RelatedSourceRow extends StatelessWidget {
                     ? ColoredBox(
                         color: context.colorScheme.surfaceContainerHigh,
                       )
-                    : AnimatedImage(
-                        image: CachedImageProvider(
+                    : comicCoverImage(
+                        CachedImageProvider(
                           link.comicCoverUri!,
                           sourceKey: sourceKey,
                           cid: link.sourceComicId,
                         ),
-                        fit: BoxFit.cover,
                       ),
               ),
             ),
@@ -971,13 +969,12 @@ class _RelatedSearchResultRow extends StatelessWidget {
               child: SizedBox(
                 width: 38,
                 height: 52,
-                child: AnimatedImage(
-                  image: CachedImageProvider(
+                child: comicCoverImage(
+                  CachedImageProvider(
                     comic.cover,
                     sourceKey: comic.sourceKey,
                     cid: comic.id,
                   ),
-                  fit: BoxFit.cover,
                 ),
               ),
             ),

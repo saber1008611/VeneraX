@@ -19,7 +19,32 @@ class _ImageFile implements File {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _TestCover extends CachedImageProvider {
+  const _TestCover({super.coverPixels}) : super('file://test');
+
+  Future<void>? slot() => waitForDecodeSlot();
+}
+
 void main() {
+  testWidgets('grid bursts share two decode starts per frame', (tester) async {
+    const grid = _TestCover(coverPixels: (90, 120));
+    const details = _TestCover();
+    expect(grid.slot(), isNull);
+    expect(grid.slot(), isNull);
+    final order = <int>[];
+    for (var i = 0; i < 5; i++) {
+      grid.slot()!.then((_) => order.add(i));
+    }
+    expect(details.slot(), isNull);
+    expect(order, isEmpty);
+    await tester.pump();
+    expect(order, [0, 1]);
+    await tester.pump();
+    expect(order, [0, 1, 2, 3]);
+    await tester.pumpAndSettle();
+    expect(order, [0, 1, 2, 3, 4]);
+  });
+
   tearDown(() => expect(CachedImageProvider.loadingCount, 0));
 
   testWidgets('holds eight slots until reads finish and queues the next read', (
@@ -38,7 +63,7 @@ void main() {
       final initialCount = CachedImageProvider.loadingCount;
       reads.first.complete(Uint8List.fromList([1]));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
+      // Slot handoff is immediate, without a 100 ms polling timer.
       final afterRelease = reads.length;
       for (final read in reads.skip(1)) {
         read.complete(Uint8List.fromList([1]));

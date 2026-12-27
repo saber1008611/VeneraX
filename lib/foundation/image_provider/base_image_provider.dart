@@ -95,6 +95,11 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     );
   }
 
+  /// A burst of grid hits may need to share the next few frames. Other
+  /// images, especially reader pages, take the synchronous fast path.
+  @protected
+  Future<void>? waitForDecodeSlot() => null;
+
   Future<ui.Codec> _loadBufferAsync(
     T key,
     StreamController<ImageChunkEvent> chunkEvents,
@@ -163,6 +168,11 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         throw Exception("Empty image data: ${this.key}");
       }
 
+      final slot = waitForDecodeSlot();
+      if (slot != null) {
+        await slot;
+        if (stop) throw const _ImageLoadingStopException();
+      }
       try {
         final buffer = await ImmutableBuffer.fromUint8List(data);
         final codec = await decode(

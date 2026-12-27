@@ -75,14 +75,7 @@ class _AppSettingsState extends State<AppSettings> {
           const SizedBox(height: 12),
           LayoutBuilder(
             builder: (context, constraints) {
-              final columns =
-                  constraints.maxWidth >=
-                      MediaQuery.textScalerOf(context).scale(78) * 5
-                  ? 5
-                  : constraints.maxWidth >=
-                        MediaQuery.textScalerOf(context).scale(78) * 3
-                  ? 3
-                  : 2;
+              final columns = GlassStyle.values.length;
               return Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -163,15 +156,6 @@ class _AppSettingsState extends State<AppSettings> {
               );
             },
           ),
-          if (selected == GlassStyle.full)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Text(
-                'Keep glass blur active while scrolling. Recommended for high-performance devices.'
-                    .tl,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ),
         ],
       ),
     );

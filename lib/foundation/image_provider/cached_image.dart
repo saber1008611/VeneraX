@@ -1,4 +1,5 @@
-import 'dart:async' show Future;
+import 'dart:async' show Completer, Future;
+import 'dart:collection' show Queue;
 import 'cover_decode.dart';
 import 'cloud_grid_cover.dart';
 import 'package:flutter/foundation.dart';
@@ -61,6 +62,7 @@ class CachedImageProvider
   static int loadingCount = 0;
 
   static const _kMaxLoadingCount = 8;
+  static final _waiting = Queue<Completer<void>>();
 
   /// Discards both stored bytes and the decoded image for an explicit refresh.
   Future<void> refresh() async {
@@ -153,12 +155,15 @@ class CachedImageProvider
         }
       }
     }
-    while (loadingCount >= _kMaxLoadingCount) {
-      await Future.delayed(const Duration(milliseconds: 100));
-      checkStop();
+    if (loadingCount < _kMaxLoadingCount) {
+      loadingCount++;
+    } else {
+      final ready = Completer<void>();
+      _waiting.addLast(ready);
+      await ready.future;
     }
-    loadingCount++;
     try {
+      checkStop();
       if (url.startsWith("file://")) {
         var file = File(url.substring(7));
         return await file.readAsBytes();
@@ -167,14 +172,18 @@ class CachedImageProvider
         url,
         sourceKey,
         cid,
+        true,
+        coverPixels == null,
       )) {
         checkStop();
-        chunkEvents.add(
-          ImageChunkEvent(
-            cumulativeBytesLoaded: progress.currentBytes,
-            expectedTotalBytes: progress.totalBytes,
-          ),
-        );
+        if (coverPixels == null) {
+          chunkEvents.add(
+            ImageChunkEvent(
+              cumulativeBytesLoaded: progress.currentBytes,
+              expectedTotalBytes: progress.totalBytes,
+            ),
+          );
+        }
         if (progress.imageBytes != null) {
           return progress.imageBytes!;
         }
@@ -206,7 +215,12 @@ class CachedImageProvider
       }
       rethrow;
     } finally {
-      loadingCount--;
+      // Transfer this slot directly, including after cancellation or error.
+      if (_waiting.isEmpty) {
+        loadingCount--;
+      } else {
+        _waiting.removeFirst().complete();
+      }
     }
   }
 

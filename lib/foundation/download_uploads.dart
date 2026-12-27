@@ -171,6 +171,30 @@ class DownloadUploads extends ChangeNotifier {
     _save();
   }
 
+  /// A stopped translation must never make a pending translated upload
+  /// eligible, especially when its policy would remove the original file.
+  void cancelTranslations(
+    Set<String> taskIds, {
+    String? comicId,
+    String? sourceKey,
+  }) {
+    final type = sourceKey == null ? null : ComicType.fromKey(sourceKey).value;
+    final linked = jobs.where((job) {
+      final task = job.record['translationTask'];
+      return task != null &&
+          (taskIds.contains(task) ||
+              (comicId != null &&
+                  type != null &&
+                  job.record['id'] == comicId &&
+                  job.record['type'] == type));
+    }).toList();
+    if (linked.isEmpty) return;
+    if (linked.contains(active)) _stop();
+    jobs.removeWhere(linked.contains);
+    _watchWaitingJobs();
+    _save();
+  }
+
   void cancel(CbzUpload job) {
     if (active == job) _stop();
     jobs.remove(job);

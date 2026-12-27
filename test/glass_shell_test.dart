@@ -5,6 +5,14 @@ import 'package:venera/foundation/app_page_route.dart';
 import 'package:venera/foundation/appdata.dart';
 
 void main() {
+  test('only clear and off remain, retired glass styles use clear', () {
+    expect(GlassStyle.values, [GlassStyle.clear, GlassStyle.off]);
+    for (final old in ['full', 'mist', 'frost']) {
+      expect(GlassStyle.parse(old), GlassStyle.clear);
+    }
+    expect(GlassStyle.parse('off'), GlassStyle.off);
+  });
+
   for (final position in ['left', 'center', 'right']) {
     for (final width in [320.0, 800.0]) {
       testWidgets(
@@ -133,11 +141,11 @@ void main() {
   }
 
   testWidgets(
-    'full glass keeps floating and covered surfaces live throughout a fling',
+    'legacy full setting uses clear glass and pauses blur during a fling',
     (tester) async {
       await tester.pumpWidget(
         MaterialApp(
-          theme: ThemeData(extensions: const [GlassTheme(GlassStyle.full)]),
+          theme: ThemeData(extensions: [GlassTheme(GlassStyle.parse('full'))]),
           home: GlassMotion(
             child: Stack(
               children: [
@@ -164,8 +172,9 @@ void main() {
       final filters = tester.widgetList<BackdropFilter>(
         find.byType(BackdropFilter),
       );
-      expect(filters, hasLength(3));
-      expect(filters.every((filter) => filter.enabled), isTrue);
+      expect(GlassStyle.parse('full'), GlassStyle.clear);
+      expect(filters, hasLength(2));
+      expect(filters.every((filter) => !filter.enabled), isTrue);
       await tester.pumpAndSettle();
     },
   );

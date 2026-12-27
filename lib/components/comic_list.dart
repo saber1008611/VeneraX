@@ -777,6 +777,11 @@ class ComicListState extends State<ComicList> {
         await scheduler.endOfFrame;
       }
       await Future<void>.delayed(Duration.zero);
+      // A mirror updates multiple SQLite tables synchronously. A frame
+      // boundary alone does not make it safe to run while scrolling.
+      while (CoverActivity.moving) {
+        await CoverActivity.idle;
+      }
       try {
         repo.mirrorComic(comic);
       } catch (_) {}
@@ -855,27 +860,21 @@ class ComicListState extends State<ComicList> {
   }
 
   final _firstGrid = GlobalKey();
-  final _pageGrids = <int, SliverGridComics>{};
   var _visibleComics = <Comic>[];
   final _pageStarts = <(int, int)>[];
-  int? _tailGrid;
   int? _tailPage;
-  int? _columns;
 
   void _refilter() => setState(_clearGrids);
 
   void _clearGrids() {
-    _pageGrids.clear();
     _visibleComics = <Comic>[];
     _pageStarts.clear();
-    _tailGrid = _tailPage = null;
+    _tailPage = null;
   }
 
-  void _loadAfter(int? grid) {
-    final page = _tailPage;
+  void _loadAfter(int page) {
     if (!mounted ||
-        page == null ||
-        grid != _tailGrid ||
+        page != _tailPage ||
         _error != null ||
         (_maxPage != null && page >= _maxPage!)) {
       return;
@@ -883,13 +882,10 @@ class ComicListState extends State<ComicList> {
     _loadPage(page + 1);
   }
 
-  // Only the final grid may have a partial row. Borrow from subsequent
-  // batches, even when a whole batch fits into the preceding row.
-  List<Widget> _packedGrids(List<int> pages, int columns) {
-    if (_columns != columns) {
-      _pageGrids.clear();
-      _columns = columns;
-    }
+  // All continuous sources share one lazy sliver. A sliver per response
+  // forces Flutter to keep laying out a tile for every page already visited.
+  // Keep server page boundaries separately for the page chip and jumps.
+  Widget _continuousGrid(List<int> pages) {
     for (final page in pages) {
       if (_tailPage != null && page <= _tailPage!) continue;
       final start = _visibleComics.length;
@@ -897,65 +893,31 @@ class ComicListState extends State<ComicList> {
       if (_visibleComics.length > start) _pageStarts.add((page, start));
       _tailPage = page;
     }
-
-    // Empty or fully filtered pages have no new tile to request the next one.
-    if (_pageStarts.lastOrNull?.$1 != pages.last && _error == null) {
+    final last = pages.last;
+    if (_pageStarts.lastOrNull?.$1 != last && _error == null) {
       final generation = _generation;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && generation == _generation && _tailPage == pages.last) {
-          _loadAfter(_tailGrid);
-        }
+        if (mounted && generation == _generation) _loadAfter(last);
       });
     }
-    // A sliver per source page forces Flutter to keep at least one tile
-    // laid out per page. A large folder needs a single lazy viewport.
+    if (widget.enableSelection || widget.menuBuilder != null) {
+      return KeyedSubtree(
+        key: _firstGrid,
+        child: _buildGrid(
+          _visibleComics,
+          filtered: true,
+          onLastItemBuild: () => _loadAfter(last),
+        ),
+      );
+    }
     final source = _visibleComics.firstOrNull?.sourceKey;
-    if (source != null &&
-        !widget.enableSelection &&
-        widget.menuBuilder == null &&
-        (widget.singleGrid || WebDavLibraryEngines.find(source) != null)) {
-      _tailGrid = pages.first;
-      return [
-        _FolderGrid(
-          key: _firstGrid,
-          comics: _visibleComics,
-          onEnd: () => _loadAfter(pages.first),
-        ),
-      ];
-    }
-    final grids = <Widget>[];
-    var start = 0;
-    for (var i = 0; i < _pageStarts.length; i++) {
-      final grid = _pageStarts[i].$1;
-      final next = i + 1 < _pageStarts.length
-          ? _pageStarts[i + 1].$2
-          : _visibleComics.length;
-      if (next <= start) continue; // Entire batch filled the previous row.
-      final end = (((next + columns - 1) ~/ columns) * columns).clamp(
-        0,
-        _visibleComics.length,
-      );
-      _tailGrid = grid;
-      final cached = _pageGrids[grid];
-      final reuse = !widget.enableSelection && widget.menuBuilder == null;
-      final child =
-          reuse && cached != null && cached.comics.length == end - start
-          ? cached
-          : _buildGrid(
-              _visibleComics.sublist(start, end),
-              onLastItemBuild: () => _loadAfter(grid),
-              filtered: true,
-            );
-      if (reuse) _pageGrids[grid] = child;
-      grids.add(
-        KeyedSubtree(
-          key: grids.isEmpty ? _firstGrid : ValueKey(grid),
-          child: child,
-        ),
-      );
-      start = end;
-    }
-    return grids;
+    return _ContinuousComicGrid(
+      key: _firstGrid,
+      comics: _visibleComics,
+      titleOnCover: widget.singleGrid ||
+          (source != null && WebDavLibraryEngines.find(source) != null),
+      onEnd: () => _loadAfter(last),
+    );
   }
 
   int? _pageAtOffset(double pixels) {
@@ -1046,9 +1008,6 @@ class ComicListState extends State<ComicList> {
     final pages = _data.keys.where((e) => e >= _startPage).toList()..sort();
     return LayoutBuilder(
       builder: (context, constraints) {
-        final columns = SliverGridDelegateWithComics().columnsForWidth(
-          constraints.maxWidth,
-        );
         final lastPage = pages.last;
         // A stable key keeps the scroll position while pages are appended (the
         // old key embeds _page, so every page change rebuilt the scroll view and
@@ -1079,7 +1038,7 @@ class ComicListState extends State<ComicList> {
                 _buildSelectAppbar()
               else if (widget.leadingSliver != null)
                 widget.leadingSliver!,
-              ..._packedGrids(pages, columns),
+              _continuousGrid(pages),
               if (_visibleComics.isEmpty && _error == null &&
                   _maxPage != null && lastPage >= _maxPage!)
                 SliverFillRemaining(
@@ -1109,7 +1068,6 @@ class ComicListState extends State<ComicList> {
                           onPressed: () {
                             setState(() {
                               _error = null;
-                              _pageGrids.remove(_tailGrid);
                             });
                           },
                           child: Text("Retry".tl),

@@ -194,12 +194,10 @@ class _ImageFavoritesItemState extends State<_ImageFavoritesItem> {
               child: Hero(
                 tag:
                     "${image.sourceKey}${image.id}${image.ep}${image.page}",
-                child: AnimatedImage(
-                  image: ImageFavoritesProvider(image),
+                child: SizedBox(
                   width: 96,
                   height: 128,
-                  fit: BoxFit.cover,
-                  filterQuality: FilterQuality.medium,
+                  child: comicCoverImage(ImageFavoritesProvider(image)),
                 ),
               ),
             ),
@@ -387,11 +385,7 @@ class _ImageFavoritesGridItem extends StatelessWidget {
               clipBehavior: Clip.antiAlias,
               child: Hero(
                 tag: "${image.sourceKey}${image.id}${image.ep}${image.page}",
-                child: AnimatedImage(
-                  image: ImageFavoritesProvider(image),
-                  fit: BoxFit.cover,
-                  filterQuality: FilterQuality.medium,
-                ),
+                child: comicCoverImage(ImageFavoritesProvider(image)),
               ),
             ),
           ),
@@ -452,11 +446,7 @@ class _ImageFavoritesComicGridItem extends StatelessWidget {
                         color: Theme.of(context).colorScheme.secondaryContainer,
                       ),
                       clipBehavior: Clip.antiAlias,
-                      child: AnimatedImage(
-                        image: ImageFavoritesProvider(cover),
-                        fit: BoxFit.cover,
-                        filterQuality: FilterQuality.medium,
-                      ),
+                      child: comicCoverImage(ImageFavoritesProvider(cover)),
                     ),
                   ),
                   Positioned(

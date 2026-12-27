@@ -60,6 +60,7 @@ class PageTranslationPipeline {
     Uint8List imageBytes, {
     required String sourceLang,
     required TranslationConfig config,
+    bool Function()? shouldCancel,
     void Function(int, int)? onProgress,
     Map<String, String> glossary = const {},
   }) async {
@@ -67,7 +68,9 @@ class PageTranslationPipeline {
       imageBytes,
       sourceLang: sourceLang,
       targetLang: config.targetLang,
+      shouldCancel: shouldCancel,
     );
+    if (shouldCancel?.call() == true) throw const PipelineCanceled();
     if (ocr.pending.isEmpty) {
       return PageAnalysis(ocr.ready, ocr.languageVotes, const {});
     }
@@ -76,6 +79,7 @@ class PageTranslationPipeline {
       ocr.pending.map((b) => b.text).toList(),
       config,
       progress: onProgress,
+      shouldCancel: shouldCancel,
       glossary: glossary,
       sourceLang: sourceLang,
     );
@@ -100,13 +104,17 @@ class PageTranslationPipeline {
     Uint8List imageBytes, {
     required String sourceLang,
     required String targetLang,
+    bool Function()? shouldCancel,
   }) async {
+    if (shouldCancel?.call() == true) throw const PipelineCanceled();
     var image = await _decode(imageBytes);
+    if (shouldCancel?.call() == true) throw const PipelineCanceled();
     var paths = TranslationModels.workerPaths(sourceLang);
     var blocks = await TranslationWorker.instance.ocrPage(
       image,
       sourceLang: sourceLang,
       paths: paths,
+      shouldCancel: shouldCancel,
     );
     blocks = blocks.where((b) => _isTranslatable(b.text)).toList();
     // The worker labels all Han text 'zh'; tell Traditional apart so it is

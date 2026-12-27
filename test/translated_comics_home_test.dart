@@ -6,6 +6,8 @@ import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_details_cache.dart';
+import 'package:venera/foundation/comic_type.dart';
+import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:venera/foundation/home_layout.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/pages/home_page.dart';
@@ -115,6 +117,57 @@ void main() {
     expect(find.text('Comic Translation'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('untranslated covers offer removal without any stored pages', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: TranslatedComicsPage()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Not translated'));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byType(ComicTile).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Remove from translation library'));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'home exposes progress and controls before the first stored page',
+    (tester) async {
+      final manager = PreTranslationTaskManager.instance;
+      final task = PreTranslationTask(
+        id: 'download',
+        cid: 'pending',
+        sourceKey: 'src',
+        comicType: ComicType.fromKey('src'),
+        title: 'Download book',
+        localOnly: true,
+        chapters: [
+          PreTranslationChapter(eid: '0', title: 'One', total: 10, done: 3),
+        ],
+        createdAt: DateTime.now(),
+      );
+      manager.currentTasks.add(task);
+      addTearDown(() => manager.currentTasks.remove(task));
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(const MaterialApp(home: HomePage()));
+      await tester.pumpAndSettle();
+      expect(find.text('Download book'), findsOneWidget);
+      expect(find.textContaining('30%'), findsOneWidget);
+      expect(find.byTooltip('Stop translation'), findsOneWidget);
+      expect(find.byTooltip('Remove from translation library'), findsOneWidget);
+      expect(find.byType(SimpleComicTile), findsNWidgets(2));
+      await tester.longPress(find.byType(SimpleComicTile).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Stop translation'), findsOneWidget);
+      expect(find.text('Remove from translation library'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   test('the library remembers the actual engine of each chapter', () {
     const chapter = TranslationChapterIdentity(

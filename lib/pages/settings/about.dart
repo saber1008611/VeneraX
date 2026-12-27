@@ -5,7 +5,7 @@
 /// repository link all resolve through these. Left pointing upstream, a fork
 /// would compare against upstream releases and offer the upstream build as its
 /// own update.
-const kUpdateRepoOwner = 'Kyosee';
+const kUpdateRepoOwner = 'saber1008611';
 const kUpdateRepoName = 'VeneraX';
 
 class AboutSettings extends StatefulWidget {
@@ -174,7 +174,6 @@ class _GitHubAsset {
     this.digest,
   });
   String get lowerName => name.toLowerCase();
-  bool get isApk => lowerName.endsWith(".apk");
   bool get isExe => lowerName.endsWith(".exe");
   bool get isZip => lowerName.endsWith(".zip");
 }
@@ -730,25 +729,8 @@ try { Start-Process -FilePath $ExePath } catch { Log "Failed to start app: $_" }
 // --- Asset selection ---
 
 _GitHubAsset? _selectAndroidAsset(List<_GitHubAsset> assets) {
-  final apkAssets = assets.where((e) => e.isApk).toList();
-  if (apkAssets.isEmpty) return null;
-  _GitHubAsset? bestAsset;
-  var bestScore = 1 << 30;
-  for (var asset in apkAssets) {
-    var name = asset.lowerName;
-    var score = 100;
-    if (name.contains("universal")) score -= 80;
-    if (name.contains("arm64") || name.contains("armeabi") ||
-        name.contains("x86_64") || name.contains("x86")) {
-      score += 25;
-    }
-    if (name.contains("debug")) score += 100;
-    if (score < bestScore) {
-      bestScore = score;
-      bestAsset = asset;
-    }
-  }
-  return bestAsset;
+  final name = selectAndroidUpdateApk(assets.map((asset) => asset.name));
+  return name == null ? null : assets.firstWhere((asset) => asset.name == name);
 }
 
 _GitHubAsset? _selectWindowsAsset(List<_GitHubAsset> assets) {

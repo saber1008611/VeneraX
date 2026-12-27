@@ -3,6 +3,7 @@ import 'dart:ui' show TargetImageSize;
 import 'package:flutter/material.dart';
 import 'base_image_provider.dart';
 import 'cloud_grid_cover.dart';
+import 'cover_activity.dart';
 
 abstract interface class GridCover {
   ImageProvider forCover(int width, int height);
@@ -30,6 +31,12 @@ mixin CoverDecode<T extends BaseImageProvider<T>> on BaseImageProvider<T>
     }
     return withCoverSize(size);
   }
+
+  static final _decodes = CoverFrameBudget();
+
+  @override
+  Future<void>? waitForDecodeSlot() =>
+      coverPixels == null ? null : _decodes.acquire();
 
   @override
   bool get enableResize => coverPixels != null;

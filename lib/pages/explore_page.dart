@@ -441,6 +441,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
     refreshRate: () => View.of(context).display.refreshRate,
     enabled: () => true,
     redistribute: () => true,
+    brakeOnHold: true,
   );
 
   VoidCallback? refreshHandler;

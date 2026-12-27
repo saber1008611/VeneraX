@@ -250,17 +250,24 @@ class _SliverGridComics extends StatelessWidget {
 
 /// This list grows only by appending. Refresh, re-filter and jump replace
 /// the list object. Keep just the recent tiles, never their decoded images.
-class _FolderGrid extends StatefulWidget {
-  const _FolderGrid({super.key, required this.comics, required this.onEnd});
+class _ContinuousComicGrid extends StatefulWidget {
+  const _ContinuousComicGrid({
+    super.key,
+    required this.comics,
+    required this.onEnd,
+    required this.titleOnCover,
+  });
+
+  final bool titleOnCover;
 
   final List<Comic> comics;
   final VoidCallback onEnd;
 
   @override
-  State<_FolderGrid> createState() => _FolderGridState();
+  State<_ContinuousComicGrid> createState() => _ContinuousComicGridState();
 }
 
-class _FolderGridState extends State<_FolderGrid> {
+class _ContinuousComicGridState extends State<_ContinuousComicGrid> {
   final _tiles = <int, ComicTile>{};
   late final _changes = Listenable.merge([
     HistoryManager(),
@@ -283,9 +290,12 @@ class _FolderGridState extends State<_FolderGrid> {
   void _invalidate() => setState(_tiles.clear);
 
   @override
-  void didUpdateWidget(_FolderGrid oldWidget) {
+  void didUpdateWidget(_ContinuousComicGrid oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(widget.comics, oldWidget.comics)) _tiles.clear();
+    if (!identical(widget.comics, oldWidget.comics) ||
+        widget.titleOnCover != oldWidget.titleOnCover) {
+      _tiles.clear();
+    }
   }
 
   @override
@@ -294,13 +304,14 @@ class _FolderGridState extends State<_FolderGrid> {
     return SliverGrid.builder(
       gridDelegate: SliverGridDelegateWithComics(),
       itemCount: count,
+      addAutomaticKeepAlives: false,
       itemBuilder: (context, index) {
         if (index == count - 1) widget.onEnd();
         final cached = _tiles[index];
         if (cached != null) return cached;
         if (_tiles.length >= 160) _tiles.remove(_tiles.keys.first);
         return _tiles[index] = ComicTile(
-          titleOnCover: true,
+          titleOnCover: widget.titleOnCover,
           comic: widget.comics[index],
           heroID: Object.hash(this, index),
         );

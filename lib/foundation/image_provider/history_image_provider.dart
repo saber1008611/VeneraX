@@ -88,14 +88,18 @@ class HistoryImageProvider
       url,
       history.type.sourceKey,
       history.id,
+      true,
+      coverPixels == null,
     )) {
       checkStop();
-      chunkEvents.add(
-        ImageChunkEvent(
-          cumulativeBytesLoaded: progress.currentBytes,
-          expectedTotalBytes: progress.totalBytes,
-        ),
-      );
+      if (coverPixels == null) {
+        chunkEvents.add(
+          ImageChunkEvent(
+            cumulativeBytesLoaded: progress.currentBytes,
+            expectedTotalBytes: progress.totalBytes,
+          ),
+        );
+      }
       if (progress.imageBytes != null) {
         return progress.imageBytes!;
       }

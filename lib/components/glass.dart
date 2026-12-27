@@ -8,9 +8,6 @@ import 'package:flutter/material.dart';
 /// the panel's single blur, regardless of how many rows it contains.
 enum GlassStyle {
   clear('Clear glass', 10, .57, .42),
-  full('Always clear glass', 10, .57, .42),
-  mist('Soft frost', 16, .72, .62),
-  frost('Dense frost', 22, .87, .80),
   off('Off', 0, 1, 1);
 
   const GlassStyle(this.label, this.sigma, this.opacity, this.cardOpacity);
@@ -114,13 +111,11 @@ class GlassMotion extends StatefulWidget {
   final Widget child;
 
   static bool moving(BuildContext context) =>
-      GlassStyle.of(context) == GlassStyle.full
-      ? false
-      : context
-                .dependOnInheritedWidgetOfExactType<_GlassActivity>()
-                ?.notifier
-                ?.value ??
-            false;
+      context
+          .dependOnInheritedWidgetOfExactType<_GlassActivity>()
+          ?.notifier
+          ?.value ??
+      false;
 
   @override
   State<GlassMotion> createState() => _GlassMotionState();
@@ -223,11 +218,8 @@ class GlassSurface extends StatelessWidget {
     final effect = style ?? GlassStyle.of(context);
     final dark = colors.brightness == Brightness.dark;
     final active = effect != GlassStyle.off;
-    final always = effect == GlassStyle.full;
     final moving =
-        active &&
-        !always &&
-        (suspendBlur || (floating && GlassMotion.moving(context)));
+        active && (suspendBlur || (floating && GlassMotion.moving(context)));
     final base = effect.tint(colors, card: !blur);
     final tint = moving ? base.withValues(alpha: .73 + .24 * base.a) : base;
     final edgeColor = Colors.white.withValues(alpha: dark ? .17 : .77);
@@ -260,7 +252,7 @@ class GlassSurface extends StatelessWidget {
         child: child,
       ),
     );
-    if (blur || (always && edge)) {
+    if (blur) {
       body = BackdropFilter(
         enabled: active && !moving,
         filter: ui.ImageFilter.blur(
