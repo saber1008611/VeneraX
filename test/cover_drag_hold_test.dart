@@ -61,6 +61,46 @@ void main() {
     expect(held.advanceHeld(144), -1);
   });
 
+  test('one late row during a dense drag does not teach a sparse cadence', () {
+    final motion = ReaderDragMotion();
+    for (var i = 0; i < 12; i++) {
+      motion.add(14);
+      motion.advanceHeld(144);
+    }
+    // A lost frame, then a delayed batch. A finger still down must not
+    // drain the queued travel after the last movement.
+    expect(motion.advanceHeld(144, elapsedFrames: 3), 0);
+    expect(motion.pending, isTrue);
+    motion.add(56);
+    expect(motion.advanceHeld(144, elapsedFrames: 4), greaterThan(0));
+    expect(motion.remaining, greaterThan(30));
+    for (var i = 0; i < 6; i++) {
+      expect(motion.advanceHeld(144), 0);
+    }
+    expect(motion.pending, isFalse);
+    motion.add(-6);
+    expect(motion.advanceHeld(144), -1);
+  });
+
+  test('an isolated gap and a large first batch cannot coast on hold', () {
+    final motion = ReaderDragMotion();
+    for (final count in [1, 3, 10]) {
+      for (var i = 0; i < count; i++) {
+        motion.add(36);
+        motion.advanceHeld(144);
+      }
+      motion.advanceHeld(144);
+      motion.add(30);
+      motion.advanceHeld(144);
+      var tail = 0.0;
+      for (var i = 0; i < 4; i++) {
+        tail += motion.advanceHeld(144).abs();
+      }
+      expect(tail, lessThanOrEqualTo(2.5));
+      expect(motion.pending, isFalse);
+    }
+  });
+
   test('reversing while stopped and slow individual adjustments', () {
     final held = ReaderDragMotion();
     for (var i = 0; i < 10; i++) {
@@ -137,6 +177,28 @@ void main() {
       drag.end(DragEndDetails(primaryVelocity: 0));
       await tester.pumpAndSettle(interval);
       expect(c.offset, closeTo(atStop, .26));
+
+      // End a second stroke inside the grace period, before the ticker
+      // would have cleared its backlog. No pending travel on zero-speed up.
+      final second = c.position.drag(
+        DragStartDetails(kind: PointerDeviceKind.touch),
+        () {},
+      );
+      for (var i = 0; i < 7; i++) {
+        second.update(
+          DragUpdateDetails(
+            globalPosition: Offset.zero,
+            delta: const Offset(0, -17),
+            primaryDelta: -17,
+          ),
+        );
+        await tester.pump(interval);
+      }
+      await tester.pump(interval);
+      final atLift = c.offset;
+      second.end(DragEndDetails(primaryVelocity: 0));
+      await tester.pumpAndSettle(interval);
+      expect(c.offset, closeTo(atLift, .26));
     });
   }
 }

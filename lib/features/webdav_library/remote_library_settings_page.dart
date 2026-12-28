@@ -42,29 +42,6 @@ void _showEditorMessage(BuildContext context, String message) {
   )?.showSnackBar(SnackBar(content: Text(message)));
 }
 
-void _updatePageVisibility(RemoteLibrary library, RemoteLibrary? previous) {
-  final pages = _explorePages();
-  if (previous == null) {
-    if (!pages.contains(library.name)) pages.add(library.name);
-    appdata.settings['explore_pages'] = pages;
-    return;
-  }
-  if (previous.name == library.name || !pages.contains(previous.name)) return;
-  final index = pages.indexOf(previous.name);
-  final oldTitleIsShared = _isPageTitleUsedElsewhere(previous.name, previous);
-  final newTitleIsEnabled = pages.contains(library.name);
-  if (!newTitleIsEnabled) {
-    if (oldTitleIsShared) {
-      pages.insert(index, library.name);
-    } else {
-      pages[index] = library.name;
-    }
-  } else if (!oldTitleIsShared) {
-    pages.removeAt(index);
-  }
-  appdata.settings['explore_pages'] = pages;
-}
-
 void _removePageVisibility(RemoteLibrary library) {
   if (_isPageTitleUsedElsewhere(library.name, library)) return;
   final pages = _explorePages()..removeWhere((item) => item == library.name);
@@ -236,7 +213,11 @@ Future<void> showRemoteLibraryEditor(
   final result = await Navigator.of(context, rootNavigator: true).push(route);
   route.completed.whenComplete(nameController.dispose);
   if (result == null) return;
-  _updatePageVisibility(result, initial);
+  // Library names belong to the home shelf, never to Discover. On rename
+  // only remove a legacy saved title if no other source needs it.
+  if (initial != null && initial.name != result.name) {
+    _removePageVisibility(initial);
+  }
   await _storage.saveLibrary(result);
 }
 

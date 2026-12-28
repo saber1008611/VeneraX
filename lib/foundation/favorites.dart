@@ -600,8 +600,8 @@ class LocalFavoritesManager with ChangeNotifier {
     for (var folder in folderNames) {
       var rows = _db.select(
         """
-        select * from "$folder"
-        where id == ? and type == ?;
+        select 1 from "$folder"
+        where id == ? and type == ? limit 1;
       """,
         [id, type.value],
       );

@@ -2,20 +2,33 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
+import 'package:venera/pages/comic_source_page.dart';
+import 'package:venera/pages/explore_page.dart';
 import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/utils/translations.dart';
 
-ComicSource _source(int i) => ComicSource(
+ComicSource _source(int i, {List<String> titles = const []}) => ComicSource(
   'Source $i',
   'filter_test_$i',
   null,
   null,
   null,
   null,
-  const [],
+  [
+    for (final title in titles)
+      ExplorePageData(
+        title,
+        ExplorePageType.multiPageComicList,
+        null,
+        null,
+        null,
+        null,
+      ),
+  ],
   const SearchPageData(null, null, null),
   null,
   null,
@@ -92,6 +105,70 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets('cloud libraries stay registered but out of source and explore UI', (
+    tester,
+  ) async {
+    final manager = ComicSourceManager();
+    final previous = ComicSourceManager.runtimeSourceProvider;
+    final saved = appdata.settings['explore_pages'];
+    addTearDown(() {
+      ComicSourceManager.runtimeSourceProvider = previous;
+      manager.refreshRuntimeSources();
+      appdata.settings['explore_pages'] = saved;
+    });
+
+    // The manager tracks native keys, including older libraries without
+    // any naming convention. One library shares an online source's title.
+    final cloud = _source(41, titles: ['Cloud folder', 'Shared']);
+    final extra = _source(42, titles: ['New library']);
+    final script = _source(43, titles: ['Shared', 'Online only']);
+    final runtime = [cloud];
+    ComicSourceManager.runtimeSourceProvider = () => runtime;
+    manager.refreshRuntimeSources();
+    expect(manager.add(script), isTrue);
+    registered.add(script.key);
+    runtime.add(extra);
+    manager.refreshRuntimeSources();
+    expect(manager.scriptSources, [script]);
+    expect(ComicSource.find(cloud.key), same(cloud));
+    expect(ComicSource.fromIntKey(extra.intKey), same(extra));
+    appdata.settings['explore_pages'] = ['Cloud folder', 'Shared'];
+
+    await tester.pumpWidget(const MaterialApp(home: ComicSourcePage()));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey(script.key)), findsOneWidget);
+    expect(find.byKey(ValueKey(cloud.key)), findsNothing);
+    expect(find.byKey(ValueKey(extra.key)), findsNothing);
+
+    await tester.pumpWidget(MaterialApp(
+      home: NaviPane(
+        paneItems: const [
+          PaneItemEntry(label: 'Browse', icon: Icons.home, activeIcon: Icons.home),
+        ],
+        initialPage: 0,
+        onPageChanged: (_) {},
+        observer: NaviObserver(),
+        navigatorKey: GlobalKey<NavigatorState>(),
+        pageBuilder: (_) => const ExplorePage(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final tabs = tester.widget<AppTabBar>(find.byType(AppTabBar)).tabs;
+    expect(tabs.map((tab) => tab.key), [const Key('Shared'), const Key('Online only')]);
+
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: App.rootNavigatorKey,
+      home: Scaffold(body: setExplorePagesWidget()),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Shared'), findsOneWidget);
+    expect(find.textContaining('Cloud folder'), findsNothing);
+    expect(find.textContaining('New library'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await settleWrites(tester);
+    expect(appdata.settings['explore_pages'], ['Shared']);
+  });
 
   testWidgets('empty list without sources shows no add button', (
     tester,

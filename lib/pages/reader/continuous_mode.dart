@@ -5048,7 +5048,15 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       _roundingError = outOfRange ? 0 : requested - (before - pixels);
     }
     _lastAppliedStep = pixels - before;
-    _recordStep(_lastAppliedStep, _lastStepDt);
+    if (_brakeHeldTouch && input == 0 && !_motion.pending) {
+      // A held stop ends this stroke, even without a new pointer down.
+      _recentSteps.clear();
+      _recentDts.clear();
+      _lastStep = null;
+      _roundingError = 0;
+    } else {
+      _recordStep(_lastAppliedStep, _lastStepDt);
+    }
     final samples = _samples;
     if (samples != null && samples.length < 600) {
       samples.add(((dt * 1e6).round(), -input, _lastAppliedStep));
@@ -5064,6 +5072,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     }
     velocity *= _dragScale;
     _cancelStep();
+    if (_brakeHeldTouch && velocity == 0 && _motion.brakingOnHold) {
+      _motion.reset();
+    }
     final samples = _samples;
     if (samples != null && samples.isNotEmpty) {
       final steps = samples.map((s) =>

@@ -30,41 +30,52 @@ class ReaderDragMotion {
 
   int _inputFrames = 0;
   int _emptyFrames = 0;
-  int _sinceGap = 12;
+  int _spacedBatches = 0;
   int _sinceDoubleGap = 0;
+  bool _lateBatch = false;
 
-  // Allow ordinary input batching, including alternating 2/3-tick periods.
-  int get _gapAllowance => _sinceDoubleGap < 5 ? 2 : (_sinceGap < 12 ? 1 : 0);
+  // A single missed sample while mounting a new row is not a new touch
+  // frequency. Require repeated gaps to switch a dense stream to 48/72 Hz.
+  // At drag start allow a small, regularly batched sample to establish pace.
+  int get _gapAllowance {
+    if (_lateBatch || _delayed != 0) return 0;
+    if (_inputFrames < 2) return _spacedBatches == 1 ? 2 : 0;
+    if (_spacedBatches < 2) return 0;
+    return _sinceDoubleGap < 5 ? 2 : 1;
+  }
 
-  /// Only for a finger still touching an Android list. Learn the spacing
-  /// between batches before treating a silent display tick as a stop.
-  /// A regular 72 or 48 Hz stream on a 144 Hz panel needs one or two
-  /// interpolated frames respectively. Keep the original filter on those
-  /// ticks, on every input tick, and throughout a fling.
+  // An up event during this grace period can end the drag before the
+  // third tick. A stationary release must not flush the frozen distance.
+  bool get brakingOnHold => !hasInput && _emptyFrames > _gapAllowance;
+
+  /// Only used for Android lists while the finger is still down. Keep the
+  /// reader kernel on input ticks and on confirmed periodic sample gaps.
   double advanceHeld(double hz, {double elapsedFrames = 1}) {
     if (hasInput) {
-      if (_emptyFrames > _gapAllowance && (remaining - _input) * _input < 0) {
-        // The user reversed during the grace period. Never play the old
-        // direction into the start of the new stroke.
+      if (_emptyFrames > 0 && (remaining - _input) * _input < 0) {
+        // A reversal confirms the stop even if the next batch arrived early.
         final delta = _input;
         reset();
         add(delta);
       }
-      _sinceGap = _emptyFrames >= 1 ? 0 : _sinceGap + 1;
+      if (_inputFrames == 0) {
+        _spacedBatches = _input.abs() <= 18 ? 1 : 0;
+      } else if (_emptyFrames == 0) {
+        _spacedBatches = 0;
+      } else if (_spacedBatches < 2) {
+        _spacedBatches++;
+      }
       _sinceDoubleGap = _emptyFrames >= 2 ? 0 : _sinceDoubleGap + 1;
+      _lateBatch = elapsedFrames > 1.5;
       _emptyFrames = 0;
       _inputFrames++;
     } else {
-      _emptyFrames += elapsedFrames.round().clamp(1, 3);
-      // Keep individual adjustments intact. After sustained motion give
-      // late input two ticks to arrive without losing the filter history.
-      if (_inputFrames >= 2 &&
-          _emptyFrames > _gapAllowance &&
-          remaining.abs() > 0.5) {
-        // One missing sample on a high-refresh panel is ambiguous. Spend
-        // only a bounded part of the next tap, never the stall backlog.
-        // Deduct it in place so a late batch cannot cause a catch-up jump.
-        if (hz >= 110 && _emptyFrames == 1) {
+      // Count real callbacks. A single slow frame isn't three independent
+      // samples, and no stalled frame should pay back old distance on hold.
+      _emptyFrames++;
+      if (elapsedFrames > 1.5) _lateBatch = true;
+      if (brakingOnHold && remaining.abs() > 0.5) {
+        if (!_lateBatch && _delayed == 0 && hz >= 110 && _emptyFrames == 1) {
           final bridge = (_next * 0.75).clamp(-2.5, 2.5);
           _next -= bridge;
           return bridge;
@@ -188,7 +199,8 @@ class ReaderDragMotion {
 
   void reset() {
     _inputFrames = _emptyFrames = _sinceDoubleGap = 0;
-    _sinceGap = 12;
+    _spacedBatches = 0;
+    _lateBatch = false;
     _previousStep = _residual = 0;
     _steadyTicks = 0;
     _input = _next = _second = _third = _delayed = _normalBatch = 0;

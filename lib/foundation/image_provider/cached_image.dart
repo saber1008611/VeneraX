@@ -49,7 +49,7 @@ class CachedImageProvider
   final (int, int)? coverPixels;
 
   @override
-  CachedImageProvider withCoverSize((int, int)? size) => CachedImageProvider(
+  CachedImageProvider withCoverSize((int, int)? size) => _GridImageProvider(
     url,
     headers: headers,
     sourceKey: sourceKey,
@@ -248,4 +248,24 @@ class CachedImageProvider
 
   @override
   String? get fallbackUrl => url;
+
+  @override
+  String? get gridCoverUrl => listCover == null ? url : null;
+}
+
+// The cache checks the same provider repeatedly while it is queued, inserted
+// and painted. Build its potentially long cloud key once per sized provider.
+class _GridImageProvider extends CachedImageProvider {
+  _GridImageProvider(
+    super.url, {
+    super.headers,
+    super.sourceKey,
+    super.cid,
+    super.fallbackToLocalCover,
+    super.coverPixels,
+    super.listCover,
+  });
+
+  @override
+  late final String key = super.key;
 }

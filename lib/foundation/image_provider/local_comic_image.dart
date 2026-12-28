@@ -24,6 +24,10 @@ class LocalComicImageProvider
   final LocalComic comic;
 
   @override
+  String? get gridCoverUrl =>
+      comic.directory.isEmpty ? null : 'file://${comic.coverFile.path}';
+
+  @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     // A placeholder for a queued download task (merged into the local comics
     // grid before it is scheduled) has no directory yet. Its `baseDir` would

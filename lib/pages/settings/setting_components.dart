@@ -89,6 +89,9 @@ class _SwitchSettingState extends State<_SwitchSetting> {
                     );
                   } else {
                     appdata.settings[widget.settingKey] = value;
+                    if (widget.settingKey == 'checkUpdateOnStart') {
+                      appdata.settings.markTouched(widget.settingKey);
+                    }
                   }
                 });
                 appdata.saveData().then((_) {
@@ -987,7 +990,10 @@ class _MultiPagesFilter extends StatefulWidget {
     required this.title,
     required this.settingsIndex,
     required this.pages,
+    this.excludedKeys = const {},
   });
+
+  final Set<String> excludedKeys;
 
   final String title;
 
@@ -1007,6 +1013,7 @@ class _MultiPagesFilterState extends State<_MultiPagesFilter> {
   void initState() {
     keys = List.from(appdata.settings[widget.settingsIndex]);
     keys.remove("");
+    keys.removeWhere(widget.excludedKeys.contains);
     super.initState();
   }
 

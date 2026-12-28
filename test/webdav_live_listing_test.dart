@@ -192,6 +192,60 @@ void main() {
     expect(result.data.first.tags, ['tag-2']);
   });
 
+  test('indexed counts exclude live-only and provisional rows after changes', () {
+    final cache = WebDavLibraryCache.instance;
+    const key = 'library';
+    const roots = ['/books/'];
+    cache.addPageMemberships(key, {'live': roots.first});
+    cache.replaceRootDirectoryIndex(
+      key,
+      const WebDavLibraryRootIndex(
+        rootPath: '/other/',
+        directories: [WebDavLibraryRemoteDirectory(id: 'blank', sortIndex: 1)],
+      ),
+    );
+    expect(cache.count(key), 0);
+    expect(cache.count(key, roots: roots), 0);
+    cache.upsertSnapshot(
+      key,
+      const WebDavLibraryCachedComic(
+        id: 'live',
+        sortIndex: 2,
+        title: 'Ready',
+        author: '',
+        tags: [],
+        cover: '',
+        snapshot: {'formatVersion': webDavLibrarySnapshotFormatVersion},
+        remoteETag: null,
+        remoteModifiedAt: null,
+      ),
+    );
+    expect(cache.count(key, roots: roots), 1);
+    cache.addPageMemberships(key, {'live': '/other/'});
+    expect(cache.count(key, roots: ['/books/', '/other/']), 1);
+    expect(cache.count(key), 1);
+    cache.invalidateSnapshots(key);
+    expect(cache.count(key, roots: roots), 0);
+    expect(cache.page(key, roots: roots, page: 1, pageSize: 20), isEmpty);
+  });
+
+  test('live membership dedup respects library, root and index replacement', () {
+    final cache = WebDavLibraryCache.instance;
+    const page = {'book': '/books/'};
+    cache.addPageMemberships('a', page);
+    cache.addPageMemberships('a', page);
+    cache.addPageMemberships('b', page);
+    expect(cache.rootOfComic('a', 'book'), '/books/');
+    expect(cache.rootOfComic('b', 'book'), '/books/');
+    cache.replaceRootDirectoryIndex(
+      'a',
+      const WebDavLibraryRootIndex(rootPath: '/books/', directories: []),
+    );
+    expect(cache.rootOfComic('a', 'book'), isNull);
+    cache.addPageMemberships('a', page);
+    expect(cache.rootOfComic('a', 'book'), '/books/');
+  });
+
   test('same virtual path in two libraries resolves each natural cover', () async {
     FakeLibraryStore files(List<String> names) => FakeLibraryStore({
       '/root/': [

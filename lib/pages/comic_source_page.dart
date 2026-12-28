@@ -7,7 +7,6 @@ import 'package:url_launcher/url_launcher_string.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
-import 'package:venera/foundation/comic_collection_store.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_source/source_library.dart';
 import 'package:venera/foundation/comic_source_update_tasks.dart';
@@ -152,7 +151,7 @@ class ComicSourcePage extends StatelessWidget {
   /// the number of sources with a pending update, or -1 if every enabled
   /// library failed to fetch.
   static Future<int> checkComicSourceUpdate() async {
-    if (ComicSource.all().isEmpty) {
+    if (ComicSourceManager().scriptSources.isEmpty) {
       return 0;
     }
     final libraries = ComicSourceLibraryManager.enabled();
@@ -222,7 +221,7 @@ class ComicSourcePage extends StatelessWidget {
     // update library already offers; only a hint for the explicit switch flow.
     var newerElsewhere = <String, ({String libraryId, String version})>{};
 
-    for (var source in ComicSource.all()) {
+    for (final source in manager.scriptSources) {
       final offered = offeredBy[source.key];
       final prov = manager.provenanceFor(source.key) ?? SourceProvenance();
       final originId = prov.originId;
@@ -419,12 +418,8 @@ class _BodyState extends State<_Body> {
   /// The sources this screen manages: the native WebDAV library and comic
   /// collection sources have no script to edit/update/delete, so they never
   /// appear here — they are managed through their own screens instead.
-  List<ComicSource> _managedSources() => ComicSource.all()
-      .where(
-        (e) =>
-            !ComicCollectionStore.isCollectionSourceKey(e.key),
-      )
-      .toList();
+  List<ComicSource> _managedSources() =>
+      ComicSourceManager().scriptSources.toList();
 
   void _enterSortMode() {
     final sources = _managedSources();
@@ -873,7 +868,7 @@ void _validatePages() {
   List categoryPages = appdata.settings['categories'];
   List networkFavorites = appdata.settings['favorites'];
 
-  var totalExplorePages = ComicSource.all()
+  var totalExplorePages = ComicSourceManager().scriptSources
       .map((e) => e.explorePages.map((e) => e.title))
       .expand((element) => element)
       .toList();

@@ -266,7 +266,18 @@ class _PendingCover extends StatefulWidget {
 class _PendingCoverState extends State<_PendingCover> {
   static final _waiting = <_PendingCoverState>{};
   static int? _callback;
+  static int _started = 0;
   bool _ready = false;
+
+  // A cold first layout can build two entire viewports before the first
+  // scroll notification. Share the same allowance with the queued cells.
+  static bool get _hasRoom => _started < (CoverActivity.moving ? 1 : 4);
+
+  static void _chargeStart() {
+    if (_started++ == 0) {
+      SchedulerBinding.instance.addPostFrameCallback((_) => _started = 0);
+    }
+  }
 
   static void _schedule() {
     if (_waiting.isNotEmpty) {
@@ -278,18 +289,22 @@ class _PendingCoverState extends State<_PendingCover> {
     _callback = null;
     final moving = CoverActivity.moving;
     final cache = PaintingBinding.instance.imageCache;
-    var slots = moving ? 1 : 4;
-    while (slots > 0 && _waiting.isNotEmpty) {
+    var checks = math.min(_waiting.length, 4);
+    while (checks-- > 0 && _hasRoom) {
       final cell = _waiting.first;
-      if (moving && !cache.containsKey(cell.widget.image.image)) {
-        if (cache.pendingImageCount >= 8 ||
-            Scrollable.recommendDeferredLoadingForContext(cell.context)) {
-          break;
+      final cached = cache.containsKey(cell.widget.image.image);
+      if (moving && !cached) {
+        if (cache.pendingImageCount >= 8) break;
+        if (Scrollable.recommendDeferredLoadingForContext(cell.context)) {
+          // A fast fling in one viewport must not block a second grid.
+          _waiting.remove(cell);
+          _waiting.add(cell);
+          continue;
         }
       }
       _waiting.remove(cell);
+      if (!cached) _chargeStart();
       cell.setState(() => cell._ready = true);
-      slots--;
     }
     _schedule();
   }
@@ -297,12 +312,15 @@ class _PendingCoverState extends State<_PendingCover> {
   void _resolve() {
     _waiting.remove(this);
     // All GridCover implementations use the sized provider as the key.
-    _ready = !CoverActivity.moving ||
-        PaintingBinding.instance.imageCache.containsKey(widget.image.image);
-    if (!_ready) {
-      _waiting.add(this);
-      _schedule();
+    _ready = PaintingBinding.instance.imageCache.containsKey(widget.image.image);
+    if (_ready) return;
+    if (!CoverActivity.moving && _waiting.isEmpty && _hasRoom) {
+      _chargeStart();
+      _ready = true;
+      return;
     }
+    _waiting.add(this);
+    _schedule();
   }
 
   @override

@@ -1,6 +1,11 @@
 import 'dart:math' as math;
-import 'dart:ui' show TargetImageSize;
+import 'dart:ui' show ImmutableBuffer, TargetImageSize;
+
 import 'package:flutter/material.dart';
+import 'package:venera/foundation/cache_manager.dart';
+import 'package:venera/foundation/download_cbz.dart';
+
+import 'avif_fallback.dart';
 import 'base_image_provider.dart';
 import 'cloud_grid_cover.dart';
 import 'cover_activity.dart';
@@ -33,6 +38,48 @@ mixin CoverDecode<T extends BaseImageProvider<T>> on BaseImageProvider<T>
   }
 
   static final _decodes = CoverFrameBudget();
+
+  /// Opt in only when the provider's regular lookup uses a cover file.
+  /// Page favorites and unresolved history items have their own precedence.
+  String? get gridCoverUrl => null;
+
+  @override
+  Future<ImmutableBuffer?>? loadGridBuffer() {
+    if (coverPixels == null) return null;
+    final url = gridCoverUrl;
+    if (url == null || url.isEmpty || url.startsWith(DownloadCbz.prefix)) {
+      return null;
+    }
+    if (AvifFallbackRegistry.instance.hasFailed(url)) return null;
+    return _openGridFile(url);
+  }
+
+  Future<ImmutableBuffer?> _openGridFile(String url) async {
+    try {
+      String? path;
+      if (url.startsWith('file://')) {
+        path = url.substring(7);
+      } else {
+        final manager = CacheManager.instance;
+        if (manager == null) return null;
+        final key = diskCacheKey;
+        if (cloudGrid) {
+          path = (await manager.findCache(CloudGridCover.smallKey(key)))?.path;
+        }
+        path ??= (await manager.findCache(key))?.path;
+      }
+      if (path == null) return null;
+      // As in Flutter's FileImage, avoid a full Dart byte array followed by
+      // a second copy into ImmutableBuffer for every cached tile.
+      final buffer = await ImmutableBuffer.fromFilePath(path);
+      if (buffer.length > 0) return buffer;
+      buffer.dispose();
+    } on Exception {
+      // A cache clear, rename, or inaccessible path can race a lookup.
+      // Re-enter the normal loader, which can refresh or scan for a cover.
+    }
+    return null;
+  }
 
   @override
   Future<void>? waitForDecodeSlot() =>

@@ -154,7 +154,7 @@ class _ExploreSettingsState extends State<ExploreSettings> {
                 '_aggregated_': "Aggregated".tl,
                 ...(() {
                   var map = <String, String>{};
-                  for (var c in ComicSource.all()) {
+                  for (final c in ComicSourceManager().scriptSources) {
                     map[c.key] = c.name;
                   }
                   return map;
@@ -380,15 +380,26 @@ class _ManageBlockListViewState extends State<_ManageBlockListView> {
 
 Widget setExplorePagesWidget() {
   var pages = <String, String>{};
-  for (var c in ComicSource.all()) {
+  for (final c in ComicSourceManager().scriptSources) {
     for (var page in c.explorePages) {
       pages[page.title] = page.title.ts(c.key);
     }
   }
+  // Older releases saved cloud tabs by title. Include unavailable accounts,
+  // but preserve unrelated script settings and scripts with the same title.
+  final manager = ComicSourceManager();
+  final cloudTitles = <String>{
+    WebDavLibrarySource.explorePageTitle,
+    for (final library in RemoteComicLibraryRegistry.read()) library.name,
+    for (final source in manager.all())
+      if (manager.isRuntimeSourceKey(source.key))
+        for (final page in source.explorePages) page.title,
+  }..removeAll(pages.keys);
   return _MultiPagesFilter(
     title: "Explore Pages".tl,
     settingsIndex: "explore_pages",
     pages: pages,
+    excludedKeys: cloudTitles,
   );
 }
 

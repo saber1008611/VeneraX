@@ -211,24 +211,37 @@ class WebDavLibraryCache {
     }
   }
 
+  // Live listings may have memberships without a snapshot. The count must
+  // select the same ready comics as the grid, including overlapping roots.
+  String _pageSource(bool hasRoots, List<String>? roots) => '''
+    FROM webdav_library_comics c
+    ${hasRoots ? 'INNER JOIN webdav_library_root_membership m ON m.config_key = c.config_key AND m.comic_id = c.id' : ''}
+    WHERE c.config_key = ?
+    AND c.snapshot_json IS NOT NULL
+    ${roots == null ? '' : 'AND m.root_path IN (${List.filled(roots.length, '?').join(', ')})'}
+  ''';
+
+  // Avoid repeating a full join for every 20 books while scrolling one
+  // indexed folder. Invalidate on changes to either side of the join.
+  (String, String, int)? _lastFolderCount;
+
   int count(String configKey, {Iterable<String>? roots}) {
     final rootList = roots?.toList(growable: false);
     if (rootList != null && rootList.isEmpty) return 0;
+    final db = _database;
+    final root = rootList?.length == 1 ? rootList!.first : null;
+    final last = _lastFolderCount;
+    if (last != null && last.$1 == configKey && last.$2 == root) {
+      return last.$3;
+    }
     final hasRoots = rootList != null || _hasRootMembership(configKey);
-    return _database.select(
-          hasRoots
-              ? '''
-                SELECT COUNT(DISTINCT comic_id) AS count
-                FROM webdav_library_root_membership
-                WHERE config_key = ?${rootList == null ? '' : ' AND root_path IN (${List.filled(rootList.length, '?').join(', ')})'};
-                '''
-              : '''
-                SELECT COUNT(*) AS count FROM webdav_library_comics
-                WHERE config_key = ? AND snapshot_json IS NOT NULL;
-                ''',
-          [configKey, ...?rootList],
-        ).single['count']
-        as int;
+    final column = hasRoots && root == null ? 'DISTINCT c.id' : '*';
+    final result = db.select(
+      'SELECT COUNT($column) AS count ${_pageSource(hasRoots, rootList)}',
+      [configKey, ...?rootList],
+    ).single['count'] as int;
+    if (root != null) _lastFolderCount = (configKey, root, result);
+    return result;
   }
 
   List<WebDavLibraryCachedComic> page(
@@ -256,11 +269,7 @@ class WebDavLibraryCache {
         .select(
           '''
           SELECT ${distinct ? 'DISTINCT ' : ''}$columns
-          FROM webdav_library_comics c
-          ${hasRoots ? 'INNER JOIN webdav_library_root_membership m ON m.config_key = c.config_key AND m.comic_id = c.id' : ''}
-          WHERE c.config_key = ?
-          AND c.snapshot_json IS NOT NULL
-          ${rootList == null ? '' : 'AND m.root_path IN (${List.filled(rootList.length, '?').join(', ')})'}
+          ${_pageSource(hasRoots, rootList)}
           ORDER BY c.sort_index
           LIMIT ? OFFSET ?;
           ''',
@@ -387,6 +396,7 @@ class WebDavLibraryCache {
     String configKey,
     List<WebDavLibraryRemoteDirectory> directories,
   ) {
+    _lastFolderCount = null;
     final db = _database;
     db.execute('BEGIN IMMEDIATE;');
     try {
@@ -473,6 +483,8 @@ class WebDavLibraryCache {
     String configKey,
     WebDavLibraryRootIndex index,
   ) {
+    _lastFolderCount = null;
+    _liveMemberships.clear();
     final db = _database;
     db.execute('BEGIN IMMEDIATE;');
     try {
@@ -531,6 +543,7 @@ class WebDavLibraryCache {
   }
 
   void addRootMembership(String configKey, String rootPath, String comicId) {
+    _lastFolderCount = null;
     _database.execute(
       '''
       INSERT OR IGNORE INTO webdav_library_root_membership(config_key, root_path, comic_id)
@@ -540,17 +553,32 @@ class WebDavLibraryCache {
     );
   }
 
-  /// One atomic insert for a live listing page (at most 20 comics).
+  // A repeated visit to a live page should not start a write transaction.
+  // Remember only successfully registered identities, never the covers.
+  final _liveMemberships = <(String, String, String)>{};
+
   void addPageMemberships(String configKey, Map<String, String> rootsById) {
     if (rootsById.isEmpty) return;
-    final rows = List.filled(rootsById.length, '(?, ?, ?)').join(', ');
-    _database.execute(
+    final db = _database;
+    final missing = <(String, String, String)>[];
+    for (final pair in rootsById.entries) {
+      final key = (configKey, pair.value, pair.key);
+      if (!_liveMemberships.contains(key)) missing.add(key);
+    }
+    if (missing.isEmpty) return;
+    final rows = List.filled(missing.length, '(?, ?, ?)').join(', ');
+    db.execute(
       'INSERT OR IGNORE INTO webdav_library_root_membership'
       '(config_key, root_path, comic_id) VALUES $rows',
       [
-        for (final pair in rootsById.entries) ...[configKey, pair.value, pair.key],
+        for (final key in missing) ...[key.$1, key.$2, key.$3],
       ],
     );
+    _lastFolderCount = null;
+    _liveMemberships.addAll(missing);
+    while (_liveMemberships.length > 2048) {
+      _liveMemberships.remove(_liveMemberships.first);
+    }
   }
 
   void markRootFailure(String configKey, String rootPath, String error) {
@@ -605,6 +633,7 @@ class WebDavLibraryCache {
   ).isNotEmpty;
 
   void upsertSnapshot(String configKey, WebDavLibraryCachedComic comic) {
+    _lastFolderCount = null;
     _database.execute(
       '''
       INSERT INTO webdav_library_comics (
@@ -641,6 +670,7 @@ class WebDavLibraryCache {
   /// Keeps the comic row (and its metadata/history identity) but forces the
   /// next details request to rebuild the snapshot from the live folder.
   void invalidateSnapshots(String configKey) {
+    _lastFolderCount = null;
     _database.execute(
       '''
       UPDATE webdav_library_comics
@@ -681,6 +711,8 @@ class WebDavLibraryCache {
   }
 
   void clear(String configKey) {
+    _lastFolderCount = null;
+    _liveMemberships.clear();
     final db = _database;
     db.execute('BEGIN IMMEDIATE;');
     try {
@@ -704,6 +736,8 @@ class WebDavLibraryCache {
   void resetForTesting() => _close();
 
   void _close() {
+    _lastFolderCount = null;
+    _liveMemberships.clear();
     final path = _dbPath;
     if (path != null) DatabaseGateway.instance.closeManaged(path);
     _db = null;

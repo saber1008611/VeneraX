@@ -700,6 +700,7 @@ class ComicListState extends State<ComicList> {
           if (res.data.isEmpty) {
             setState(() {
               _data[page] = const [];
+              if (res.subData is int) _maxPage = res.subData;
               _maxPage ??= page;
             });
           } else {
@@ -740,7 +741,7 @@ class ComicListState extends State<ComicList> {
       }
     } finally {
       if (mounted && generation == _generation) {
-        _loading[page] = false;
+        _loading.remove(page);
         _publishPagination();
         storeState();
       }
@@ -751,7 +752,8 @@ class ComicListState extends State<ComicList> {
     var res = await widget.loadNext!(_nextUrl);
     if (!mounted || generation != _generation) return;
     _data[_data.length + 1] = res.data;
-    if (res.subData == null) {
+    // Do not loop on an empty response that repeats the same cursor.
+    if (res.subData == null || (res.data.isEmpty && res.subData == _nextUrl)) {
       _maxPage = _data.length;
     } else {
       _nextUrl = res.subData;
@@ -863,6 +865,7 @@ class ComicListState extends State<ComicList> {
   var _visibleComics = <Comic>[];
   final _pageStarts = <(int, int)>[];
   int? _tailPage;
+  int? _queuedAfter;
 
   void _refilter() => setState(_clearGrids);
 
@@ -870,16 +873,28 @@ class ComicListState extends State<ComicList> {
     _visibleComics = <Comic>[];
     _pageStarts.clear();
     _tailPage = null;
+    _queuedAfter = null;
   }
 
+  bool _canLoadAfter(int page) =>
+      page == _tailPage &&
+      _error == null &&
+      (_maxPage == null || page < _maxPage!) &&
+      !_data.containsKey(page + 1) &&
+      _loading.isEmpty;
+
+  // Page loaders can synchronously read a directory index or invoke a JS
+  // source before their first await. Keep that work out of the scroll/layout
+  // callback, and merge the last-tile, prefetch and empty-page triggers.
   void _loadAfter(int page) {
-    if (!mounted ||
-        page != _tailPage ||
-        _error != null ||
-        (_maxPage != null && page >= _maxPage!)) {
-      return;
-    }
-    _loadPage(page + 1);
+    if (_queuedAfter == page || !_canLoadAfter(page)) return;
+    final generation = _generation;
+    _queuedAfter = page;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _generation || _queuedAfter != page) return;
+      _queuedAfter = null;
+      if (_canLoadAfter(page)) _loadPage(page + 1);
+    });
   }
 
   // All continuous sources share one lazy sliver. A sliver per response
@@ -894,12 +909,7 @@ class ComicListState extends State<ComicList> {
       _tailPage = page;
     }
     final last = pages.last;
-    if (_pageStarts.lastOrNull?.$1 != last && _error == null) {
-      final generation = _generation;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && generation == _generation) _loadAfter(last);
-      });
-    }
+    if (_pageStarts.lastOrNull?.$1 != last) _loadAfter(last);
     if (widget.enableSelection || widget.menuBuilder != null) {
       return KeyedSubtree(
         key: _firstGrid,
@@ -1015,6 +1025,15 @@ class ComicListState extends State<ComicList> {
         return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             if (notification.depth != 0) return false;
+            // The last tile only enters the cache one screen ahead. Request
+            // page metadata earlier so a fling does not hit a temporary end.
+            // This does not expand the grid or start loading offscreen images.
+            if (notification is ScrollUpdateNotification &&
+                (notification.scrollDelta ?? 0) > 0 &&
+                notification.metrics.extentAfter <=
+                    2 * notification.metrics.viewportDimension) {
+              _loadAfter(lastPage);
+            }
             if (notification is ScrollUpdateNotification ||
                 notification is ScrollEndNotification) {
               _syncVisiblePage(notification.metrics.pixels);
@@ -1069,6 +1088,7 @@ class ComicListState extends State<ComicList> {
                             setState(() {
                               _error = null;
                             });
+                            _loadAfter(lastPage);
                           },
                           child: Text("Retry".tl),
                         ),

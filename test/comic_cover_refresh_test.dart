@@ -51,6 +51,36 @@ class _GridDecoder extends CachedImageProvider {
   }
 }
 
+class _GridFileProbe extends CachedImageProvider {
+  _GridFileProbe(super.url, this.fallback, {super.sourceKey = _sourceKey})
+      : super(coverPixels: (24, 36));
+
+  final Uint8List fallback;
+  final loads = <String>[];
+
+  @override
+  Future<Uint8List> load(chunkEvents, checkStop) async {
+    loads.add(url);
+    return fallback;
+  }
+
+  // Bypass the in-memory image cache so each call exercises disk lookup.
+  Future<(int, int)> decodeFrame() async {
+    final stream = loadImage(this, ui.instantiateImageCodecWithSize);
+    final frame = Completer<(int, int)>();
+    final listener = ImageStreamListener((info, _) {
+      frame.complete((info.image.width, info.image.height));
+      info.dispose();
+    }, onError: frame.completeError);
+    stream.addListener(listener);
+    try {
+      return await frame.future.timeout(const Duration(seconds: 5));
+    } finally {
+      stream.removeListener(listener);
+    }
+  }
+}
+
 ComicDetails _details() => ComicDetails.fromJson({
   'title': 'Cached comic',
   'cover': _coverUrl,
@@ -221,6 +251,59 @@ void main() {
     expect(small, isNot(_provider.forCover(600, 900)));
     expect(small.diskCacheKey, _provider.diskCacheKey);
   });
+
+  testWidgets(
+    'grid files decode directly, prefer cloud previews and fall back on a miss',
+    (tester) async {
+      Future<Uint8List> png(int width, int height) async {
+        final image = await createTestImage(width: width, height: height);
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        return bytes!.buffer.asUint8List();
+      }
+
+      final local = File('${root.path}/grid-${defaultTargetPlatform.name}.png');
+      late _GridFileProbe disk, cloud, file;
+      await tester.runAsync(() async {
+        final original = await png(48, 72);
+        final fallback = await png(8, 10);
+        disk = _GridFileProbe('https://example.invalid/grid.png', fallback);
+        cloud = _GridFileProbe(
+          'webdav-cover:grid',
+          fallback,
+          sourceKey: 'remote_library_test',
+        );
+        file = _GridFileProbe('file://${local.path}', fallback);
+        await local.writeAsBytes(original);
+        await cache.writeCache(disk.diskCacheKey, original);
+        await cache.writeCache(cloud.diskCacheKey, original);
+        await cache.writeCache(
+          CloudGridCover.smallKey(cloud.diskCacheKey),
+          await png(12, 18),
+        );
+      });
+
+      Future<void> check(_GridFileProbe probe, (int, int) size, int loads) async {
+        await tester.pump(); // Give each decode a fresh frame budget.
+        expect(await tester.runAsync(probe.decodeFrame), size);
+        expect(probe.loads, hasLength(loads), reason: probe.url);
+      }
+
+      await check(disk, (24, 36), 0);
+      await check(file, (24, 36), 0);
+      await check(cloud, (12, 18), 0);
+      await tester.runAsync(() async {
+        await cache.delete(CloudGridCover.smallKey(cloud.diskCacheKey));
+        await cache.delete(disk.diskCacheKey);
+      });
+      await check(cloud, (24, 36), 0);
+      await check(disk, (8, 10), 1);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
+  );
 
   testWidgets('history refresh evicts grid variants', (tester) async {
     final image = HistoryImageProvider(
@@ -671,6 +754,112 @@ void main() {
     );
   }
 
+  testWidgets('prefetch starts before the last tile and drops stale responses', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    final key = GlobalKey<ComicListState>();
+    final calls = <int>[];
+    final slow = Completer<Res<List<Comic>>>();
+    List<Comic> page(int n) => List.generate(
+      60,
+      (i) => Comic('Book', '', '$n-$i', null, const [], '', _sourceKey, null, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ComicList(
+            key: key,
+            controller: controller,
+            showPageSelector: false,
+            forceContinuous: true,
+            loadPage: (n) async {
+              calls.add(n);
+              if (n == 2) return slow.future;
+              return Res(page(n), subData: 3);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final metrics = controller.position;
+    expect(calls, [1]);
+    controller.jumpTo(metrics.maxScrollExtent - metrics.viewportDimension * 1.85);
+    await tester.pump();
+    expect(calls, [1, 2]);
+    expect(
+      tester.widgetList<ComicTile>(find.byType(ComicTile, skipOffstage: false))
+          .any((tile) => tile.comic.id == '1-59'),
+      isFalse,
+    );
+    controller.jumpTo(metrics.maxScrollExtent);
+    await tester.pump();
+    expect(calls, [1, 2]);
+    key.currentState!.jumpToPage(3);
+    await tester.pump();
+    slow.complete(Res(page(2), subData: 3));
+    await tester.pumpAndSettle();
+    expect(calls, [1, 2, 3]);
+    expect((key.currentState!.state['data'] as Map).keys, [3]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  testWidgets('empty batches advance once and errors wait for manual retry', (
+    tester,
+  ) async {
+    final calls = <int>[];
+    final controller = ScrollController();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ComicList(
+            controller: controller,
+            showPageSelector: false,
+            forceContinuous: true,
+            loadPage: (page) async {
+              calls.add(page);
+              if (page == 1) return const Res(<Comic>[], subData: 3);
+              if (page == 2 && calls.length == 2) return const Res.error('retry');
+              return Res([
+                Comic('Book', '', '$page', null, const [], '', _sourceKey, null, null),
+              ], subData: 3);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(calls, [1, 2]);
+    await tester.tap(find.byType(OutlinedButton).last);
+    await tester.pumpAndSettle();
+    expect(calls, [1, 2, 2, 3]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  testWidgets('an empty repeated cursor ends continuous loading', (tester) async {
+    final calls = <String?>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ComicList(
+            showPageSelector: false,
+            forceContinuous: true,
+            loadNext: (token) async {
+              calls.add(token);
+              return Res(<Comic>[], subData: calls.length < 3 ? 'same' : null);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(calls, [null, 'same']);
+    expect(find.byType(SliverListLoadingIndicator), findsNothing);
+  });
+
   testWidgets(
     'custom menus preserve grid state and track both directions',
     (tester) async {
@@ -692,8 +881,10 @@ void main() {
               loadPage: (page) async {
                 calls.add(page);
                 return Res(
+                  // Leave more than two screens of data after entering page
+                  // two, including when the desktop grid has five columns.
                   List.generate(
-                    30,
+                    45,
                     (index) => Comic(
                       'Book $page-$index',
                       '',
@@ -722,9 +913,9 @@ void main() {
       expect(calls, [1, 2]);
       expect(tester.state(firstGrid), same(firstState));
       expect(tester.renderObject(find.byType(SliverGrid)), same(grid));
-      expect(tester.widget<SliverGridComics>(firstGrid).comics, hasLength(60));
+      expect(tester.widget<SliverGridComics>(firstGrid).comics, hasLength(90));
       final layout = grid.gridDelegate.getLayout(grid.constraints);
-      controller.jumpTo(layout.getGeometryForChildIndex(30).scrollOffset + 10);
+      controller.jumpTo(layout.getGeometryForChildIndex(45).scrollOffset + 10);
       await tester.pumpAndSettle();
       expect(pagination.page, 2);
       controller.jumpTo(0);

@@ -1858,10 +1858,8 @@ class _ComicSourceWidgetState extends State<_ComicSourceWidget> {
   /// Script sources only — the built-in WebDAV libraries and collections are
   /// hidden from the Comic Source management surface, so they must not inflate
   /// the count either.
-  static List<String> _scriptSourceNames() => ComicSource.all()
-      .where((e) => !ComicCollectionStore.isCollectionSourceKey(e.key))
-      .map((e) => e.name)
-      .toList();
+  static List<String> _scriptSourceNames() =>
+      ComicSourceManager().scriptSources.map((e) => e.name).toList();
 
   @override
   void initState() {

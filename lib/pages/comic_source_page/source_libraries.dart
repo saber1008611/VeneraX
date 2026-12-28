@@ -463,7 +463,7 @@ class _SourceLibrariesPageState extends State<SourceLibrariesPage> {
   /// current offering provenance).
   int _sourceCountFor(ComicSourceLibrary library) {
     var count = 0;
-    for (final source in ComicSource.all()) {
+    for (final source in ComicSourceManager().scriptSources) {
       final prov = ComicSourceManager().provenanceFor(source.key);
       if (prov == null) continue;
       if (prov.originId == library.id || prov.libraryIds.contains(library.id)) {

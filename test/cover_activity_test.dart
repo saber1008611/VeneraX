@@ -98,6 +98,44 @@ void main() {
     variant: platforms,
   );
 
+  testWidgets('cold grids share the frame limit and skip disposed rows', (
+    tester,
+  ) async {
+    final starts = <String>[];
+    final cache = PaintingBinding.instance.imageCache;
+    addTearDown(() {
+      cache.clear();
+      cache.clearLiveImages();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Column(
+          children: [
+            for (var row = 0; row < 2; row++)
+              Row(
+                children: [
+                  for (var i = 0; i < 7; i++)
+                    SizedBox(
+                      width: 48,
+                      height: 60,
+                      child: comicCoverImage(
+                        _SourceCover('cold-$row-$i', starts),
+                      ),
+                    ),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+    expect(starts, hasLength(4));
+    await tester.pump(const Duration(milliseconds: 7));
+    expect(starts, hasLength(8));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    expect(starts, hasLength(8));
+  }, variant: platforms);
+
   testWidgets('the thumb follows a jump and still receives a drag', (
     tester,
   ) async {

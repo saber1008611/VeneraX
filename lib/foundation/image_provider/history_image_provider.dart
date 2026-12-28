@@ -30,6 +30,15 @@ class HistoryImageProvider
   final History history;
 
   @override
+  String? get gridCoverUrl {
+    if (history.type == ComicType.local) return null;
+    final url = history.cover;
+    return url.contains('/') || WebDavLibrarySource.isEncodedImageKey(url)
+        ? url
+        : null;
+  }
+
+  @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     var url = history.cover;
     // A local cover is relative to the comic directory and may sit inside a

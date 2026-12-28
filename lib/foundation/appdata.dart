@@ -389,6 +389,12 @@ class Appdata with Init, ChangeNotifier {
       // Comic lists scroll continuously by default now (seamless endless
       // scroll without the page selector bar); an explicit choice survives.
       final touchedForList = settings['touchedSettings'];
+      // Older builds saved the old default for every user. The switch now
+      // records an explicit choice so subsequent starts preserve opt-ins.
+      if (touchedForList is List &&
+          !touchedForList.contains('checkUpdateOnStart')) {
+        settings['checkUpdateOnStart'] = false;
+      }
       if (touchedForList is List &&
           !touchedForList.contains('comicListDisplayMode')) {
         settings['comicListDisplayMode'] = 'continuous';
@@ -505,7 +511,7 @@ class Settings with ChangeNotifier {
     'minimizeToTray': false, // Windows 关闭窗口时最小化到系统托盘
     'enableLongPressToZoom': true,
     'longPressZoomPosition': "press", // press, center
-    'checkUpdateOnStart': true,
+    'checkUpdateOnStart': false,
     'autoCleanHistoryDays': '0', // retention days; '0' keeps history forever
     'clearReadingProgressOnSingleHistoryDelete': false,
     'limitImageWidth': true,

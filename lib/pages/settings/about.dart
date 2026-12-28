@@ -211,24 +211,21 @@ _GithubUpdateConfig _readGithubUpdateConfig() {
   );
 }
 
-Map<String, String> _buildGithubHeaders(
-  _GithubUpdateConfig config, {
-  bool binary = false,
-}) {
-  return {
-    "Accept": binary ? "application/octet-stream" : "application/vnd.github+json",
-  };
-}
-
 // --- Fetch & Compare ---
 
 Future<_GitHubRelease> _fetchLatestRelease(_GithubUpdateConfig config) async {
   final url =
       "https://api.github.com/repos/${config.owner}/${config.repo}/releases/latest";
-  final response = await AppDio().get(
-    url,
-    options: Options(headers: _buildGithubHeaders(config)),
-  );
+  final client = createUpdateClient();
+  final Response response;
+  try {
+    response = await client.get(
+      url,
+      options: Options(headers: const {'Accept': 'application/vnd.github+json'}),
+    );
+  } finally {
+    client.close(force: true);
+  }
   if (response.statusCode != 200) {
     throw Exception("Failed to get release info from GitHub".tl);
   }
@@ -248,7 +245,8 @@ Future<_GitHubRelease> _fetchLatestRelease(_GithubUpdateConfig config) async {
       var name = asset['name']?.toString();
       var apiUrl = asset['url']?.toString();
       var browserUrl = asset['browser_download_url']?.toString();
-      if (name == null || name.isEmpty || apiUrl == null || apiUrl.isEmpty ||
+      if (name == null || name.isEmpty || name.contains(RegExp(r'[/\\:]')) ||
+          name == '.' || name == '..' || apiUrl == null || apiUrl.isEmpty ||
           browserUrl == null || browserUrl.isEmpty) {
         continue;
       }
@@ -298,16 +296,22 @@ Future<List<GuideBlock>> _fetchChangelog(
       "/${release.tag}/release-notes/${release.tag}.$lang.md";
 
   Future<String?> fetch(String lang) async {
+    final client = createUpdateClient();
     try {
-      final response = await AppDio().get(
+      final response = await client.get(
         rawUrl(lang),
-        options: Options(responseType: ResponseType.plain),
+        options: Options(
+          responseType: ResponseType.plain,
+          receiveTimeout: const Duration(seconds: 3),
+        ),
       );
       if (response.statusCode != 200) return null;
       final body = response.data?.toString() ?? "";
       return body.trim().isEmpty ? null : body;
     } catch (_) {
       return null;
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -359,16 +363,6 @@ Future<void> checkUpdateUi([
                 cancelToken: cancelToken, onProgress: onProgress,
               );
               final path = downloaded.path;
-              try {
-                if (cancelToken.isCancelled) throw cancelToken.cancelError!;
-                if (!await _verifyDigestIfNeeded(path, asset.digest)) {
-                  throw StateError('Update package verification failed'.tl);
-                }
-                if (cancelToken.isCancelled) throw cancelToken.cancelError!;
-              } catch (_) {
-                await _discardUpdateAttempt(downloaded.directory);
-                rethrow;
-              }
               return PreparedAppUpdate(
                 install: () => _installDownloadedUpdate(release, asset, path),
                 discard: () => _discardUpdateAttempt(downloaded.directory),
@@ -467,14 +461,17 @@ Future<({String path, Directory directory})> _downloadUpdateAsset(
   // A canceled attempt may still be closing its stream when a retry starts.
   final attemptDir = await updatesDir.createTemp('download-');
   final destination = File(FilePath.join(attemptDir.path, asset.name));
+  final client = createUpdateClient();
   try {
-    await downloadAppUpdate(
-      dio: AppDio(),
-      url: asset.browserDownloadUrl,
+    await downloadReleaseAsset(
+      dio: client,
+      repository: '${config.owner}/${config.repo}',
+      browserUrl: asset.browserDownloadUrl,
+      apiUrl: asset.apiUrl,
+      digest: asset.digest,
       destination: destination,
       cancelToken: cancelToken,
       onProgress: onProgress,
-      headers: _buildGithubHeaders(config, binary: true),
       expectedSize: asset.size,
     );
   } catch (e, s) {
@@ -482,10 +479,15 @@ Future<({String path, Directory directory})> _downloadUpdateAsset(
       Log.error("Update Download", e.toString(), s);
     }
     await _discardUpdateAttempt(attemptDir);
+    if (e is UpdateVerificationException) {
+      throw StateError('Update package verification failed'.tl);
+    }
     if (e is FileSystemException) {
       throw StateError('Could not save the update. Check free space and folder access'.tl);
     }
     rethrow;
+  } finally {
+    client.close(force: true);
   }
   return (path: destination.path, directory: attemptDir);
 }
@@ -498,18 +500,6 @@ Future<void> _discardUpdateAttempt(Directory directory) async {
   }
 }
 
-// --- Verification ---
-
-Future<bool> _verifyDigestIfNeeded(String filePath, String? digestText) async {
-  if (digestText == null || digestText.trim().isEmpty) return true;
-  var digest = digestText.trim();
-  if (!digest.toLowerCase().startsWith("sha256:")) return true;
-  var expected = digest.substring("sha256:".length).trim().toLowerCase();
-  if (expected.isEmpty) return true;
-  var bytes = await File(filePath).readAsBytes();
-  var actual = sha256.convert(bytes).toString().toLowerCase();
-  return actual == expected;
-}
 // --- Windows Installer ---
 
 Future<void> _runWindowsInstaller(String installerPath) async {

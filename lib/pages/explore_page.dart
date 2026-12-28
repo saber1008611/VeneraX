@@ -43,7 +43,7 @@ class _ExplorePageState extends State<ExplorePage>
   /// shows up without the user having to tick it in the settings again.
   static List<String> filterExplorePages(List<String> configured) {
     var titles = <String>{};
-    for (var source in ComicSource.all()) {
+    for (var source in ComicSourceManager().scriptSources) {
       if (source.explorePages.any((page) => configured.contains(page.title))) {
         for (var page in source.explorePages) {
           titles.add(page.title);
@@ -52,7 +52,7 @@ class _ExplorePageState extends State<ExplorePage>
     }
     var result = configured.where(titles.contains).toList();
     // 同源新增的页接在该源已配置的页后面，保持用户自己的顺序。
-    for (var source in ComicSource.all()) {
+    for (var source in ComicSourceManager().scriptSources) {
       final sourcePages = source.explorePages
           .map((page) => page.title)
           .where(titles.contains)
@@ -76,18 +76,6 @@ class _ExplorePageState extends State<ExplorePage>
         insertAt++;
       }
     }
-    // 运行时源（云盘漫画库）不在设置的清单里，直接把它们的发现页追加到末尾，
-    // 这样新建的库不需要手动去「发现页设置」里勾选就能看到内容。
-    for (var source in ComicSource.all()) {
-      if (!ComicSourceManager().isRuntimeSourceKey(source.key)) {
-        continue;
-      }
-      for (var page in source.explorePages) {
-        if (!result.contains(page.title)) {
-          result.add(page.title);
-        }
-      }
-    }
     return result;
   }
 
@@ -101,10 +89,13 @@ class _ExplorePageState extends State<ExplorePage>
         length: explorePages.length,
         vsync: this,
       );
+      oldController.removeListener(_onTabChanged);
+      newController.addListener(_onTabChanged);
       setState(() {
         pages = explorePages;
         controller = newController;
       });
+      _updateFloatingContent();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         oldController.dispose();
       });
@@ -112,7 +103,7 @@ class _ExplorePageState extends State<ExplorePage>
   }
 
   void onNaviItemTapped(int index) {
-    if (index == 2) {
+    if (index == 2 && pages.isNotEmpty) {
       int page = controller.index;
       String currentPageId = pages[page];
       GlobalState.find<_SingleExplorePageState>(currentPageId).toTop();
@@ -176,7 +167,11 @@ class _ExplorePageState extends State<ExplorePage>
   /// handshake here.
   void _updateFloatingContent() {
     final pane = naviPane;
-    if (pane == null || pages.isEmpty) return;
+    if (pane == null) return;
+    if (pages.isEmpty) {
+      pane.clearFloatingContent(this);
+      return;
+    }
     final index = controller.index.clamp(0, pages.length - 1);
     final page = pages[index];
     final state = _tabKeys[page]?.currentState;
@@ -229,13 +224,14 @@ class _ExplorePageState extends State<ExplorePage>
   }
 
   void refresh() {
+    if (pages.isEmpty) return;
     int page = controller.index;
     String currentPageId = pages[page];
     GlobalState.find<_SingleExplorePageState>(currentPageId).refresh();
   }
 
   ComicSource findSource(String page) {
-    var comicSource = ComicSource.all().firstWhere(
+    var comicSource = ComicSourceManager().scriptSources.firstWhere(
       (source) => source.explorePages.any((data) => data.title == page),
     );
     return comicSource;
@@ -311,7 +307,7 @@ class _ExplorePageState extends State<ExplorePage>
     var msg = "No Explore Pages".tl;
     msg += '\n';
     VoidCallback onTap;
-    if (ComicSource.isEmpty) {
+    if (ComicSourceManager().scriptSources.isEmpty) {
       msg += "Please add some sources".tl;
       onTap = () {
         context.to(() => ComicSourcePage());
@@ -381,7 +377,7 @@ class SingleExplorePageView extends StatelessWidget {
   final String title;
 
   String _label() {
-    for (var source in ComicSource.all()) {
+    for (var source in ComicSourceManager().scriptSources) {
       for (var page in source.explorePages) {
         if (page.title == title) {
           var name = source.name;
@@ -506,7 +502,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   @override
   void initState() {
     super.initState();
-    for (var source in ComicSource.all()) {
+    for (var source in ComicSourceManager().scriptSources) {
       for (var d in source.explorePages) {
         if (d.title == widget.title) {
           data = d;

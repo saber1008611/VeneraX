@@ -100,6 +100,11 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   @protected
   Future<void>? waitForDecodeSlot() => null;
 
+  /// Sized covers can go directly from a local file to the engine. A null
+  /// result preserves the original source loader and its recovery rules.
+  @protected
+  Future<ImmutableBuffer?>? loadGridBuffer() => null;
+
   Future<ui.Codec> _loadBufferAsync(
     T key,
     StreamController<ImageChunkEvent> chunkEvents,
@@ -114,9 +119,11 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         stop = true;
       };
 
+      final disk = loadGridBuffer();
+      final cached = disk == null ? null : await disk;
       Uint8List? data;
 
-      while (data == null && !stop) {
+      while (cached == null && data == null && !stop) {
         try {
           data = await load(chunkEvents, () {
             if (stop) {
@@ -158,10 +165,11 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
       }
 
       if (stop) {
+        cached?.dispose();
         throw const _ImageLoadingStopException();
       }
 
-      if (data!.isEmpty) {
+      if (data != null && data.isEmpty) {
         // Zero bytes are as unusable as undecodable ones and equally sticky:
         // a truncated write stays cached and every later load replays it.
         await evictCorruptedCache();
@@ -171,10 +179,13 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
       final slot = waitForDecodeSlot();
       if (slot != null) {
         await slot;
-        if (stop) throw const _ImageLoadingStopException();
+        if (stop) {
+          cached?.dispose();
+          throw const _ImageLoadingStopException();
+        }
       }
       try {
-        final buffer = await ImmutableBuffer.fromUint8List(data);
+        final buffer = cached ?? await ImmutableBuffer.fromUint8List(data!);
         final codec = await decode(
           buffer,
           getTargetSize: enableResize ? decodeTargetSize : null,
@@ -187,7 +198,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         return _GuardedCodec(codec, _onFrameDecodeFailed);
       } catch (e) {
         await evictCorruptedCache();
-        if (data.length < 2 * 1024) {
+        if (data != null && data.length < 2 * 1024) {
           // data is too short, it's likely that the data is text, not image
           try {
             var text = const Utf8Codec(

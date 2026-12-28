@@ -67,6 +67,14 @@ class ComicSourceManager with ChangeNotifier, Init {
 
   List<ComicSource> all() => List.from(_sources);
 
+  /// Script management and Discover share the same catalog. Native libraries
+  /// stay registered for home folders, saved comics, covers and the reader.
+  Iterable<ComicSource> get scriptSources => _sources.where(
+    (source) =>
+        !isRuntimeSourceKey(source.key) &&
+        !ComicCollectionStore.isCollectionSourceKey(source.key),
+  );
+
   /// key -> position in the stored order. Empty when the user never arranged
   /// anything, in which case registration order stands.
   static Map<String, int> _orderRank(dynamic raw) {
@@ -252,7 +260,7 @@ class ComicSourceManager with ChangeNotifier, Init {
     final registeredExplore = explorePages.toSet();
     final registeredCategory = categoryPages.toSet();
     var changed = false;
-    for (final source in _sources) {
+    for (final source in scriptSources) {
       final titles = source.explorePages.map((page) => page.title).toList();
       final categoryKey = source.categoryData?.key;
       final hasExplore = titles.any(registeredExplore.contains);
@@ -336,10 +344,7 @@ class ComicSourceManager with ChangeNotifier, Init {
     notifyListeners();
   }
 
-  /// 判断某个源是否是运行时源（云盘漫画库）。
-  ///
-  /// 运行时源的发现页与分类页标题不会写进设置里的清单，所以发现页和分类页
-  /// 会把它们单独追加进去，保证新建的漫画库无需手动勾选就能打开。
+  /// Includes legacy and newly added libraries regardless of their key format.
   bool isRuntimeSourceKey(String key) => _runtimeSourceKeys.contains(key);
 
   /// Adds a parsed source. Returns false if a source with the same key is
