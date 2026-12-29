@@ -154,7 +154,8 @@ class ComicSourceParser {
     _checkKeyValidation();
 
     JsEngine().runCode("""
-      ComicSource.sources.$_key = this['temp'];
+      // Returning the whole source creates a Dart handle for every JS callback.
+      void (ComicSource.sources.$_key = this['temp']);
     """);
 
     // Fix broken isAppVersionAfter comparison in source scripts.

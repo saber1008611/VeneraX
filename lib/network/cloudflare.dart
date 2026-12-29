@@ -10,6 +10,7 @@ import 'package:venera/foundation/log.dart';
 import 'package:venera/pages/webview.dart';
 import 'package:venera/utils/io.dart';
 
+import 'bakamh.dart';
 import 'cookie_jar.dart';
 
 class CloudflareException implements DioException {
@@ -259,7 +260,9 @@ bool _sameSiteHost(String a, String b) {
 }
 
 void _applyBrowserHeaders(RequestOptions options) {
-  _setHeader(options, 'User-Agent', appdata.implicitData['ua'] ?? webUA);
+  final ua = options.uri.host == Uri.parse(BakaSession.origin).host
+      ? appdata.implicitData['bakaUserAgent'] : null;
+  _setHeader(options, 'User-Agent', ua ?? appdata.implicitData['ua'] ?? webUA);
   _putHeaderIfAbsent(
     options,
     'Accept',

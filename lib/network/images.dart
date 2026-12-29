@@ -21,6 +21,7 @@ import 'package:venera/foundation/log.dart';
 
 import 'app_dio.dart';
 import 'app_dio_io.dart' show sharedIOImageAdapter;
+import 'bakamh.dart';
 import 'image_load_queue.dart';
 import 'proxy.dart' show getProxy;
 
@@ -253,7 +254,10 @@ abstract class ImageDownloader {
     }
 
     List<int> buffer;
-    if (loadBytes != null) {
+    final browserCover = sourceKey == 'bakamh' ? BakaSession.cover(normalizedUrl) : null;
+    if (browserCover != null) {
+      buffer = browserCover;
+    } else if (loadBytes != null) {
       buffer = await priority.run(() => loadBytes(CancelToken()));
     } else {
       var dio = AppDio(

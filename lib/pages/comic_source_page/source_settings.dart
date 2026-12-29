@@ -635,6 +635,11 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
                       ? null
                       : RegExp(item.value['validator']),
                   onConfirm: (value) {
+                    if (source.key == 'bakamh' && key == 'base_url' &&
+                        source.isLogged &&
+                        BakaSession.site(value) != BakaSession.site(current)) {
+                      return '请先退出巴卡漫画账号，再切换站点';
+                    }
                     source.data['settings'][key] = value;
                     source.saveData();
                     setState(() {});
@@ -719,12 +724,23 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
       }
       yield ListTile(
         title: Text("Log out".tl),
-        onTap: () {
+        onTap: () async {
+          final origin = source.data['_bakaOrigin'];
+          if (source.key == 'bakamh' && origin is String &&
+              BakaSession.site(origin) != null) {
+            try {
+              await BakaSession.logout(BakaSession.site(origin)!);
+            } catch (_) {
+              if (mounted) context.showMessage(message: '网页会话清理失败，请在网页中退出登录');
+            }
+            source.data.remove('_bakaOrigin');
+          } else {
+            source.account?.logout();
+          }
           source.data["account"] = null;
-          source.account?.logout();
           source.saveData();
           ComicSourceManager().notifyStateChange();
-          setState(() {});
+          if (mounted) setState(() {});
         },
         trailing: const Icon(Icons.logout),
       );

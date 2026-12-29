@@ -27,6 +27,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/js_pool.dart';
 import 'package:venera/network/app_dio.dart';
 import 'package:venera/network/app_dio_io.dart';
+import 'package:venera/network/bakamh.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/network/proxy.dart';
 import 'package:venera/utils/init.dart';
@@ -230,6 +231,13 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
     try {
       var headers = Map<String, dynamic>.from(req["headers"] ?? {});
       var extra = Map<String, dynamic>.from(req["extra"] ?? {});
+      if (extra.remove('bakaDocument') == true &&
+          req['http_method'] == 'GET' && req['bytes'] != true) {
+        final html = await BakaSession.document(Uri.parse(req['url']));
+        if (html != null) {
+          return {'status': 200, 'body': html, 'headers': <String, String>{}};
+        }
+      }
       if (headers["user-agent"] == null && headers["User-Agent"] == null) {
         headers["User-Agent"] = webUA;
       }

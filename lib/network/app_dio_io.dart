@@ -78,10 +78,10 @@ HttpClient createIOHttpClient({String? proxy}) {
   if (ignoreBadCertificate) {
     client.badCertificateCallback = (_, __, ___) => true;
   }
-  final overrides =
-      proxy == null && appdata.settings['enableDnsOverrides'] == true
-      ? buildRhttpDnsOverrides(
-          enabled: true,
+  final overrides = proxy == null
+      ? resolveDnsOverrides(
+          proxy: proxy,
+          enabled: appdata.settings['enableDnsOverrides'] == true,
           config: appdata.settings['dnsOverrides'],
         )
       : const <String, List<String>>{};
@@ -166,9 +166,10 @@ IOHttpClientAdapter sharedIOImageAdapter({String? proxy}) {
   final enabled = appdata.settings['enableDnsOverrides'] == true;
   final key = jsonEncode([
     proxy,
-    enabled
-        ? buildRhttpDnsOverrides(
-            enabled: true,
+    proxy == null
+        ? resolveDnsOverrides(
+            proxy: proxy,
+            enabled: enabled,
             config: appdata.settings['dnsOverrides'],
           )
         : const <String, List<String>>{},
@@ -180,6 +181,34 @@ IOHttpClientAdapter sharedIOImageAdapter({String? proxy}) {
       createHttpClient: () => createIOHttpClient(proxy: proxy),
     ),
   );
+}
+
+/// Built-in fallback for official image hosts which are affected by polluted
+/// system DNS on some networks. These are only used for direct connections;
+/// explicit user overrides below take precedence. TLS still verifies the
+/// original hostname, so a stale or intercepted address cannot become a MITM.
+const builtInDnsOverrides = <String, List<String>>{
+  'storage1.picacomic.com': ['104.20.42.9', '172.66.173.71'],
+};
+
+/// Returns the effective static DNS table for a connection.
+///
+/// Built-in Pica addresses are always available on direct connections, even
+/// when the user has not configured DNS overrides. An enabled user mapping
+/// replaces the built-in entry for the same host.
+Map<String, List<String>> resolveDnsOverrides({
+  required String? proxy,
+  required bool enabled,
+  required Object? config,
+}) {
+  final result = <String, List<String>>{
+    if (proxy == null)
+      for (final entry in builtInDnsOverrides.entries)
+        entry.key: List<String>.of(entry.value),
+  };
+  final custom = buildRhttpDnsOverrides(enabled: enabled, config: config);
+  result.addAll(custom);
+  return result;
 }
 
 Map<String, List<String>> buildRhttpDnsOverrides({
@@ -239,7 +268,8 @@ rhttp.ClientSettings buildRhttpClientSettings({
     ),
     throwOnStatusCode: false,
     dnsSettings: rhttp.DnsSettings.static(
-      overrides: buildRhttpDnsOverrides(
+      overrides: resolveDnsOverrides(
+        proxy: proxy,
         enabled: enableDnsOverrides,
         config: dnsOverrides,
       ),
@@ -279,9 +309,9 @@ class RHttpAdapter implements HttpClientAdapter {
         proxy,
         sni,
         verify,
-        enabled
-            ? jsonEncode(buildRhttpDnsOverrides(enabled: true, config: dns))
-            : '',
+        jsonEncode(
+          resolveDnsOverrides(proxy: proxy, enabled: enabled, config: dns),
+        ),
       );
       if (key == _rangeConfig) return _rangeSettings!;
       _rangeConfig = key;
@@ -326,7 +356,8 @@ class RHttpAdapter implements HttpClientAdapter {
     final overridesHost = options.headers.keys.any(
       (key) => key.toLowerCase() == 'host',
     );
-    final range = options.extra['reuseArchiveConnection'] == true &&
+    final range =
+        options.extra['reuseArchiveConnection'] == true &&
         options.method == 'GET' &&
         requestStream == null &&
         !overridesHost;
@@ -366,20 +397,10 @@ class RHttpAdapter implements HttpClientAdapter {
       // attempt that cannot succeed.
       final fallbackDisabled = options.extra['disableHttp3Fallback'] == true;
       if (fallbackDisabled) {
-        res = await _request(
-          options,
-          requestStream,
-          cancelToken,
-          configured,
-        );
+        res = await _request(options, requestStream, cancelToken, configured);
       } else {
         try {
-          res = await _request(
-            options,
-            requestStream,
-            cancelToken,
-            configured,
-          );
+          res = await _request(options, requestStream, cancelToken, configured);
         } catch (originalError) {
           // A blocked handshake surfaces either as a TLS reset or — when the SYN
           // is silently dropped — as a plain connect timeout. Both must retry
@@ -417,18 +438,16 @@ class RHttpAdapter implements HttpClientAdapter {
             final token = attempt == 0 ? fallbackToken : rhttp.CancelToken();
             try {
               final client = await Http3ClientPool.acquire(http3Settings);
-              res = await _requestWith(
-                client,
-                options,
-                null,
-                token,
-              ).timeout(timeout, onTimeout: () {
-                token.cancel();
-                throw DioException.connectionTimeout(
-                  requestOptions: options,
-                  timeout: timeout,
-                );
-              });
+              res = await _requestWith(client, options, null, token).timeout(
+                timeout,
+                onTimeout: () {
+                  token.cancel();
+                  throw DioException.connectionTimeout(
+                    requestOptions: options,
+                    timeout: timeout,
+                  );
+                },
+              );
               Http3ClientPool.touch(http3Settings);
               fallbackError = null;
               break;
@@ -436,9 +455,7 @@ class RHttpAdapter implements HttpClientAdapter {
               fallbackError = error;
               Http3ClientPool.discard(http3Settings);
               if (cancelled) break;
-              await Future.delayed(
-                Duration(milliseconds: 150 * (attempt + 1)),
-              );
+              await Future.delayed(Duration(milliseconds: 150 * (attempt + 1)));
             }
           }
           if (fallbackError != null) {

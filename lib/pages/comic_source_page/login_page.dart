@@ -18,6 +18,8 @@ class _LoginPageState extends State<_LoginPage> {
 
   final Map<String, String> _cookies = {};
 
+  bool get _baka => widget.source.key == 'bakamh' && (App.isWindows || App.isAndroid);
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -32,7 +34,7 @@ class _LoginPageState extends State<_LoginPage> {
               children: [
                 Text("Login".tl, style: const TextStyle(fontSize: 24)),
                 const SizedBox(height: 32),
-                if (widget.config.cookieFields == null)
+                if (!_baka && widget.config.cookieFields == null)
                   TextField(
                     decoration: InputDecoration(
                       labelText: "Username".tl,
@@ -44,7 +46,7 @@ class _LoginPageState extends State<_LoginPage> {
                     },
                     autofillHints: const [AutofillHints.username],
                   ).paddingBottom(16),
-                if (widget.config.cookieFields == null)
+                if (!_baka && widget.config.cookieFields == null)
                   TextField(
                     decoration: InputDecoration(
                       labelText: "Password".tl,
@@ -70,7 +72,9 @@ class _LoginPageState extends State<_LoginPage> {
                       _cookies[field] = s;
                     },
                   ).paddingBottom(16),
-                if (widget.config.login == null &&
+                if (_baka)
+                  const Text('在网页中点击「登录」。登录成功后会自动返回。原插件提示，使用第三方客户端登录有封号风险。')
+                else if (widget.config.login == null &&
                     widget.config.cookieFields == null)
                   Row(
                     mainAxisSize: MainAxisSize.min,
@@ -90,7 +94,9 @@ class _LoginPageState extends State<_LoginPage> {
                 if (widget.config.loginWebsite != null)
                   TextButton(
                     onPressed: () {
-                      if (App.isLinux) {
+                      if (_baka) {
+                        _loginBaka();
+                      } else if (App.isLinux) {
                         loginWithWebview2();
                       } else {
                         loginWithWebview();
@@ -167,6 +173,53 @@ class _LoginPageState extends State<_LoginPage> {
     }
   }
 
+
+  Future<void> _loginBaka() async {
+    final site = BakaSession.site(
+      widget.source.data['settings']?['base_url'] ?? widget.config.loginWebsite!,
+    );
+    if (site == null) {
+      context.showMessage(message: '请先设置有效的 HTTPS 基础 URL');
+      return;
+    }
+    bool open = true, checking = false, success = false;
+    Timer? timer;
+    Future<void> check(InAppWebViewController view) async {
+      if (!open || checking || !mounted) return;
+      checking = true;
+      try {
+        success = await BakaSession.sync(view, site,
+          login: true, active: () => open && mounted);
+        if (success && open && mounted) {
+          open = false;
+          App.mainNavigatorKey?.currentContext?.pop();
+        }
+      } catch (_) {
+        // Navigation may dispose the document while the modal is submitting.
+      } finally {
+        checking = false;
+      }
+    }
+
+    try {
+      await context.to(() => AppWebview(
+        initialUrl: site.toString(),
+        onLoadStop: (view) {
+          if (!open) return;
+          check(view);
+          timer ??= Timer.periodic(const Duration(seconds: 1), (_) => check(view));
+        },
+      ));
+    } finally {
+      open = false;
+      timer?.cancel();
+    }
+    if (!success || !mounted) return;
+    widget.source.data['account'] = 'ok';
+    widget.source.data['_bakaOrigin'] = site.origin;
+    await widget.source.saveData();
+    if (mounted) context.pop();
+  }
 
   void loginWithWebview() async {
     var url = widget.config.loginWebsite!;

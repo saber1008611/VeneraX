@@ -248,21 +248,40 @@ class __DNSOverridesState extends State<_DNSOverrides> {
   @override
   void initState() {
     for (var entry in (appdata.settings['dnsOverrides'] as Map).entries) {
-      if (entry.key is String && entry.value is String) {
-        overrides.add((
-          TextEditingController(text: entry.key),
-          TextEditingController(text: entry.value),
-        ));
-      }
+      final key = entry.key;
+      if (key is! String || key.trim().isEmpty) continue;
+      final value = entry.value;
+      final text = value is String
+          ? value.trim()
+          : value is Iterable
+          ? value
+                .whereType<String>()
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .join(', ')
+          : '';
+      if (text.isEmpty) continue;
+      overrides.add((
+        TextEditingController(text: key.trim()),
+        TextEditingController(text: text),
+      ));
     }
     super.initState();
   }
 
   @override
   void dispose() {
-    var map = <String, String>{};
+    final map = <String, Object>{};
     for (var entry in overrides) {
-      map[entry.$1.text] = entry.$2.text;
+      final host = entry.$1.text.trim();
+      final addresses = entry.$2.text
+          .split(RegExp(r'[\s,，]+'))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      // A newly added blank row must not erase the saved overrides.
+      if (host.isEmpty || addresses.isEmpty) continue;
+      map[host] = addresses.length == 1 ? addresses.single : addresses;
     }
     appdata.settings['dnsOverrides'] = map;
     appdata.saveData();
