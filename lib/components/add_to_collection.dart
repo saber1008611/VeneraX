@@ -661,45 +661,31 @@ class _CollectionTargetTile extends StatelessWidget {
         color: selected
             ? context.colorScheme.secondaryContainer
             : context.colorScheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: radius,
-          side: BorderSide(
-            color: selected
-                ? context.colorScheme.primary
-                : context.colorScheme.outlineVariant,
-          ),
-        ),
+        borderRadius: radius,
         child: InkWell(
           borderRadius: radius,
           onTap: onTap,
           child: Padding(
             padding: const EdgeInsets.all(12),
-            child: Row(
+            child: ComicCoverRow(
+              inset: 24,
+              cover: cover.isEmpty
+                  ? null
+                  : comicCoverImage(
+                      CachedImageProvider(
+                        cover,
+                        sourceKey: collection!.sourceKey,
+                        cid: collection.id,
+                      ),
+                      fallback: placeholder,
+                    ),
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: SizedBox(
-                    width: 44,
-                    height: collection == null ? 40 : 60,
-                    child: cover.isEmpty
-                        ? placeholder
-                        : Image(
-                            image: CachedImageProvider(
-                              cover,
-                              sourceKey: collection!.sourceKey,
-                              cid: collection.id,
-                            ).forCover(
-                              (44 * MediaQuery.devicePixelRatioOf(context)).ceil(),
-                              (60 * MediaQuery.devicePixelRatioOf(context)).ceil(),
-                            ),
-                            fit: BoxFit.cover,
-                            excludeFromSemantics: true,
-                            frameBuilder: (_, child, frame, _) =>
-                                frame == null ? placeholder : child,
-                            errorBuilder: (_, _, _) => placeholder,
-                          ),
+                if (cover.isEmpty)
+                  Icon(
+                    collection == null
+                        ? Icons.add
+                        : Icons.collections_bookmark_outlined,
                   ),
-                ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(

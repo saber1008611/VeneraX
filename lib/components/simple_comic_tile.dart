@@ -1,198 +1,181 @@
 part of 'components.dart';
 
+class ComicCoverFrame extends StatelessWidget {
+  const ComicCoverFrame({super.key, required this.title, required this.child});
+  final String title;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: SliverGridDelegateWithComics.padding,
+    child: Column(
+      children: [
+        Expanded(child: SizedBox.expand(child: child)),
+        SizedBox(
+          height: SliverGridDelegateWithComics.titleHeight,
+          child: Center(
+            child: Text(
+              title.replaceAll('\n', ' '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w500),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class ComicCoverStrip extends StatelessWidget {
+  const ComicCoverStrip({
+    super.key,
+    required this.itemCount,
+    required this.itemBuilder,
+  });
+  final int itemCount;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final layout = SliverGridDelegateWithComics.of(
+        context,
+      ).layoutForWidth(constraints.maxWidth);
+      return SizedBox(
+        height: layout.childMainAxisExtent,
+        child: ListView.builder(
+          scrollDirection: Axis.horizontal,
+          itemExtent: layout.childCrossAxisExtent,
+          itemCount: itemCount,
+          itemBuilder: itemBuilder,
+        ),
+      );
+    },
+  );
+}
+
 class SimpleComicTile extends StatelessWidget {
   const SimpleComicTile({
     super.key,
     required this.comic,
     this.onTap,
     this.onMenu,
-    this.withTitle = false,
     this.heroID,
-    this.showFavorite = false,
-    this.width = 98,
-    this.height = 136,
   });
-
   final Comic comic;
-
-  final void Function()? onTap;
+  final VoidCallback? onTap;
   final ValueChanged<Offset>? onMenu;
-
-  final bool withTitle;
-
   final Object? heroID;
-
-  final bool showFavorite;
-
-  /// Optional dimensions for responsive surfaces such as the home feed. The
-  /// established 98x136 size remains the default for all other callers.
-  final double width;
-
-  final double height;
-
-  Widget _buildCover() => comicCoverImage(findImageProvider(comic));
 
   @override
   Widget build(BuildContext context) {
-    Widget cover = _buildCover();
-    // A collection's cover arrives asynchronously the first time its members
-    // load, so this tile has to rebuild when the store fills it in.
-    if (ComicCollectionStore.isCollectionSourceKey(comic.sourceKey)) {
-      cover = ListenableBuilder(
-        listenable: ComicCollectionStore.changes,
-        builder: (context, _) => _buildCover(),
-      );
+    void menu() {
+      final box = context.findRenderObject() as RenderBox;
+      onMenu!(box.localToGlobal(box.size.center(Offset.zero)));
     }
 
-    if (showFavorite) {
-      final comicType = ComicType.fromKey(comic.sourceKey);
-      final showFav = appdata.settings['showFavoriteStatusOnTile'] &&
-          LocalFavoritesManager().isExist(comic.id, comicType);
-      final showReadLater = appdata.settings['showReadLaterStatusOnTile'] &&
-          ReadLaterManager().isExist(comic.id, comicType);
-      if (showFav || showReadLater) {
-        cover = Stack(
-          fit: StackFit.expand,
-          children: [
-            cover,
-            Positioned(
-              left: 0,
-              top: 0,
-              child: Row(
-                children: [
-                  if (showFav)
-                    Container(
-                      height: 24,
-                      width: 24,
-                      color: Colors.green,
-                      child: const Icon(
-                        Icons.bookmark_rounded,
-                        size: 16,
-                        color: Colors.white,
-                      ),
-                    ),
-                  if (showReadLater)
-                    Container(
-                      height: 24,
-                      width: 24,
-                      color: Colors.orange,
-                      child: const Icon(
-                        Icons.watch_later_rounded,
-                        size: 15,
-                        color: Colors.white,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        );
-      }
-    }
-
-    // Same marker as the list tiles, but top-RIGHT: the favourite and
-    // read-later badges already own the top-left corner of this tile.
-    if (ComicCollectionStore.isCollectionSourceKey(comic.sourceKey)) {
-      cover = Stack(
-        fit: StackFit.expand,
-        children: [
-          cover,
-          Positioned(
-            right: 3,
-            top: 3,
-            child: Container(
-              padding: const EdgeInsets.all(3),
-              decoration: BoxDecoration(
-                color: Colors.black.toOpacity(0.55),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: const Icon(
-                Icons.library_books_outlined,
-                size: 12,
-                color: Colors.white,
-              ),
-            ),
-          ),
-        ],
-      );
-    } else if (appdata.settings['showCollectionStatusOnTile'] == true) {
-      cover = Stack(
-        fit: StackFit.expand,
-        children: [
-          cover,
-          Positioned(
-            right: 3,
-            top: 3,
-            child: CollectionMemberMarker(
-              sourceKey: comic.sourceKey,
-              comicId: comic.id,
-              size: 12,
-            ),
-          ),
-        ],
-      );
-    }
-
-    Widget child = Container(
-      width: width,
-      height: height,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(8),
-        color: Theme.of(context).colorScheme.secondaryContainer,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: cover,
-    );
-
-    if (heroID != null) {
-      child = Hero(tag: "cover$heroID", child: child);
-    }
-
-    child = AnimatedTapRegion(
-      borderRadius: 8,
+    return ComicTile(
+      comic: comic,
+      heroID: heroID,
+      onLongPressed: onMenu == null ? null : menu,
+      onSecondaryPressed: onMenu == null ? null : menu,
       onTap:
           onTap ??
-          () {
-            context.to(
-              () => ComicPage(
-                id: comic.id,
-                sourceKey: comic.sourceKey,
-                cover: comic.cover,
-                title: comic.title,
-                heroID: heroID,
-              ),
-            );
-          },
-      child: child,
+          () => context.to(
+            () => ComicPage(
+              id: comic.id,
+              sourceKey: comic.sourceKey,
+              cover: comic.cover,
+              title: comic.title,
+              heroID: heroID,
+            ),
+          ),
     );
+  }
+}
 
-    if (onMenu != null) {
-      child=GestureDetector(
-        onLongPressStart:(e)=>onMenu!(e.globalPosition),
-        onSecondaryTapUp:(e)=>onMenu!(e.globalPosition),
-        child:child,
-      );
-    }
-    if (withTitle) {
-      child = Column(
-        mainAxisSize: MainAxisSize.min,
+/// Use the containing pane for dialog and inline previews. A ListTile's
+/// leading/trailing slots cap the height at 56, so lay the image beside it.
+class ComicCoverRow extends StatelessWidget {
+  const ComicCoverRow({
+    super.key,
+    required this.cover,
+    required this.children,
+    this.crossAxisAlignment = CrossAxisAlignment.center,
+    this.inset = 0,
+  });
+  final Widget? cover;
+  final List<Widget> children;
+  final CrossAxisAlignment crossAxisAlignment;
+  final double inset;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final size = SliverGridDelegateWithComics.of(
+        context,
+      ).coverSize(constraints.maxWidth + inset);
+      return Row(
+        crossAxisAlignment: crossAxisAlignment,
         children: [
-          child,
-          const SizedBox(height: 4),
-          SizedBox(
-            width: width - 6,
-            child: Center(
-              child: Text(
-                comic.title.replaceAll('\n', ''),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+          if (cover != null)
+            SizedBox.fromSize(
+              size: size,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: cover,
               ),
+            ),
+          ...children,
+        ],
+      );
+    },
+  );
+}
+
+class ComicInfoTile extends StatelessWidget {
+  const ComicInfoTile({
+    super.key,
+    required this.cover,
+    required this.title,
+    this.subtitle,
+    this.trailing,
+    this.onTap,
+    this.enabled = true,
+    this.selected = false,
+    this.contentPadding,
+  });
+  final Widget cover;
+  final Widget title;
+  final Widget? subtitle;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+  final bool enabled;
+  final bool selected;
+  final EdgeInsetsGeometry? contentPadding;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: enabled ? onTap : null,
+    child: Padding(
+      padding: SliverGridDelegateWithComics.padding,
+      child: ComicCoverRow(
+        inset: SliverGridDelegateWithComics.padding.horizontal,
+        cover: cover,
+        children: [
+          Expanded(
+            child: ListTile(
+              title: title,
+              subtitle: subtitle,
+              trailing: trailing,
+              enabled: enabled,
+              selected: selected,
+              contentPadding: contentPadding,
             ),
           ),
         ],
-      );
-    }
-
-    return child;
-  }
+      ),
+    ),
+  );
 }

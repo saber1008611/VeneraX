@@ -64,7 +64,6 @@ class BackgroundKeepAlive {
   static const tagFollowUpdate = 'follow_update';
   static const tagImport = 'import';
   static const tagExport = 'export';
-  static const tagComicImport = 'comic_import';
   static const tagSync = 'sync';
   static const tagPreTranslate = 'pre_translate';
   static const tagModelDownload = 'model_download';

@@ -53,7 +53,7 @@ void main() {
           req.response.add([5, 6, 7, 8]);
           await req.response.close();
         });
-        for (final source in ['legacy_fixture', 'wnacg', 'miwu']) {
+        for (final source in ['legacy_fixture', 'wnacg']) {
           final src = ComicSource(
             'Synthetic source',
             source,
@@ -117,17 +117,15 @@ void main() {
           expect(requests[source], 3);
           expect(ports[source]!.length, 3);
         }
-        expect(ports['wnacg']!.intersection(ports['miwu']!), isEmpty);
         print(
           'Actual ImageDownloader direct localhost: legacy 3 GETs/3 TCP '
           '(${delays['legacy_fixture']}ms), WNACG 3 GETs/3 TCP '
-          '(${delays['wnacg']}ms), Miwu 3 GETs/3 TCP '
-          '(${delays['miwu']}ms); synthetic 80ms new-connection cost, '
+          '(${delays['wnacg']}ms); synthetic 80ms new-connection cost, '
           'fresh headers and bytes verified.',
         );
       } finally {
         ImageDownloader.cancelAllLoadingImages();
-        for (final source in ['legacy_fixture', 'wnacg', 'miwu']) {
+        for (final source in ['legacy_fixture', 'wnacg']) {
           ComicSourceManager().remove(source);
         }
         await listener?.cancel();

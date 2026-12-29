@@ -178,7 +178,6 @@ class BackgroundKeepAliveService : Service() {
             TAG_FOLLOW_UPDATE -> R.string.background_title_follow_update
             TAG_IMPORT -> R.string.background_title_import
             TAG_EXPORT -> R.string.background_title_export
-            TAG_COMIC_IMPORT -> R.string.background_title_comic_import
             TAG_SYNC -> R.string.background_title_sync
             TAG_WEBDAV_MIGRATION -> R.string.background_title_webdav_migration
             else -> R.string.app_name
@@ -224,7 +223,6 @@ class BackgroundKeepAliveService : Service() {
         const val TAG_FOLLOW_UPDATE = "follow_update"
         const val TAG_IMPORT = "import"
         const val TAG_EXPORT = "export"
-        const val TAG_COMIC_IMPORT = "comic_import"
         const val TAG_SYNC = "sync"
         const val TAG_PRE_TRANSLATE = "pre_translate"
         const val TAG_MODEL_DOWNLOAD = "model_download"
@@ -238,7 +236,6 @@ class BackgroundKeepAliveService : Service() {
             TAG_FOLLOW_UPDATE -> BASE_NOTE_ID + 1
             TAG_IMPORT -> BASE_NOTE_ID + 2
             TAG_EXPORT -> BASE_NOTE_ID + 3
-            TAG_COMIC_IMPORT -> BASE_NOTE_ID + 4
             TAG_SYNC -> BASE_NOTE_ID + 5
             TAG_PRE_TRANSLATE -> BASE_NOTE_ID + 6
             TAG_WEBDAV_MIGRATION -> BASE_NOTE_ID + 7

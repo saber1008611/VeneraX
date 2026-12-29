@@ -1159,9 +1159,9 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage>
         ),
       ),
       SliverPadding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+        padding: const EdgeInsets.only(top: 4, bottom: 12),
         sliver: SliverGrid(
-          gridDelegate: _folderGridDelegate(context),
+          gridDelegate: SliverGridDelegateWithComics.of(context),
           delegate: SliverChildBuilderDelegate(
             (context, index) =>
                 _folderCardFor(context, favPage, children[index], covers),

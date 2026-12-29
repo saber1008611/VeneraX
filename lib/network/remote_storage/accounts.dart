@@ -419,6 +419,7 @@ class RemoteStorageAccounts with ChangeNotifier {
 
   RemoteFileStore open(StorageAccount account) {
     final delegate = switch (account.backend) {
+      StorageBackend.local => throw UnsupportedError('Local folders are device-only'),
       StorageBackend.webdav => WebDavFileStore(account),
       StorageBackend.openlist => OpenListFileStore(
         account,

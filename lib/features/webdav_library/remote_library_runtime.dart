@@ -9,6 +9,8 @@ library;
 
 import 'dart:convert';
 
+import 'local_folders.dart';
+
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
@@ -67,6 +69,16 @@ List<ComicSource> remoteLibraryComicSources() {
           );
     if (!identical(engine, current)) current?.cancel();
     _engines[library.sourceKey] = engine;
+    WebDavLibraryEngines.replace(engine);
+    result.add(engine.create());
+  }
+  for (final folder in LocalFolders.entries.value) {
+    final library = folder.library;
+    active.add(library.sourceKey);
+    final engine = _engines.putIfAbsent(
+      library.sourceKey,
+      () => WebDavLibraryEngine(library: library, store: folder),
+    );
     WebDavLibraryEngines.replace(engine);
     result.add(engine.create());
   }
@@ -192,6 +204,12 @@ Future<void> initRemoteStorageRuntime() async {
   } catch (e, s) {
     Log.error('RemoteStorage', e, s);
   }
+  try {
+    await LocalFolders.restore();
+  } catch (error, stack) {
+    Log.error('Local folders', error, stack);
+  }
+  LocalFolders.entries.addListener(ComicSourceManager().refreshRuntimeSources);
   ComicSourceManager.runtimeSourceProvider = remoteLibraryComicSources;
   _configurationSignature = _signatureOf();
   storage.addListener(_onStorageChanged);
@@ -208,6 +226,7 @@ void _onStorageChanged() {
 Future<void> shutdownRemoteStorageRuntime() async {
   if (!_initialized) return;
   _initialized = false;
+  LocalFolders.entries.removeListener(ComicSourceManager().refreshRuntimeSources);
   WebDavLibraryEngines.cancelAll();
   _engines.clear();
   RemoteStorageAccounts.instance.removeListener(_onStorageChanged);

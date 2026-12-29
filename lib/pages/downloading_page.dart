@@ -297,29 +297,23 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
   @override
   Widget build(BuildContext context) {
     final t = widget.task;
-    return Container(
-      height: 136,
+    return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-      child: Row(
-        children: [
-          Container(
-            width: 82,
-            height: double.infinity,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              color: context.colorScheme.primaryContainer,
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: t.cover == null
-                ? null
-                : comicCoverImage(
-                    CachedImageProvider(
-                      t.cover!,
-                      sourceKey: t.comicType.sourceKey,
-                      cid: t.id,
-                    ),
+      child: ComicCoverRow(
+        inset: 24,
+        cover: ColoredBox(
+          color: context.colorScheme.primaryContainer,
+          child: t.cover == null
+              ? null
+              : comicCoverImage(
+                  CachedImageProvider(
+                    t.cover!,
+                    sourceKey: t.comicType.sourceKey,
+                    cid: t.id,
                   ),
-          ),
+                ),
+        ),
+        children: [
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -375,7 +369,7 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
                     ),
                   ],
                 ),
-                const Spacer(),
+                const SizedBox(height: 8),
                 Text(
                   _statusLine(),
                   style: ts.s12.copyWith(

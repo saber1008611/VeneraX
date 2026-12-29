@@ -89,7 +89,7 @@ Future<LocalComic> importPdfComic(
     }
     completed = true;
     return LocalComic(
-      id: '', // Assigned by ImportComic.registerComics.
+      id: '',
       title: title,
       subtitle: '',
       tags: const [],

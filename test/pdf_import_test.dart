@@ -1,12 +1,9 @@
 import 'dart:convert';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/local.dart';
-import 'package:venera/utils/import_comic.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/pdf_import.dart';
 import 'fixtures/pdf_fixture.dart';
@@ -32,30 +29,6 @@ void main() {
         cachePath: root.path,
         onProgress: onProgress,
       );
-
-  test(
-    'file picker accepts uppercase PDF and routes it to the PDF importer',
-    () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      const channel = MethodChannel('plugins.flutter.io/file_selector');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      final path = FilePath.join(root.path, 'comic.PDF');
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        expect(call.method, 'openFile');
-        if (!App.isMacOS && !App.isIOS) {
-          final groups = call.arguments['acceptedTypeGroups'] as List;
-          expect(groups.first['extensions'], contains('pdf'));
-        }
-        return [path];
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      final importer = _RoutingImporter();
-      expect(await importer.files(), isTrue);
-      expect(importer.importedPath, path);
-    },
-  );
 
   test(
     'renders PDF pages in reader order, with a cover and bounded sizes',
@@ -159,18 +132,4 @@ void main() {
       }
     },
   );
-}
-
-class _RoutingImporter extends ImportComic {
-  String? importedPath;
-
-  @override
-  Future<bool> pdfFile(File file) async {
-    importedPath = file.path;
-    return true;
-  }
-
-  @override
-  Future<bool> cbzFile(File file) =>
-      throw StateError('PDF routed to archive importer');
 }

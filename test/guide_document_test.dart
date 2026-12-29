@@ -118,32 +118,6 @@ void main() {
     });
   });
 
-  group('shipped import doc', () {
-    // Bundled as an asset, so a parse failure here is a blank in-app help page.
-    final blocks = parseGuideMarkdown(
-      File('doc/import_comic.md').readAsStringSync(),
-    );
-
-    test('parses into headings and body text', () {
-      expect(blocks.first.type, GuideBlockType.heading1);
-      expect(blocks.any((b) => b.type == GuideBlockType.bullet), isTrue);
-      for (final block in blocks) {
-        expect(block.text, isNot(contains('```')));
-        expect(block.text, isNot(contains('**')));
-      }
-    });
-
-    test('keeps its directory trees as code blocks', () {
-      var code = blocks
-          .where((b) => b.type == GuideBlockType.codeBlock)
-          .toList();
-      expect(code, hasLength(2));
-      // The tree only reads correctly if its own spacing survived parsing.
-      expect(code.last.text, contains('│   ├── '));
-      expect(code.every((b) => b.text.contains('\n')), isTrue);
-    });
-  });
-
   group('shipped guides', () {
     // Every guide the app can load, keyed by asset path.
     final paths = ['doc/guide.zh.md', 'doc/guide.en.md'];

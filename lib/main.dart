@@ -467,7 +467,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                   child: widget);
             }
 
-            widget = CoverActivity(child: OverlayWidget(widget));
+            widget = ComicLayoutScope(child: CoverActivity(child: OverlayWidget(widget)));
             if (App.isDesktop) {
               widget = Shortcuts(
                 shortcuts: {

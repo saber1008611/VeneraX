@@ -207,35 +207,40 @@ void showSourceMigrationDialog(BuildContext context, FavoriteItem comic) {
                                       border: Border.all(
                                         color: selectedLinkedSource == link
                                             ? context.colorScheme.primary
-                                            : context.colorScheme.outlineVariant,
-                                        width: selectedLinkedSource == link ? 2 : 1,
+                                            : context
+                                                  .colorScheme
+                                                  .outlineVariant,
+                                        width: selectedLinkedSource == link
+                                            ? 2
+                                            : 1,
                                       ),
                                     ),
-                                    child: Row(
+                                    child: ComicCoverRow(
+                                      cover:
+                                          link.comicCoverUri == null ||
+                                              link.comicCoverUri!.isEmpty
+                                          ? Container(
+                                              color: context
+                                                  .colorScheme
+                                                  .surfaceContainerHighest,
+                                              child: Icon(
+                                                Icons.book,
+                                                color: context
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                              ),
+                                            )
+                                          : comicCoverImage(
+                                              CachedImageProvider(
+                                                link.comicCoverUri!,
+                                                sourceKey:
+                                                    _sourceKeyFromPlatformId(
+                                                      link.platformId,
+                                                    ),
+                                                cid: link.sourceComicId,
+                                              ),
+                                            ),
                                       children: [
-                                        // 封面
-                                        ClipRRect(
-                                          borderRadius: BorderRadius.circular(4),
-                                          child: SizedBox(
-                                            width: 48,
-                                            height: 64,
-                                            child: link.comicCoverUri == null || link.comicCoverUri!.isEmpty
-                                                ? Container(
-                                                    color: context.colorScheme.surfaceContainerHighest,
-                                                    child: Icon(
-                                                      Icons.book,
-                                                      color: context.colorScheme.onSurfaceVariant,
-                                                    ),
-                                                  )
-                                                : comicCoverImage(
-                                                    CachedImageProvider(
-                                                      link.comicCoverUri!,
-                                                      sourceKey: _sourceKeyFromPlatformId(link.platformId),
-                                                      cid: link.sourceComicId,
-                                                    ),
-                                                  ),
-                                          ),
-                                        ),
                                         const SizedBox(width: 12),
                                         // 信息
                                         Expanded(
@@ -916,23 +921,9 @@ class _MigrationSearchResultTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
+    return ComicInfoTile(
       selected: selected,
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(4),
-        child: SizedBox(
-          width: 42,
-          height: 56,
-          child: comicCoverImage(
-            CachedImageProvider(
-              comic.cover,
-              sourceKey: comic.sourceKey,
-              cid: comic.id,
-            ),
-          ),
-        ),
-      ),
+      cover: comicCoverImage(findImageProvider(comic)),
       title: Text(comic.title, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(
         [

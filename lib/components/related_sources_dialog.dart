@@ -728,27 +728,14 @@ void _showRelatedComicPreview({
           ),
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
+            child: ComicCoverRow(
               crossAxisAlignment: CrossAxisAlignment.start,
+              cover: cover == null || cover.isEmpty
+                  ? ColoredBox(color: context.colorScheme.surfaceContainerHigh)
+                  : comicCoverImage(
+                      CachedImageProvider(cover, sourceKey: sourceKey, cid: id),
+                    ),
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: SizedBox(
-                    width: 86,
-                    height: 116,
-                    child: cover == null || cover.isEmpty
-                        ? ColoredBox(
-                            color: context.colorScheme.surfaceContainerHigh,
-                          )
-                        : comicCoverImage(
-                            CachedImageProvider(
-                              cover,
-                              sourceKey: sourceKey,
-                              cid: id,
-                            ),
-                          ),
-                  ),
-                ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -853,26 +840,17 @@ class _RelatedSourceRow extends StatelessWidget {
           color: context.colorScheme.surfaceContainerLow,
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Row(
+        child: ComicCoverRow(
+          cover: link.comicCoverUri == null || link.comicCoverUri!.isEmpty
+              ? ColoredBox(color: context.colorScheme.surfaceContainerHigh)
+              : comicCoverImage(
+                  CachedImageProvider(
+                    link.comicCoverUri!,
+                    sourceKey: sourceKey,
+                    cid: link.sourceComicId,
+                  ),
+                ),
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: SizedBox(
-                width: 38,
-                height: 52,
-                child: link.comicCoverUri == null || link.comicCoverUri!.isEmpty
-                    ? ColoredBox(
-                        color: context.colorScheme.surfaceContainerHigh,
-                      )
-                    : comicCoverImage(
-                        CachedImageProvider(
-                          link.comicCoverUri!,
-                          sourceKey: sourceKey,
-                          cid: link.sourceComicId,
-                        ),
-                      ),
-              ),
-            ),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -962,22 +940,15 @@ class _RelatedSearchResultRow extends StatelessWidget {
           color: context.colorScheme.surfaceContainerLow,
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: SizedBox(
-                width: 38,
-                height: 52,
-                child: comicCoverImage(
-                  CachedImageProvider(
-                    comic.cover,
-                    sourceKey: comic.sourceKey,
-                    cid: comic.id,
-                  ),
-                ),
-              ),
+        child: ComicCoverRow(
+          cover: comicCoverImage(
+            CachedImageProvider(
+              comic.cover,
+              sourceKey: comic.sourceKey,
+              cid: comic.id,
             ),
+          ),
+          children: [
             const SizedBox(width: 10),
             Expanded(
               child: Column(

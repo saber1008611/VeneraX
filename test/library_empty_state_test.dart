@@ -10,8 +10,13 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/js_engine.dart';
 import 'package:venera/foundation/local.dart';
-import 'package:venera/pages/home_page.dart';
+import 'package:flutter/services.dart';
 import 'package:venera/pages/local_comics_page.dart';
+import 'package:venera/features/webdav_library/local_folders.dart';
+import 'package:venera/features/webdav_library/remote_library_runtime.dart';
+import 'package:venera/features/webdav_library/webdav_library_source.dart';
+import 'package:venera/pages/library_folder_tile.dart';
+import 'package:venera/pages/remote_library_folder_page.dart';
 import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -33,6 +38,7 @@ void main() {
   });
   tearDownAll(() async {
     await appdata.saveData(false);
+    WebDavLibrarySource.resetCacheForTesting();
     LocalManager().close();
     JsEngine().dispose();
     debugDefaultTargetPlatformOverride = null;
@@ -43,17 +49,79 @@ void main() {
   setUp(() => appdata.settings['language'] = 'en-US');
 
   testWidgets(
-    'empty library offers import and opens the existing import flow',
+    'Import opens just the directory picker and cancellation keeps the library empty',
     (tester) async {
       await tester.pumpWidget(const MaterialApp(home: LocalComicsPage()));
       await tester.pumpAndSettle();
       expect(find.text('Your library is empty'), findsOneWidget);
+      const channel = MethodChannel('plugins.flutter.io/file_selector');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       await tester.tap(find.widgetWithText(FilledButton, 'Import'));
+      await tester.pump(const Duration(milliseconds: 150));
       await tester.pumpAndSettle();
-      expect(find.byType(ImportComicsWidget), findsOneWidget);
+      expect(calls, ['getDirectoryPath']);
+      expect(find.text('Your library is empty'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'a selected directory opens the shared folder page and remains on Local',
+    (tester) async {
+      final dir = Directory('${temp.path}/offline-books')..createSync();
+      Directory('${dir.path}/Series').createSync();
+      final sources = ComicSourceManager();
+      final previous = ComicSourceManager.runtimeSourceProvider;
+      ComicSourceManager.runtimeSourceProvider = remoteLibraryComicSources;
+      LocalFolders.entries.addListener(sources.refreshRuntimeSources);
+      const channel = MethodChannel('plugins.flutter.io/file_selector');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'getDirectoryPath');
+        return dir.path;
+      });
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(channel, null);
+        for (final folder in LocalFolders.entries.value) {
+          await LocalFolders.remove(folder);
+        }
+        LocalFolders.entries.removeListener(sources.refreshRuntimeSources);
+        ComicSourceManager.runtimeSourceProvider = previous;
+        sources.refreshRuntimeSources();
+      });
+      await tester.pumpWidget(const MaterialApp(home: LocalComicsPage()));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await pickLocalFolder(tester.element(find.byType(LocalComicsPage)));
+        // Complete real directory IO before returning to the fake widget clock.
+        final key = LocalFolders.entries.value.single.library.sourceKey;
+        final page = await WebDavLibraryEngines.find(
+          key,
+        )!.loadComicsInRoot('/', 1);
+        expect(page.data.single.title, 'Series');
+      });
+      await tester.pumpAndSettle();
+      expect(find.byType(RemoteLibraryFolderPage), findsOneWidget);
+      expect(find.text('Series'), findsOneWidget);
+      expect(find.text('offline-books'), findsOneWidget);
+      Navigator.of(tester.element(find.byType(RemoteLibraryFolderPage))).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(LibraryFolderTile), findsOneWidget);
+      expect(find.text('offline-books'), findsOneWidget);
+      expect(find.text('Your library is empty'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
   );
 
   testWidgets('empty category and query can return to the full library', (
@@ -122,7 +190,9 @@ void main() {
               ).copyWith(textScaler: const TextScaler.linear(1.5)),
               child: child!,
             ),
-            home: const Scaffold(body: DataSyncSettings(storageOnly: true, section: 'Downloads')),
+            home: const Scaffold(
+              body: DataSyncSettings(storageOnly: true, section: 'Downloads'),
+            ),
           ),
         );
         await tester.pumpAndSettle();

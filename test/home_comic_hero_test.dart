@@ -166,7 +166,7 @@ void main() {
             PaintingBinding.instance.imageCache.putIfAbsent(
               provider is HistoryImageProvider
                   ? provider.forCover(255, 377)
-                  : (provider as CachedImageProvider).forCover(98, 136),
+                  : (provider as CachedImageProvider).forCover(255, 377),
               () => OneFrameImageStreamCompleter(
                 SynchronousFuture(ImageInfo(image: pixels!.clone())),
               ),
@@ -190,7 +190,7 @@ void main() {
         await ReadLaterManager().addMultiple(readLater);
         await tester.pumpAndSettle();
         final tiles = find.byWidgetPredicate(
-          (w) => w is ComicTile || w is SimpleComicTile,
+          (w) => w is ComicTile,
         );
         expect(tiles, findsNWidgets(histories.length * 2));
 
@@ -199,10 +199,7 @@ void main() {
           final hero = tester.widget<Hero>(
             find.descendant(of: tile, matching: find.byType(Hero)),
           );
-          final widget = tester.widget(tile);
-          final comic = widget is ComicTile
-              ? widget.comic
-              : (widget as SimpleComicTile).comic;
+          final comic = tester.widget<ComicTile>(tile).comic;
           navigatorKey.currentState!.push(
             MaterialPageRoute<void>(
               builder: (_) => Scaffold(

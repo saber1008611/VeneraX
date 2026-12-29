@@ -124,14 +124,10 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
                     ),
                   ),
                   for (final m in c.members)
-                    ListTile(
-                      leading: SizedBox(
-                        width: 32,
-                        height: 44,
-                        child: _buildMemberCover(
-                          m,
-                          ComicType.fromKey(m.sourceKey),
-                        ),
+                    ComicInfoTile(
+                      cover: _buildMemberCover(
+                        m,
+                        ComicType.fromKey(m.sourceKey),
                       ),
                       title: Text(
                         m.label,
@@ -317,21 +313,14 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
           trailing: const Icon(Icons.edit),
           onTap: _rename,
         ),
-        ListTile(
+        ComicInfoTile(
           title: Text("Cover".tl),
           subtitle: Text(
             c.customCover.trim().isEmpty
                 ? "Using the first comic's cover".tl
                 : "Custom".tl,
           ),
-          // A thumbnail of what is actually in use: the path itself told the
-          // user nothing, and this is the only way to see the result without
-          // leaving the page.
-          trailing: SizedBox(
-            width: 32,
-            height: 44,
-            child: _buildCoverPreview(c),
-          ),
+          cover: _buildCoverPreview(c),
           onTap: _setCover,
         ),
         const Divider(height: 1),
@@ -407,13 +396,9 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
     final available = type == ComicType.local
         ? LocalManager().find(member.comicId, ComicType.local) != null
         : ComicSource.find(member.sourceKey) != null;
-    return ListTile(
+    return ComicInfoTile(
       key: ValueKey(member.refKey),
-      leading: SizedBox(
-        width: 36,
-        height: 48,
-        child: _buildMemberCover(member, type),
-      ),
+      cover: _buildMemberCover(member, type),
       title: Text(
         member.label,
         maxLines: 1,
@@ -492,10 +477,7 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
     if (provider == null) {
       return const ComicCoverPlaceholder();
     }
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(4),
-      child: comicCoverImage(provider),
-    );
+    return comicCoverImage(provider);
   }
 
   /// Thumbnail of the cover currently in effect, custom or borrowed.
@@ -503,16 +485,8 @@ class _ComicCollectionEditPageState extends State<ComicCollectionEditPage> {
     final cover = c.displayCover;
     const placeholder = ComicCoverPlaceholder();
     if (cover.isEmpty) return placeholder;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(4),
-      child: Image(
-        // Loaded through the collection's own source so a borrowed cover picks
-        // up the owning member's auth headers.
-        image: CachedImageProvider(cover, sourceKey: c.sourceKey, cid: c.id),
-        fit: BoxFit.cover,
-        frameBuilder: (_, child, frame, _) => frame == null ? placeholder : child,
-        errorBuilder: (_, _, _) => placeholder,
-      ),
+    return comicCoverImage(
+      CachedImageProvider(cover, sourceKey: c.sourceKey, cid: c.id),
     );
   }
 

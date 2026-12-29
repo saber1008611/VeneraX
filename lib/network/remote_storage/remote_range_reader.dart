@@ -18,6 +18,7 @@ class RemoteRangeReader {
     RemoteRangeCache? cache,
     String? cacheKey,
     this.readOnly = false,
+    this.localRead,
   }) : _link = link,
        _dio = dio ?? AppDio(),
        _scheduler = scheduler ?? RemoteReadScheduler(),
@@ -28,6 +29,7 @@ class RemoteRangeReader {
   }
 
   final int size;
+  final Future<Uint8List> Function(int offset, int length)? localRead;
 
   /// Allow sharing immutable buffers with other readers of the same archive.
   final bool readOnly;
@@ -87,6 +89,14 @@ class RemoteRangeReader {
     CancelToken? cancelToken,
     RemoteReadContext context,
   ) async {
+    final readLocal = localRead;
+    if (readLocal != null) {
+      return _scheduler.run(() async {
+        final bytes = await readLocal(offset, length);
+        _checkCancelled(cancelToken);
+        return bytes;
+      }, cancelToken: cancelToken, context: context);
+    }
     var refreshed = false;
     var rateLimitRetries = 0;
     while (true) {

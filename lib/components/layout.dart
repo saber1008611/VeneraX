@@ -75,20 +75,57 @@ class SliverGridDelegateWithFixedHeight extends SliverGridDelegate {
   }
 }
 
+/// Mounted above navigation so kept-alive tabs and horizontal shelves see
+/// both settings change together, without subscribing every book to settings.
+class ComicLayoutScope extends StatelessWidget {
+  const ComicLayoutScope({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: appdata.settings,
+    child: child,
+    builder: (_, child) => _ComicLayout(SliverGridDelegateWithComics(), child!),
+  );
+}
+
+class _ComicLayout extends InheritedWidget {
+  const _ComicLayout(this.delegate, Widget child) : super(child: child);
+  final SliverGridDelegateWithComics delegate;
+
+  @override
+  bool updateShouldNotify(_ComicLayout oldWidget) =>
+      delegate.shouldRelayout(oldWidget.delegate);
+}
+
 class SliverGridDelegateWithComics extends SliverGridDelegate {
   SliverGridDelegateWithComics();
 
-  final double scale = (appdata.settings['comicTileScale'] as num).toDouble();
+  static SliverGridDelegateWithComics of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_ComicLayout>()?.delegate ??
+      SliverGridDelegateWithComics();
 
-  /// Cards per row on phones and tablets (from the setting, 2-10). Null on
-  /// desktop: there the grid keeps the original behaviour and derives the
-  /// count from the window width and the tile size slider.
-  final int? columns = App.isDesktop
-      ? null
-      : ((appdata.settings['comicGridColumns'] as num?)?.toInt() ?? 3).clamp(
-          2,
-          10,
-        );
+  final double scale = (appdata.settings['comicTileScale'] as num)
+      .toDouble()
+      .clamp(0.5, 1.5);
+  final int columns =
+      ((appdata.settings['comicGridColumns'] as num?)?.toInt() ?? 3).clamp(
+        2,
+        10,
+      );
+
+  static const padding = EdgeInsets.symmetric(horizontal: 6, vertical: 8);
+  static const titleHeight = 24.0;
+
+  Size coverSize(double width) {
+    final w = math.max(
+      0.0,
+      width / columnsForWidth(width) - padding.horizontal,
+    );
+    // Preserve a portrait crop at the minimum while keeping every slider
+    // step effective. The column count alone owns the available width.
+    return Size(w, w * (1.48 + (scale - 1) * 0.6));
+  }
 
   @override
   SliverGridLayout getLayout(SliverConstraints constraints) {
@@ -99,9 +136,7 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
   }
 
   int columnsForWidth(double width) {
-    // Mobile uses the configured count; a desktop window keeps the adaptive
-    // layout (192dp base tile scaled by the slider).
-    int crossAxisCount = columns ?? (width / (192.0 * scale)).ceil();
+    int crossAxisCount = columns;
     // Never ask for more columns than the window can give a pixel each; a
     // zero-width viewport would otherwise produce an infinite extent below.
     if (width > 0) {
@@ -115,26 +150,14 @@ class SliverGridDelegateWithComics extends SliverGridDelegate {
     double width, {
     bool reverse = false,
   }) {
-    // The tile size slider stretches the card instead of the column count:
-    // smaller cards are shorter, bigger cards taller.
-    final childAspectRatio = 0.64 / scale;
-    const crossAxisSpacing = 0.0;
     final crossAxisCount = columnsForWidth(width);
-    final double usableCrossAxisExtent = math.max(
-      0.0,
-      width - crossAxisSpacing * (crossAxisCount - 1),
-    );
-    final double childCrossAxisExtent = usableCrossAxisExtent / crossAxisCount;
-    // Reserve the title and padding separately on narrow grids. Otherwise
-    // reducing tile scale can turn a portrait cover into a landscape crop.
-    final childMainAxisExtent = math.max(
-      childCrossAxisExtent / childAspectRatio,
-      42.0 + math.max(0.0, childCrossAxisExtent - 12) * 1.32,
-    );
+    final childCrossAxisExtent = width / crossAxisCount;
+    final childMainAxisExtent =
+        coverSize(width).height + padding.vertical + titleHeight;
     return SliverGridRegularTileLayout(
       crossAxisCount: crossAxisCount,
       mainAxisStride: childMainAxisExtent,
-      crossAxisStride: childCrossAxisExtent + crossAxisSpacing,
+      crossAxisStride: childCrossAxisExtent,
       childMainAxisExtent: childMainAxisExtent,
       childCrossAxisExtent: childCrossAxisExtent,
       reverseCrossAxis: reverse,

@@ -16,7 +16,8 @@ import 'package:venera/pages/downloading_page.dart';
 import 'package:venera/pages/favorites/favorites_page.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
-import 'package:venera/pages/home_page.dart';
+import 'package:venera/features/webdav_library/local_folders.dart';
+import 'library_folder_tile.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 class LocalComicsPage extends StatefulWidget {
@@ -80,6 +81,7 @@ class _LocalComicsPageState extends State<LocalComicsPage>
     var sort = appdata.implicitData["local_sort"] ?? "default";
     sortType = LocalSortType.fromString(sort);
     comics = _collectComics();
+    LocalFolders.entries.addListener(update);
     LocalManager().addListener(update);
     _tabController = TabController(length: 4, vsync: this);
     _tabController.addListener(_onTabChanged);
@@ -91,6 +93,7 @@ class _LocalComicsPageState extends State<LocalComicsPage>
     _batch?.cancel();
     _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
+    LocalFolders.entries.removeListener(update);
     LocalManager().removeListener(update);
     super.dispose();
   }
@@ -226,11 +229,21 @@ class _LocalComicsPageState extends State<LocalComicsPage>
 
   @override
   Widget build(BuildContext context) {
+    final folders = currentTab != null || multiSelectMode
+        ? const <LocalFolderStore>[]
+        : LocalFolders.entries.value
+              .where(
+                (folder) => folder.name.toLowerCase().contains(
+                  keyword.trim().toLowerCase(),
+                ),
+              )
+              .toList();
     List<Widget> selectActions = [
       IconButton(
-          icon: const Icon(Icons.select_all),
-          tooltip: "Select All".tl,
-          onPressed: selectAll),
+        icon: const Icon(Icons.select_all),
+        tooltip: "Select All".tl,
+        onPressed: selectAll,
+      ),
       IconButton(
           icon: const Icon(Icons.deselect),
           tooltip: "Deselect".tl,
@@ -361,9 +374,21 @@ class _LocalComicsPageState extends State<LocalComicsPage>
                 ),
               ),
             ),
-          if (comics.isEmpty)
-            _emptyLibrary()
-          else
+          if (folders.isNotEmpty)
+            SliverGrid.builder(
+              gridDelegate: SliverGridDelegateWithComics.of(context),
+              itemCount: folders.length,
+              itemBuilder: (context, index) {
+                final folder = folders[index];
+                return LibraryFolderTile(
+                  library: folder.library,
+                  root: '/',
+                  local: folder,
+                );
+              },
+            ),
+          if (comics.isEmpty && folders.isEmpty) _emptyLibrary(),
+          if (comics.isNotEmpty)
             SliverGridComics(
             comics: comics,
             enableHero: false,
@@ -488,7 +513,7 @@ class _LocalComicsPageState extends State<LocalComicsPage>
               Text(
                 (filtered
                         ? 'Try another search or return to all comics.'
-                        : 'Import comics to start reading offline.')
+                        : 'Select a folder to start reading offline.')
                     .tl,
                 textAlign: TextAlign.center,
                 style: TextStyle(color: context.colorScheme.onSurfaceVariant),
@@ -520,14 +545,11 @@ class _LocalComicsPageState extends State<LocalComicsPage>
     );
   }
 
-  void _openImport() => showDialog(
-    barrierDismissible: false,
-    context: context,
-    builder: (context) => const ImportComicsWidget(),
-  );
+  void _openImport() => pickLocalFolder(context);
 
   void _showNotDownloadedDialog(LocalComic comic) {
-    final hasSource = comic.comicType != ComicType.local &&
+    final hasSource =
+        comic.comicType != ComicType.local &&
         comic.comicType.comicSource != null;
     showDialog(
       context: context,
@@ -535,17 +557,14 @@ class _LocalComicsPageState extends State<LocalComicsPage>
         return ContentDialog(
           title: "Comic Not Available".tl,
           content: Text(
-            "This comic has not been downloaded yet. You can import local files or download it from the source.".tl,
+            "This comic has not been downloaded yet. You can add a local folder or download it from the source."
+                .tl,
           ).paddingHorizontal(16).paddingVertical(8),
           actions: [
             Button.text(
               onPressed: () {
                 Navigator.pop(context);
-                showDialog(
-                  barrierDismissible: false,
-                  context: this.context,
-                  builder: (context) => const ImportComicsWidget(),
-                );
+                _openImport();
               },
               child: Text("Import".tl),
             ),

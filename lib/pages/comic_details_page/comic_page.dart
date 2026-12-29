@@ -452,7 +452,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
                 inset(buildChapters()),
                 inset(buildComments()),
                 inset(buildThumbnails()),
-                inset(buildRecommend()),
+                buildRecommend(),
                 SliverPadding(
                   padding: EdgeInsets.only(
                     bottom: context.padding.bottom + 80,
@@ -927,8 +927,6 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       ],
     );
 
-    // Windows 继续沿用旧版紧凑头部：左侧固定宽度封面，右侧信息，最右一列
-    // 阅读按钮；新版半屏封面留给移动端。全屏背景层在两种布局下都保留。
     if (App.isWindows) {
       yield _buildLegacyDetailsHeader(horizontalInset);
       return;
@@ -938,16 +936,13 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isWide = constraints.maxWidth >= _comicDetailsWideBreakpoint;
-          // 低于这个宽度时仍用原来的紧凑布局；否则封面占屏幕一半，
-          // 右侧信息在上、阅读按钮贴封面底边右下角。
-          final useSideBySide = constraints.maxWidth >= 600;
-          final coverWidth = useSideBySide
-              ? constraints.maxWidth * 0.5
-              : constraints.maxWidth < 400
-              ? 96.0
-              : 112.0;
-          final coverHeight = coverWidth / 0.72;
-          final cover = _buildDetailsCover(coverWidth);
+          final size = SliverGridDelegateWithComics.of(
+            context,
+          ).coverSize(constraints.maxWidth);
+          final coverHeight = size.height;
+          final useSideBySide =
+              constraints.maxWidth >= 600 && coverHeight >= 200;
+          final cover = _buildDetailsCover(size);
           final summary = _buildComicSummary(isWide);
 
           final Widget content;
@@ -1017,13 +1012,11 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
         child: LayoutBuilder(
           builder: (context, constraints) {
             final isWide = constraints.maxWidth >= _comicDetailsWideBreakpoint;
-            final coverWidth = isWide
-                ? 162.0
-                : constraints.maxWidth < 400
-                ? 96.0
-                : 112.0;
-            final coverHeight = coverWidth / 0.72;
-            final cover = _buildDetailsCover(coverWidth);
+            final size = SliverGridDelegateWithComics.of(
+              context,
+            ).coverSize(constraints.maxWidth + horizontalInset * 2);
+            final coverHeight = size.height.clamp(112.0, double.infinity);
+            final cover = _buildDetailsCover(size);
             final summary = _buildComicSummary(isWide);
             final readingActions = _buildReadingActions(
               isWide: isWide,
@@ -1171,7 +1164,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     );
   }
 
-  Widget _buildDetailsCover(double width) {
+  Widget _buildDetailsCover(Size size) {
     Widget cover = AnimatedImage(
       key: ValueKey(_coverRefreshVersion),
       image: _displayCover,
@@ -1207,8 +1200,8 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       child: Hero(
         tag: "cover${widget.heroID}",
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: SizedBox(width: width, height: width / 0.72, child: cover),
+          borderRadius: BorderRadius.circular(8),
+          child: SizedBox.fromSize(size: size, child: cover),
         ),
       ),
     );

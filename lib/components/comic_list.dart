@@ -920,12 +920,9 @@ class ComicListState extends State<ComicList> {
         ),
       );
     }
-    final source = _visibleComics.firstOrNull?.sourceKey;
     return _ContinuousComicGrid(
       key: _firstGrid,
       comics: _visibleComics,
-      titleOnCover: widget.singleGrid ||
-          (source != null && WebDavLibraryEngines.find(source) != null),
       onEnd: () => _loadAfter(last),
     );
   }

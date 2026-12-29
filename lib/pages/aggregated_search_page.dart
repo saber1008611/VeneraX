@@ -99,12 +99,6 @@ class _SliverSearchResultState extends State<_SliverSearchResult>
     with AutomaticKeepAliveClientMixin {
   bool isLoading = true;
 
-  static const _kComicHeight = 162.0;
-
-  get _comicWidth => _kComicHeight * 0.7;
-
-  static const _kLeftPadding = 16.0;
-
   List<Comic>? comics;
 
   String? error;
@@ -162,26 +156,6 @@ class _SliverSearchResultState extends State<_SliverSearchResult>
     if (mounted) setState(() {});
   }
 
-  Widget buildPlaceHolder() {
-    return Container(
-      height: _kComicHeight,
-      width: _comicWidth,
-      margin: const EdgeInsets.only(left: _kLeftPadding),
-      decoration: BoxDecoration(
-        color: context.colorScheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(8),
-      ),
-    );
-  }
-
-  Widget buildComic(Comic c) {
-    return SimpleComicTile(
-      comic: c,
-      withTitle: true,
-      showFavorite: true,
-    ).paddingLeft(_kLeftPadding).paddingBottom(2);
-  }
-
   @override
   Widget build(BuildContext context) {
     if (error != null && error!.startsWith("CloudflareException")) {
@@ -204,36 +178,23 @@ class _SliverSearchResultState extends State<_SliverSearchResult>
             title: Text(widget.source.name),
           ),
           if (isLoading)
-            SizedBox(
-              height: _kComicHeight,
-              width: double.infinity,
-              child: Shimmer(
-                child: LayoutBuilder(
-                  builder: (context, constrains) {
-                    var itemWidth = _comicWidth + _kLeftPadding;
-                    var items = (constrains.maxWidth / itemWidth).ceil();
-                    return Stack(
-                      children: [
-                        Positioned(
-                          left: 0,
-                          top: 0,
-                          bottom: 0,
-                          child: Row(
-                            children: List.generate(
-                              items,
-                              (index) => buildPlaceHolder(),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
+            Shimmer(
+              child: ComicCoverStrip(
+                itemCount: SliverGridDelegateWithComics.of(context).columns,
+                itemBuilder: (context, index) => ComicCoverFrame(
+                  title: '',
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: context.colorScheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
                 ),
               ),
             )
           else if (error != null || comics == null || comics!.isEmpty)
             SizedBox(
-              height: _kComicHeight,
+              height: 52,
               child: Column(
                 children: [
                   Row(
@@ -254,12 +215,10 @@ class _SliverSearchResultState extends State<_SliverSearchResult>
               ).paddingHorizontal(16),
             )
           else
-            SizedBox(
-              height: _kComicHeight,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                children: [for (var c in comics!) buildComic(c)],
-              ),
+            ComicCoverStrip(
+              itemCount: comics!.length,
+              itemBuilder: (context, index) =>
+                  SimpleComicTile(comic: comics![index]),
             ),
         ],
       ).paddingBottom(16),

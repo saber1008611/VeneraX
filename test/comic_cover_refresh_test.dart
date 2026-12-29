@@ -415,7 +415,7 @@ void main() {
         verify(5);
         tester.view.physicalSize = const Size(540, 1700);
         await tester.pumpAndSettle();
-        verify(3);
+        verify(5); // Window resizing must preserve the configured count.
         expect(calls, [1, 2, 3, 4]);
         await tester.pumpWidget(const SizedBox.shrink());
       },
@@ -735,10 +735,7 @@ void main() {
         controller.jumpTo(0);
         await tester.pumpAndSettle();
         expect(pagination.page, 1);
-        expect(
-          tester.widget<ComicTile>(find.byType(ComicTile).first).titleOnCover,
-          folder,
-        );
+        expect(find.byType(ComicCoverFrame), findsWidgets);
         expect(
           tester.widget<ComicTile>(find.byType(ComicTile).first).comic.id,
           '1-0',

@@ -156,7 +156,7 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(const MaterialApp(home: HomePage()));
       await tester.pumpAndSettle();
-      expect(find.text('Download book'), findsOneWidget);
+      expect(find.text('Download book'), findsNWidgets(2)); // Task and shelf title.
       expect(find.textContaining('30%'), findsOneWidget);
       expect(find.byTooltip('Stop translation'), findsOneWidget);
       expect(find.byTooltip('Remove from translation library'), findsOneWidget);

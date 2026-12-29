@@ -1710,19 +1710,11 @@ class _RecentComicTile extends StatelessWidget {
                   : null,
             ),
             padding: const EdgeInsets.symmetric(vertical: 13),
-            child: Row(
+            child: ComicCoverRow(
+              inset: horizontal * 2,
+              cover: image == null ? null : comicCoverImage(image),
               children: [
-                Container(
-                  width: 40,
-                  height: 54,
-                  clipBehavior: Clip.antiAlias,
-                  decoration: BoxDecoration(
-                    color: context.colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: comicCoverImage(image),
-                ),
-                const SizedBox(width: 12),
+                if (image != null) const SizedBox(width: 12),
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, constraints) => Column(

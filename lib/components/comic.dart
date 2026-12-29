@@ -208,7 +208,11 @@ class _RenderShelfImage extends RenderImage {
   }
 }
 
-Widget comicCoverImage(ImageProvider? image, {bool shelf = false}) {
+Widget comicCoverImage(
+  ImageProvider? image, {
+  bool shelf = false,
+  Widget? fallback,
+}) {
   Widget clip(Widget child) => shelf
       ? ClipRRect(borderRadius: BorderRadius.circular(8), child: child)
       : child;
@@ -242,7 +246,7 @@ Widget comicCoverImage(ImageProvider? image, {bool shelf = false}) {
           );
         },
         errorBuilder: (_, _, _) =>
-            clip(const ComicCoverPlaceholder(error: true)),
+            clip(fallback ?? const ComicCoverPlaceholder(error: true)),
       );
       if (!sized) return cover;
       return _PendingCover(image: cover, shelf: shelf);
@@ -393,7 +397,6 @@ class ComicTile extends StatelessWidget {
     this.enableLongPressed = true,
     this.enableContextMenu = true,
     this.coverOverlay,
-    this.titleOnCover = false,
     this.badge,
     this.menuOptions,
     this.onTap,
@@ -408,7 +411,6 @@ class ComicTile extends StatelessWidget {
 
   final bool enableContextMenu;
   final Widget? coverOverlay;
-  final bool titleOnCover;
 
   final String? badge;
 
@@ -419,7 +421,7 @@ class ComicTile extends StatelessWidget {
   final VoidCallback? onLongPressed;
   final VoidCallback? onSecondaryPressed;
 
-  final int? heroID;
+  final Object? heroID;
 
   static final _chapterProgressLoads =
       <String, Future<ComicChapterProgressInfo>>{};
@@ -939,183 +941,127 @@ class ComicTile extends StatelessWidget {
           image = Hero(tag: "cover$heroID", child: image);
         }
 
-        final overlayTitle = titleOnCover && useWorkspaceFrame(context) && constraints.maxWidth >= 85;
-        if (overlayTitle) {
-          // Avoid a blurred shadow and full-tile gradient behind every
-          // cover. Only the title area needs a contrast layer.
-          final titleStyle = TextStyle(
-            fontSize: constraints.maxWidth < 125 ? 12 : 14,
-            color: Colors.white,
-            height: 1.22,
-            fontWeight: FontWeight.w600,
-          );
-          image = Stack(
-            fit: StackFit.expand,
-            children: [
-              image,
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: DecoratedBox(
-                  decoration: const BoxDecoration(
-                    borderRadius: BorderRadius.vertical(bottom: Radius.circular(8)),
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: [0, .45, 1],
-                      colors: [Color(0x00000000), Color(0x87000000), Color(0xD9000000)],
-                    ),
-                  ),
-                  child: Padding(
-                    padding: EdgeInsets.fromLTRB(8, 24, 8, history == null ? 9 : 25),
-                    child: Text(
-                      comic.title.replaceAll('\n', ' '),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: titleStyle,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          );
-        }
-
         return InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: _onTap,
           onLongPress: enableLongPressed ? () => _onLongPressed(context) : null,
           onSecondaryTapDown: (detail) => onSecondaryTap(detail, context),
-          child: Column(
-            children: [
-              Expanded(
-                child: Stack(
-                  children: [
-                    Positioned.fill(child: image),
-                    // Top-right for the same reason as detailed mode: the outer
-                    // Stack's status badges own the top-left corner.
-                    if (_isCollection)
-                      Positioned(
-                        right: 4,
-                        top: 4,
-                        child: _buildCollectionMarker(
-                          context,
-                          size: constraints.maxWidth < 80 ? 10 : 13,
-                        ),
-                      )
-                    else if (_showCollectionStatus)
-                      Positioned(
-                        right: 4,
-                        top: 4,
-                        child: _buildCollectionStatusMarker(
-                          size: constraints.maxWidth < 80 ? 10 : 13,
-                        ),
-                      ),
-                    if (!overlayTitle) Align(
-                      alignment: Alignment.bottomRight,
-                      child: (() {
-                        final subtitle = comic.subtitle
-                            ?.replaceAll('\n', '')
-                            .trim();
-                        final text = comic.description.isNotEmpty
-                            ? comic.description.split('|').join('\n')
-                            : (subtitle?.isNotEmpty == true ? subtitle : null);
-                        final fortSize = constraints.maxWidth < 80
-                            ? 8.0
-                            : constraints.maxWidth < 150
-                            ? 10.0
-                            : 12.0;
-
-                        var lines = text == null
-                            ? <String>[]
-                            : text.split('\n');
-                        lines.removeWhere((e) => e.trim().isEmpty);
-                        if (lines.length > 3) {
-                          lines = lines.sublist(0, 3);
-                        }
-                        final pageCount = _showPageCount
-                            ? const ComicStateRepository().quickPageCountFor(
-                                comic,
-                              )
-                            : null;
-                        // Prepended after the description was already trimmed to
-                        // its 3 lines, so the count adds a line instead of
-                        // costing one. Sources that already spell the count into
-                        // the description would otherwise say it twice.
-                        if (pageCount != null &&
-                            !lines.any((e) => e.containsNumber(pageCount))) {
-                          lines.insert(0, '${pageCount}P');
-                        }
-
-                        if (lines.isEmpty) {
-                          return const SizedBox();
-                        }
-
-                        var children = <Widget>[];
-                        for (var line in lines) {
-                          children.add(
-                            Container(
-                              margin: const EdgeInsets.fromLTRB(2, 0, 2, 2),
-                              padding: constraints.maxWidth < 80
-                                  ? const EdgeInsets.fromLTRB(3, 1, 3, 1)
-                                  : constraints.maxWidth < 150
-                                  ? const EdgeInsets.fromLTRB(4, 2, 4, 2)
-                                  : const EdgeInsets.fromLTRB(5, 2, 5, 2),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(8),
-                                color: Colors.black.toOpacity(0.5),
-                              ),
-                              constraints: BoxConstraints(
-                                maxWidth: constraints.maxWidth,
-                              ),
-                              child: Text(
-                                line,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: fortSize,
-                                  color: Colors.white,
-                                ),
-                                textAlign: TextAlign.right,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          );
-                        }
-                        return Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: children,
-                        );
-                      })(),
+          child: ComicCoverFrame(
+            title: comic.title,
+            child: Stack(
+              children: [
+                Positioned.fill(child: image),
+                // Top-right for the same reason as detailed mode: the outer
+                // Stack's status badges own the top-left corner.
+                if (_isCollection)
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: _buildCollectionMarker(
+                      context,
+                      size: constraints.maxWidth < 80 ? 10 : 13,
                     ),
-                    if (history != null)
-                      Positioned(
-                        left: 2,
-                        bottom: 2,
-                        child: _ChapterBadge(
-                          tile: this,
-                          history: history,
-                          maxWidth: constraints.maxWidth * .72,
+                  )
+                else if (_showCollectionStatus)
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: _buildCollectionStatusMarker(
+                      size: constraints.maxWidth < 80 ? 10 : 13,
+                    ),
+                  ),
+                Align(
+                  alignment: Alignment.bottomRight,
+                  child: (() {
+                    final subtitle = comic.subtitle
+                        ?.replaceAll('\n', '')
+                        .trim();
+                    final text = comic.description.isNotEmpty
+                        ? comic.description.split('|').join('\n')
+                        : (subtitle?.isNotEmpty == true ? subtitle : null);
+                    final fortSize = constraints.maxWidth < 80
+                        ? 8.0
+                        : constraints.maxWidth < 150
+                        ? 10.0
+                        : 12.0;
+
+                    var lines = text == null ? <String>[] : text.split('\n');
+                    lines.removeWhere((e) => e.trim().isEmpty);
+                    if (lines.length > 3) {
+                      lines = lines.sublist(0, 3);
+                    }
+                    final pageCount = _showPageCount
+                        ? const ComicStateRepository().quickPageCountFor(comic)
+                        : null;
+                    // Prepended after the description was already trimmed to
+                    // its 3 lines, so the count adds a line instead of
+                    // costing one. Sources that already spell the count into
+                    // the description would otherwise say it twice.
+                    if (pageCount != null &&
+                        !lines.any((e) => e.containsNumber(pageCount))) {
+                      lines.insert(0, '${pageCount}P');
+                    }
+
+                    if (lines.isEmpty) {
+                      return const SizedBox();
+                    }
+
+                    var children = <Widget>[];
+                    for (var line in lines) {
+                      children.add(
+                        Container(
+                          margin: const EdgeInsets.fromLTRB(2, 0, 2, 2),
+                          padding: constraints.maxWidth < 80
+                              ? const EdgeInsets.fromLTRB(3, 1, 3, 1)
+                              : constraints.maxWidth < 150
+                              ? const EdgeInsets.fromLTRB(4, 2, 4, 2)
+                              : const EdgeInsets.fromLTRB(5, 2, 5, 2),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            color: Colors.black.toOpacity(0.5),
+                          ),
+                          constraints: BoxConstraints(
+                            maxWidth: constraints.maxWidth,
+                          ),
+                          child: Text(
+                            line,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w500,
+                              fontSize: fortSize,
+                              color: Colors.white,
+                            ),
+                            textAlign: TextAlign.right,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
+                      );
+                    }
+                    return FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: children,
                       ),
-                    if (coverOverlay != null)
-                      Positioned.fill(child: IgnorePointer(child: coverOverlay)),
-                  ],
+                    );
+                  })(),
                 ),
-              ),
-              if (!overlayTitle) Padding(
-                padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
-                child: Text(
-                  comic.title.replaceAll('\n', ''),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w500),
-                ),
-              ),
-            ],
-          ).paddingHorizontal(6).paddingVertical(8),
+                if (history != null)
+                  Positioned(
+                    left: 2,
+                    bottom: 2,
+                    child: _ChapterBadge(
+                      tile: this,
+                      history: history,
+                      maxWidth: constraints.maxWidth * .72,
+                    ),
+                  ),
+                if (coverOverlay != null)
+                  Positioned.fill(child: IgnorePointer(child: coverOverlay)),
+              ],
+            ),
+          ),
         );
       },
     );

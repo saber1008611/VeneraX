@@ -387,14 +387,20 @@ class DirectoryPicker {
 
   static const _methodChannel = MethodChannel("venera/method_channel");
 
-  Future<Directory?> pickDirectory({bool directAccess = false}) async {
+  // Keep persistent library roots out of the temporary-file finalizer.
+  Future<Directory?> pickDirectory({
+    bool directAccess = false,
+    bool persistent = false,
+  }) async {
     IO._selectingFiles++;
     try {
       String? directory;
       if (App.isWindows || App.isLinux) {
         directory = await file_selector.getDirectoryPath();
       } else if (App.isAndroid) {
-        directory = (await AndroidDirectory.pickDirectory())?.path;
+        final selected = await AndroidDirectory.pickDirectory();
+        if (persistent && !directAccess) return selected;
+        directory = selected?.path;
         if (directory != null && directAccess) {
           // Native library does not have access to the directory. Copy it to cache.
           var cache = FilePath.join(App.cachePath, "selected_directory");
@@ -412,7 +418,7 @@ class DirectoryPicker {
         );
       }
       if (directory == null) return null;
-      _finalizer.attach(this, directory);
+      if (!persistent) _finalizer.attach(this, directory);
       return Directory(directory);
     } finally {
       Future.delayed(const Duration(milliseconds: 100), () {

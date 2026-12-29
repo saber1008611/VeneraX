@@ -348,12 +348,12 @@ class Appdata with Init, ChangeNotifier {
 
   /// Cards per row default: three on a phone, five on a tablet. Only when the
   /// user never moved the slider, so an explicit choice survives upgrades.
-  /// Desktop keeps the adaptive grid that scales with the window instead.
+  /// Desktop starts at five columns.
   void _applyGridColumnDefault() {
     final touched = settings['touchedSettings'];
-    if (!App.isMobile || touched is! List) return;
+    if (touched is! List) return;
     if (touched.contains('comicGridColumns')) return;
-    settings['comicGridColumns'] = App.isTablet ? 5 : 3;
+    settings['comicGridColumns'] = App.isDesktop || App.isTablet ? 5 : 3;
   }
 
   @override
@@ -456,8 +456,8 @@ class Settings with ChangeNotifier {
 
   final _data = <String, dynamic>{
     'comicDisplayMode': 'brief', // grid cards only (kept for sync compat)
-    'comicTileScale': 1.00, // 0.75-1.25
-    'comicGridColumns': 3, // 2-10, cards per row (mobile only)
+    'comicTileScale': 1.00, // 0.5-1.5
+    'comicGridColumns': 3, // 2-10, cards per row
     'color': 'system', // red, pink, purple, green, orange, blue
     'theme_mode': 'system', // light, dark, system
     'glassStyle': 'clear',

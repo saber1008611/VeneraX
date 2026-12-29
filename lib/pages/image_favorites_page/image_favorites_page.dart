@@ -457,10 +457,7 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
   /// 漫画网格：每部漫画一个封面格子，点击进入该漫画专属的图片网格子页。
   Widget _buildComicGridSliver() {
     return SliverGrid(
-      gridDelegate: const SliverGridDelegateWithFixedHeight(
-        maxCrossAxisExtent: 180,
-        itemHeight: 240,
-      ),
+      gridDelegate: SliverGridDelegateWithComics.of(context),
       delegate: SliverChildBuilderDelegate(
         (context, index) => _ImageFavoritesComicGridItem(
           key: ValueKey(
@@ -470,7 +467,7 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
         ),
         childCount: comics.length,
       ),
-    ).sliverPadding(const EdgeInsets.symmetric(horizontal: 8));
+    );
   }
 }
 

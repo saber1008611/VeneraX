@@ -18,6 +18,7 @@ import 'package:venera/utils/translations.dart';
 import 'package:venera/foundation/throttled_task_runner.dart';
 import 'package:venera/network/webdav.dart';
 import 'package:venera/network/remote_storage/remote_storage.dart';
+import 'local_folders.dart';
 import 'remote_archive_comic.dart';
 import 'package:venera/features/comic_storage/remote_mobi.dart';
 import 'remote_comic_work.dart';
@@ -914,9 +915,12 @@ class WebDavLibrarySource {
   /// back without changing the user-facing library configuration.
   @visibleForTesting
   static bool? liveModeOverride;
-  static bool get isLiveMode =>
-      liveModeOverride ??
-      appdata.settings['webdavComicLibraryIndexedMode'] != true;
+  static bool get _localFolder =>
+      (Zone.current[_webDavLibraryContextKey] as _WebDavLibraryContext?)
+          ?.config.remoteStore is LocalFolderStore;
+
+  static bool get isLiveMode => _localFolder ||
+      (liveModeOverride ?? appdata.settings['webdavComicLibraryIndexedMode'] != true);
   static String get _activeSourceKey =>
       (Zone.current[_webDavLibraryContextKey] as _WebDavLibraryContext?)
           ?.config
@@ -1089,6 +1093,7 @@ class WebDavLibrarySource {
   }
 
   static bool get _canScrapeMetadata =>
+      !_localFolder &&
       _metadataScraper != null &&
       (_metadataScrapingEnabled == null || _metadataScrapingEnabled!());
 
@@ -1430,8 +1435,9 @@ class WebDavLibrarySource {
               ? config.childDirectoryPathFrom(root, entry.name)
               : config.childFilePath(root, entry.name);
           final id = _stableComicPath(config, path);
+          final store = config.remoteStore;
           final title = entry.isDirectory
-              ? entry.name
+              ? store is LocalFolderStore ? store.displayName(entry.name) : entry.name
               : comicFileStem(entry.name);
           final cover = _virtualCoverKey(
             entry.isDirectory ? 'dir' : 'archive',
@@ -1543,7 +1549,7 @@ class WebDavLibrarySource {
       if (backgroundRefresh) _refreshDirInBackground(config, path, key);
       if (allowStale) return memory.entries;
     }
-    if (!force) {
+    if (!force && config.remoteStore is! LocalFolderStore) {
       final disk = _cache.dirListing(config.cacheKey, path);
       if (disk != null) {
         final entries = _decodeDirEntries(disk.payload);
@@ -1591,12 +1597,16 @@ class WebDavLibrarySource {
       (entries) {
         final fetchedAt = DateTime.now().millisecondsSinceEpoch;
         _dirListings[key] = _WebDavDirListing(entries, fetchedAt);
-        _cache.putDirListing(
-          config.cacheKey,
-          path,
-          _encodeDirEntries(entries),
-          fetchedAt,
-        );
+        // Disk listings only benefit network libraries. Local directories
+        // remain in the same memory cache without encoding every page twice.
+        if (config.remoteStore is! LocalFolderStore) {
+          _cache.putDirListing(
+            config.cacheKey,
+            path,
+            _encodeDirEntries(entries),
+            fetchedAt,
+          );
+        }
         return entries;
       },
     ).catchError((Object error) async {
@@ -1608,6 +1618,7 @@ class WebDavLibrarySource {
         );
         return memory.entries;
       }
+      if (config.remoteStore is LocalFolderStore) throw error;
       final disk = _cache.dirListing(config.cacheKey, path);
       if (allowStale && disk != null) {
         Log.warning(
@@ -2660,10 +2671,14 @@ class WebDavLibrarySource {
   ) {
     final key = jsonEncode([config.cacheKey, archive.path, archive.version]);
     final account = _archiveAccount(config);
+    final local = config.remoteStore;
     return _state.archiveReaders.putIfAbsent(
       key,
       () => RemoteRangeReader(
         size: archive.size,
+        localRead: local is LocalFolderStore
+            ? (offset, length) => local.range(archive.path, offset, length)
+            : null,
         scheduler: account.scheduler,
         cache: account.cache,
         readOnly: true,
@@ -4855,7 +4870,10 @@ class WebDavLibrarySource {
   static String _directoryName(String id) {
     final normalized = id.endsWith('/') ? id.substring(0, id.length - 1) : id;
     final separator = normalized.lastIndexOf('/');
-    return separator < 0 ? normalized : normalized.substring(separator + 1);
+    final name = separator < 0 ? normalized : normalized.substring(separator + 1);
+    if (!name.startsWith('@local-')) return name;
+    final store = (Zone.current[_webDavLibraryContextKey] as _WebDavLibraryContext?)?.config.remoteStore;
+    return store is LocalFolderStore ? store.displayName(name) : name;
   }
 
   static Future<Map<String, dynamic>> getImageLoadingConfig(
@@ -4901,6 +4919,16 @@ class WebDavLibrarySource {
         );
       }
 
+      return {'loadBytes': loadBytes};
+    }
+    final store = config.remoteStore;
+    if (store is LocalFolderStore) {
+      Future<Uint8List> loadBytes(CancelToken token) async {
+        if (token.isCancelled) throw token.cancelError!;
+        final data = await store.bytes(imageKey);
+        if (token.isCancelled) throw token.cancelError!;
+        return data;
+      }
       return {'loadBytes': loadBytes};
     }
     if (thumbnail && imageKey.startsWith('cover.')) {
@@ -5365,7 +5393,7 @@ class WebDavLibraryEngine {
       );
 
   Future<Res<bool>> synchronize({bool force = false}) async {
-    if (WebDavLibrarySource.isLiveMode) {
+    if (_store is LocalFolderStore || WebDavLibrarySource.isLiveMode) {
       return _run(() => WebDavLibrarySource.synchronize(force: force));
     }
     Res<bool>? failure;

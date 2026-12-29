@@ -112,7 +112,9 @@ class _RemoteLibraryFolderPageState extends State<RemoteLibraryFolderPage> {
     final text = Theme.of(context).textTheme;
     final folder =
         widget.root.split('/').where((s) => s.isNotEmpty).lastOrNull ??
-        'Root directory'.tl;
+        (widget.sourceKey.startsWith('remote_library_local_')
+            ? widget.title
+            : 'Root directory'.tl);
     return Scaffold(
       backgroundColor: workspaceColor(context),
       appBar: AppBar(
@@ -146,7 +148,9 @@ class _RemoteLibraryFolderPageState extends State<RemoteLibraryFolderPage> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${widget.title} · ${widget.root}',
+                    widget.sourceKey.startsWith('remote_library_local_')
+                        ? 'Local'.tl
+                        : '${widget.title} · ${widget.root}',
                     style: text.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
                     ),

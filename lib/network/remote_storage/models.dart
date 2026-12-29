@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum StorageBackend { webdav, openlist }
+enum StorageBackend { webdav, openlist, local }
 
 enum StorageAuthorizationStatus { unknown, valid, invalid }
 

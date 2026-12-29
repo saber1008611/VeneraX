@@ -135,7 +135,7 @@ class _ReorderComicsPageState extends State<_ReorderComicsPage> {
           return GridView(
             key: _key,
             controller: _scrollController,
-            gridDelegate: SliverGridDelegateWithComics(),
+            gridDelegate: SliverGridDelegateWithComics.of(context),
             children: children,
           );
         },

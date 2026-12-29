@@ -225,7 +225,6 @@ class _SliverGridComics extends StatelessWidget {
                   : null,
               borderRadius: BorderRadius.circular(12),
             ),
-            margin: const EdgeInsets.all(4),
             child: comic,
           );
         }
@@ -243,7 +242,7 @@ class _SliverGridComics extends StatelessWidget {
         }
         return tile;
       }, childCount: comics.length),
-      gridDelegate: SliverGridDelegateWithComics(),
+      gridDelegate: SliverGridDelegateWithComics.of(context),
     );
   }
 }
@@ -255,10 +254,8 @@ class _ContinuousComicGrid extends StatefulWidget {
     super.key,
     required this.comics,
     required this.onEnd,
-    required this.titleOnCover,
   });
 
-  final bool titleOnCover;
 
   final List<Comic> comics;
   final VoidCallback onEnd;
@@ -292,8 +289,7 @@ class _ContinuousComicGridState extends State<_ContinuousComicGrid> {
   @override
   void didUpdateWidget(_ContinuousComicGrid oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(widget.comics, oldWidget.comics) ||
-        widget.titleOnCover != oldWidget.titleOnCover) {
+    if (!identical(widget.comics, oldWidget.comics)) {
       _tiles.clear();
     }
   }
@@ -302,7 +298,7 @@ class _ContinuousComicGridState extends State<_ContinuousComicGrid> {
   Widget build(BuildContext context) {
     final count = widget.comics.length;
     return SliverGrid.builder(
-      gridDelegate: SliverGridDelegateWithComics(),
+      gridDelegate: SliverGridDelegateWithComics.of(context),
       itemCount: count,
       addAutomaticKeepAlives: false,
       itemBuilder: (context, index) {
@@ -311,7 +307,6 @@ class _ContinuousComicGridState extends State<_ContinuousComicGrid> {
         if (cached != null) return cached;
         if (_tiles.length >= 160) _tiles.remove(_tiles.keys.first);
         return _tiles[index] = ComicTile(
-          titleOnCover: widget.titleOnCover,
           comic: widget.comics[index],
           heroID: Object.hash(this, index),
         );

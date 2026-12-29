@@ -1,16 +1,5 @@
 part of 'favorites_page.dart';
 
-/// Grid of [_FolderCard]s, tall enough for two lines at any text scale.
-SliverGridDelegate _folderGridDelegate(BuildContext context) {
-  final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-  return SliverGridDelegateWithMaxCrossAxisExtent(
-    maxCrossAxisExtent: 320,
-    mainAxisExtent: 64 + 20 * scale,
-    crossAxisSpacing: 8,
-    mainAxisSpacing: 8,
-  );
-}
-
 class _FolderCard extends StatelessWidget {
   const _FolderCard({
     required this.title,
@@ -50,7 +39,8 @@ class _FolderCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     var colors = context.colorScheme;
-    Widget thumbnail = cover != null &&
+    Widget thumbnail =
+        cover != null &&
             ComicCollectionStore.isCollectionSourceKey(cover!.sourceKey)
         // A collection's cover fills in once its members load, as on the
         // comic tiles.
@@ -59,44 +49,37 @@ class _FolderCard extends StatelessWidget {
             builder: (context, _) => buildCover(context),
           )
         : buildCover(context);
-    return Material(
-      color: colors.surfaceContainerLow,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        onLongPress: onMenu == null ? null : () => onMenu!(context, null),
-        onSecondaryTapDown: onMenu == null
-            ? null
-            : (d) => onMenu!(context, d.globalPosition),
-        child: Padding(
-          padding: const EdgeInsets.all(8),
-          child: Row(
+    return InkWell(
+      onTap: onTap,
+      onLongPress: onMenu == null ? null : () => onMenu!(context, null),
+      onSecondaryTapDown: onMenu == null
+          ? null
+          : (d) => onMenu!(context, d.globalPosition),
+      child: ComicCoverFrame(
+        title: title,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Stack(
+            fit: StackFit.expand,
             children: [
-              AspectRatio(
-                aspectRatio: 0.72,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: thumbnail,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ts.s14.copyWith(fontWeight: FontWeight.w600),
+              thumbnail,
+              if (comics != null || subfolders > 0)
+                Align(
+                  alignment: Alignment.bottomRight,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: ColoredBox(
+                      color: colors.surfaceContainerLow,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: _FolderStats(
+                          comics: comics,
+                          subfolders: subfolders,
+                        ),
+                      ),
                     ),
-                    const SizedBox(height: 4),
-                    _FolderStats(comics: comics, subfolders: subfolders),
-                  ],
+                  ),
                 ),
-              ),
             ],
           ),
         ),
@@ -267,51 +250,39 @@ class _FavoritesOverviewState extends State<_FavoritesOverview> {
         ),
         SliverToBoxAdapter(child: _SectionTitle("Local".tl)),
         SliverPadding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: EdgeInsets.zero,
           sliver: SliverGrid(
-            gridDelegate: _folderGridDelegate(context),
-            delegate: SliverChildBuilderDelegate(
-              (context, index) {
-                if (index == 0) {
-                  return _FolderCard(
-                    title: "All".tl,
-                    icon: Icons.all_inbox_outlined,
-                    comics: manager.totalComics,
-                    onTap: () => favPage.setFolder(false, _localAllFolderLabel),
-                  );
-                }
-                return _folderCardFor(
-                  context,
-                  favPage,
-                  roots[index - 1],
-                  covers,
+            gridDelegate: SliverGridDelegateWithComics.of(context),
+            delegate: SliverChildBuilderDelegate((context, index) {
+              if (index == 0) {
+                return _FolderCard(
+                  title: "All".tl,
+                  icon: Icons.all_inbox_outlined,
+                  comics: manager.totalComics,
+                  onTap: () => favPage.setFolder(false, _localAllFolderLabel),
                 );
-              },
-              childCount: roots.length + 1,
-            ),
+              }
+              return _folderCardFor(context, favPage, roots[index - 1], covers);
+            }, childCount: roots.length + 1),
           ),
         ),
         if (network.isNotEmpty) ...[
           SliverToBoxAdapter(child: _SectionTitle("Network".tl)),
           SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: EdgeInsets.zero,
             sliver: SliverGrid(
-              gridDelegate: _folderGridDelegate(context),
-              delegate: SliverChildBuilderDelegate(
-                (context, index) {
-                  var data = network[index];
-                  return _FolderCard(
-                    title: data.title,
-                    icon: Icons.cloud_outlined,
-                    onTap: () => favPage.setFolder(true, data.key),
-                  );
-                },
-                childCount: network.length,
-              ),
+              gridDelegate: SliverGridDelegateWithComics.of(context),
+              delegate: SliverChildBuilderDelegate((context, index) {
+                var data = network[index];
+                return _FolderCard(
+                  title: data.title,
+                  icon: Icons.cloud_outlined,
+                  onTap: () => favPage.setFolder(true, data.key),
+                );
+              }, childCount: network.length),
             ),
           ),
         ],
-
       ],
     );
   }
