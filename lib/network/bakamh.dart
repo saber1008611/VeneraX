@@ -173,13 +173,16 @@ class BakaSession {
   // forms, scripts or browser storage to the script engine.
   static const _extract = r'''
 (() => {
-  if (location.origin !== 'https://miwumiwu.cv') return null;
+  if (location.origin !== 'https://miwumiwu.cv' ||
+      document.readyState === 'loading') return null;
   const roots = document.querySelectorAll(
     '#loop-content, .wp-pagenavi, .mkjp-mh, .mkjp-md__tags, .mkjp-summary__text, ' +
     'ul.version-chap, .reading-content, #single-pager, .mkjp-ea-lock, ' +
     '.mkjp-tool-warning, .content-blocked.login-required'
   );
   if (!roots.length && !document.body.matches('.search-no-results')) return null;
+  if (document.readyState !== 'complete' && Array.from(document.querySelectorAll(
+      '.mkjp-sr__cover img, .mkjp-mh__cover img')).some(img => !img.complete)) return null;
   const html = Array.from(roots, node => {
     const part = node.cloneNode(true);
     part.querySelectorAll('script,style,iframe,form,input,textarea').forEach(e => e.remove());
@@ -204,38 +207,54 @@ class BakaSession {
   static Future<String?> _visit(Uri request) async {
     final result = Completer<String?>();
     HeadlessInAppWebView? browser;
+    Timer? timer;
+    bool reading = false;
+    // A reader page can keep loading dozens of images long after the chapter
+    // markup is available. Read the DOM without waiting for every image.
+    Future<void> readPage(InAppWebViewController view) async {
+      if (reading || result.isCompleted) return;
+      reading = true;
+      try {
+        final url = await view.getUrl();
+        if (result.isCompleted ||
+            url == null ||
+            url.scheme != 'https' ||
+            url.origin != origin ||
+            url.path != request.path) {
+          return;
+        }
+        final content = await view.evaluateJavascript(source: _extract);
+        if (result.isCompleted ||
+            content is! Map ||
+            content['html'] is! String) {
+          return;
+        }
+        for (final entry in (content['covers'] as Map).entries) {
+          if (entry.value is! String || entry.value.length > 600000) continue;
+          _covers[entry.key] = base64Decode(entry.value);
+          if (_covers.length > 48) _covers.remove(_covers.keys.first);
+        }
+        result.complete(content['html']);
+      } catch (_) {
+        // A redirect can invalidate the JS context before the next tick.
+      } finally {
+        reading = false;
+      }
+    }
+
     try {
       await AppWebview.prepareEnvironment();
       browser = HeadlessInAppWebView(
         webViewEnvironment: AppWebview.webViewEnvironment,
         initialUrlRequest: URLRequest(url: WebUri(request.toString())),
-        onLoadStop: (view, url) async {
-          if (result.isCompleted ||
-              url == null ||
-              url.scheme != 'https' ||
-              url.origin != origin ||
-              url.path != request.path) {
-            return;
-          }
-          try {
-            final content = await view.evaluateJavascript(source: _extract);
-            if (result.isCompleted ||
-                content is! Map ||
-                content['html'] is! String) {
-              return;
-            }
-            for (final entry in (content['covers'] as Map).entries) {
-              if (entry.value is! String || entry.value.length > 600000) {
-                continue;
-              }
-              _covers[entry.key] = base64Decode(entry.value);
-              if (_covers.length > 48) _covers.remove(_covers.keys.first);
-            }
-            result.complete(content['html']);
-          } catch (_) {
-            if (!result.isCompleted) result.complete(null);
-          }
+        onWebViewCreated: (view) {
+          if (result.isCompleted) return;
+          timer ??= Timer.periodic(
+            const Duration(milliseconds: 450),
+            (_) => readPage(view),
+          );
         },
+        onLoadStop: (view, url) => readPage(view),
       );
       await browser.run().timeout(const Duration(seconds: 6));
       return await result.future.timeout(
@@ -245,6 +264,7 @@ class BakaSession {
     } catch (_) {
       return null;
     } finally {
+      timer?.cancel();
       if (!result.isCompleted) result.complete(null);
       try {
         await browser?.dispose();

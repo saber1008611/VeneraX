@@ -83,7 +83,8 @@ class AppWebview extends StatefulWidget {
 
   /// Called with the target url before the page starts loading, so a login flow
   /// can watch for its redirect callback.
-  final void Function(String url, InAppWebViewController controller)? onLoadStart;
+  final void Function(String url, InAppWebViewController controller)?
+  onLoadStart;
 
   final void Function(InAppWebViewController controller)? onLoadStop;
 
@@ -102,7 +103,7 @@ class AppWebview extends StatefulWidget {
   static Future<bool> prepareEnvironment() async {
     var proxy = appdata.settings['proxy'].toString();
     final customProxy = proxy != "system" && proxy != "direct";
-    if (App.isOhos || customProxy) {
+    if (App.isOhos || App.isAndroid || customProxy) {
       var proxyAvailable = await WebViewFeature.isFeatureSupported(
         WebViewFeature.PROXY_OVERRIDE,
       );
@@ -129,6 +130,10 @@ class AppWebview extends StatefulWidget {
     webViewEnvironment ??= await WebViewEnvironment.create(
       settings: WebViewEnvironmentSettings(
         userDataFolder: "${App.dataPath}\\webview",
+        // WebView2 otherwise inherits the Windows proxy even in direct mode.
+        additionalBrowserArguments: proxy == "direct"
+            ? "--no-proxy-server"
+            : null,
       ),
     );
     return true;
