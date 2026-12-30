@@ -1,3 +1,4 @@
+import 'package:venera/pages/filter_choices.dart';
 import "package:flutter/material.dart";
 import "package:venera/components/components.dart";
 import "package:venera/foundation/app.dart";
@@ -77,11 +78,17 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
     var defaultOptionsValue = options!
         .map((e) => e.options.keys.first)
         .toList();
-    if (optionsValue.length != options!.length) {
+    if (optionsValue.length != options!.length ||
+        List.generate(
+          options!.length,
+          (i) => i,
+        ).any((i) => !options![i].options.containsKey(optionsValue[i]))) {
       var newOptionsValue = List<String>.filled(options!.length, "");
       for (var i = 0; i < options!.length; i++) {
-        newOptionsValue[i] =
-            optionsValue.elementAtOrNull(i) ?? defaultOptionsValue[i];
+        final previous = optionsValue.elementAtOrNull(i);
+        newOptionsValue[i] = options![i].options.containsKey(previous)
+            ? previous!
+            : defaultOptionsValue[i];
       }
       optionsValue = newOptionsValue;
     }
@@ -106,7 +113,7 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
   @override
   void initState() {
     if (widget.options != null) {
-      optionsValue = widget.options!;
+      optionsValue = List.of(widget.options!);
     } else {
       optionsValue = [];
     }
@@ -180,75 +187,33 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
     );
   }
 
-  Widget buildOptionItem(
-    String text,
-    String value,
-    int group,
-    BuildContext context,
-  ) {
-    return OptionChip(
-      text: text.ts(sourceKey),
-      isSelected: value == optionsValue[group],
-      onTap: () {
-        if (value == optionsValue[group]) return;
-        setState(() {
-          optionsValue[group] = value;
-        });
-      },
-    );
-  }
-
   Widget buildOptions() {
-    List<Widget> children = [];
-    var group = 0;
-    for (var optionList in options!) {
-      if (optionList.label.isNotEmpty) {
-        children.add(
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8.0, left: 4.0),
-            child: Text(
-              optionList.label.ts(sourceKey),
-              style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-            ),
-          ),
-        );
-      }
-      if (optionList.options.length <= 8) {
-        children.add(
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (var option in optionList.options.entries)
-                buildOptionItem(option.value.tl, option.key, group, context),
-            ],
-          ),
-        );
-      } else {
-        var g = group;
-        children.add(
-          Select(
-            current: optionList.options[optionsValue[g]],
-            values: optionList.options.values.toList(),
-            onTap: (i) {
-              var key = optionList.options.keys.elementAt(i);
-              if (key == optionsValue[g]) return;
-              setState(() {
-                optionsValue[g] = key;
-              });
-            },
-          ),
-        );
-      }
-      if (options!.last != optionList) {
-        children.add(const SizedBox(height: 8));
-      }
-      group++;
-    }
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [...children, const Divider()],
-    ).paddingLeft(8).paddingRight(8);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var g = 0; g < options!.length; g++)
+            if (options![g].options.length > 1)
+              FilterChoices(
+                key: ValueKey('$sourceKey/$g/${options![g].label}'),
+                label: options![g].label.ts(sourceKey),
+                choices: options![g].options.map(
+                  (k, v) => MapEntry(k, v.ts(sourceKey)),
+                ),
+                keepOpen:
+                    sourceKey == 'picacomic' ||
+                    sourceKey == 'wnacg' ||
+                    FilterChoices.isRankingLabel(options![g].label),
+                selected: [optionsValue[g]],
+                onPick: (key) {
+                  if (optionsValue[g] != key) {
+                    setState(() => optionsValue[g] = key);
+                  }
+                },
+              ),
+        ],
+      ),
+    );
   }
 }

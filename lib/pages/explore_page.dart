@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:venera/pages/filter_choices.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/components/components.dart';
@@ -34,6 +37,14 @@ class _ExplorePageState extends State<ExplorePage>
   /// Bumped when the active tab's filter state changes, so the filter button
   /// in the floating row rebuilds.
   final ValueNotifier<int> _floatingRevision = ValueNotifier(0);
+  String? _floatingPage;
+  bool _floatingSettled = false;
+  bool _openingFilterPanel = false;
+  String? _pendingFilterPage;
+  int? _pendingFilterPane;
+  Timer? _pendingFilterTimer;
+  int _pendingFilterGeneration = 0;
+  int? _scheduledFilterGeneration;
 
   /// Keeps the explore pages of every source that is enabled in the settings.
   ///
@@ -84,13 +95,14 @@ class _ExplorePageState extends State<ExplorePage>
       List<String>.from(appdata.settings["explore_pages"]),
     );
     if (!pages.isEqualTo(explorePages)) {
+      _clearPendingFilter();
       var oldController = controller;
       var newController = TabController(
         length: explorePages.length,
         vsync: this,
       );
-      oldController.removeListener(_onTabChanged);
-      newController.addListener(_onTabChanged);
+      _detachTabListeners(oldController);
+      _attachTabListeners(newController);
       setState(() {
         pages = explorePages;
         controller = newController;
@@ -115,6 +127,7 @@ class _ExplorePageState extends State<ExplorePage>
   }
 
   NaviPaneState? naviPane;
+  int? _owningPaneIndex;
 
   @override
   void initState() {
@@ -122,7 +135,7 @@ class _ExplorePageState extends State<ExplorePage>
       List<String>.from(appdata.settings["explore_pages"]),
     );
     controller = TabController(length: pages.length, vsync: this);
-    controller.addListener(_onTabChanged);
+    _attachTabListeners(controller);
     appdata.settings.addListener(onSettingsChanged);
     NaviPane.of(context).addNaviItemTapListener(onNaviItemTapped);
     super.initState();
@@ -130,14 +143,17 @@ class _ExplorePageState extends State<ExplorePage>
 
   @override
   void didChangeDependencies() {
-    naviPane = NaviPane.of(context);
+    final pane = NaviPane.of(context);
+    if (!identical(pane, naviPane)) _owningPaneIndex = pane.currentPage;
+    naviPane = pane;
     _updateFloatingContent();
     super.didChangeDependencies();
   }
 
   @override
   void dispose() {
-    controller.removeListener(_onTabChanged);
+    _clearPendingFilter();
+    _detachTabListeners(controller);
     controller.dispose();
     _floatingRevision.dispose();
     appdata.settings.removeListener(onSettingsChanged);
@@ -152,14 +168,160 @@ class _ExplorePageState extends State<ExplorePage>
   GlobalKey<_SingleExplorePageState> _keyOf(String page) =>
       _tabKeys.putIfAbsent(page, () => GlobalKey());
 
-  void _onTabChanged() {
-    _updateFloatingContent();
+  void _attachTabListeners(TabController value) {
+    value.addListener(_onTabChanged);
+    value.animation?.addListener(_onTabChanged);
   }
 
-  /// Tab state reports a filter change (or came alive): refresh the row.
-  void _onTabStateChanged() {
+  void _detachTabListeners(TabController value) {
+    value.removeListener(_onTabChanged);
+    value.animation?.removeListener(_onTabChanged);
+  }
+
+  /// During a drag TabBarView only updates the fractional animation/offset;
+  /// the integer index is committed at ScrollEnd. During a tap/animateTo the
+  /// destination index is already selected even if its page is not mounted.
+  String? get _visiblePage {
+    if (pages.isEmpty) return null;
+    final position = controller.indexIsChanging
+        ? controller.index
+        : (controller.animation?.value.round() ?? controller.index);
+    return pages[position.clamp(0, pages.length - 1)];
+  }
+
+  bool get _selectionSettled {
+    final value = controller.animation?.value ?? controller.index.toDouble();
+    return !controller.indexIsChanging &&
+        (value - controller.index).abs() < .001;
+  }
+
+  _SingleExplorePageState? get _visibleTabState {
+    final page = _visiblePage;
+    if (page == null) return null;
+    final state = _tabKeys[page]?.currentState;
+    return state != null && state.mounted && state.widget.title == page
+        ? state
+        : null;
+  }
+
+  bool _pageDeclaresFilters(String page) {
+    for (final source in ComicSourceManager().scriptSources) {
+      for (final data in source.explorePages) {
+        if (data.title != page) continue;
+        return (data.filterOptions?.isNotEmpty ?? false) &&
+            (data.loadPageWithOptions != null ||
+                data.loadNextWithOptions != null);
+      }
+    }
+    return false;
+  }
+
+  void _onTabChanged() {
+    // A drag can produce dozens of animation notifications. Only refresh on
+    // crossing into (or bouncing back to) a different visible source.
+    if (!mounted) return;
+    if (_visiblePage != _floatingPage ||
+        _selectionSettled != _floatingSettled) {
+      _updateFloatingContent();
+    }
+    _tryPendingFilter();
+  }
+
+  /// A kept-alive page may report its filter state after another tab took
+  /// over the viewport. It must not replace the active tab's floating row.
+  void _onTabStateChanged(String page) {
+    if (!mounted || page != _visiblePage) return;
     _floatingRevision.value++;
     _updateFloatingContent();
+    _tryPendingFilter();
+  }
+
+  void _clearPendingFilter() {
+    _pendingFilterTimer?.cancel();
+    _pendingFilterTimer = null;
+    _pendingFilterPage = null;
+    _pendingFilterPane = null;
+    _scheduledFilterGeneration = null;
+    _pendingFilterGeneration++;
+  }
+
+  bool get _canOpenFilterHere =>
+      mounted &&
+      naviPane?.currentPage == _owningPaneIndex &&
+      ModalRoute.of(context)?.isCurrent != false;
+
+  void _requestVisibleFilterPanel() {
+    // NaviPane paints this action on a later frame. Even a still-visible old
+    // button must read the actual tab at the instant of this tap.
+    if (!_canOpenFilterHere || _openingFilterPanel) return;
+    final page = _visiblePage;
+    if (page == null) return;
+    final state = _visibleTabState;
+    if (!(state?.supportsFilters ?? _pageDeclaresFilters(page))) return;
+    _clearPendingFilter();
+    if (_selectionSettled && state != null) {
+      _openVisibleFilterPanel();
+      return;
+    }
+    // A swipe can visibly reach the next page before ScrollEnd. Keep just
+    // this click briefly, then open only if that same source actually settles
+    // and mounts. Another swipe, a bounce to a different source, a pane
+    // switch, settings change or an unusually long transition cancels it.
+    _pendingFilterPage = page;
+    _pendingFilterPane = naviPane?.currentPage;
+    _pendingFilterTimer = Timer(
+      const Duration(milliseconds: 800),
+      _clearPendingFilter,
+    );
+    _tryPendingFilter();
+  }
+
+  void _tryPendingFilter() {
+    final page = _pendingFilterPage;
+    if (page == null || !mounted) return;
+    if (!_canOpenFilterHere ||
+        page != _visiblePage ||
+        _pendingFilterPane != naviPane?.currentPage) {
+      _clearPendingFilter();
+      return;
+    }
+    if (!_selectionSettled || _visibleTabState?.supportsFilters != true) return;
+    final generation = _pendingFilterGeneration;
+    if (_scheduledFilterGeneration == generation) return;
+    _scheduledFilterGeneration = generation;
+    // Scroll notifications can be sent during layout. Open the modal after
+    // this frame, and check the click/selection again at that point.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scheduledFilterGeneration == generation) {
+        _scheduledFilterGeneration = null;
+      }
+      if (!mounted || generation != _pendingFilterGeneration) return;
+      if (!_canOpenFilterHere ||
+          page != _visiblePage ||
+          _pendingFilterPane != naviPane?.currentPage) {
+        _clearPendingFilter();
+        return;
+      }
+      if (!_selectionSettled || _visibleTabState?.supportsFilters != true) {
+        return;
+      }
+      _clearPendingFilter();
+      _openVisibleFilterPanel();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _openVisibleFilterPanel() async {
+    if (!_canOpenFilterHere || _openingFilterPanel || !_selectionSettled)
+      return;
+    final state = _visibleTabState;
+    if (state == null || !state.supportsFilters) return;
+    _openingFilterPanel = true;
+    try {
+      await state.showFilterPanel();
+    } finally {
+      _openingFilterPanel = false;
+    }
   }
 
   /// Hand the filter button (right) to the shell's floating row. The page chip
@@ -168,34 +330,43 @@ class _ExplorePageState extends State<ExplorePage>
   void _updateFloatingContent() {
     final pane = naviPane;
     if (pane == null) return;
-    if (pages.isEmpty) {
+    final page = _visiblePage;
+    _floatingPage = page;
+    _floatingSettled = _selectionSettled;
+    if (page == null) {
       pane.clearFloatingContent(this);
       return;
     }
-    final index = controller.index.clamp(0, pages.length - 1);
-    final page = pages[index];
-    final state = _tabKeys[page]?.currentState;
+    final state = _visibleTabState;
     pane.takeFloatingContent(
       owner: this,
-      trailing: (state?.supportsFilters ?? false)
-          ? _buildFilterButton(page)
+      trailing: (state?.supportsFilters ?? _pageDeclaresFilters(page))
+          ? _buildFilterButton()
           : null,
     );
   }
 
   /// Filter action above the nav bar, styled like the old refresh button.
-  Widget _buildFilterButton(String page) {
+  Widget _buildFilterButton() {
     return ListenableBuilder(
       listenable: _floatingRevision,
       builder: (context, _) {
-        final state = _tabKeys[page]?.currentState;
-        if (state == null || !state.supportsFilters) {
+        final page = _visiblePage;
+        final state = _visibleTabState;
+        if (page == null ||
+            !(state?.supportsFilters ?? _pageDeclaresFilters(page))) {
           return const SizedBox.shrink();
         }
-        final summary = state.filterSummary;
+        // The destination's filters are declared but its widget may not
+        // have mounted yet. Show a loading current-source action (its tap
+        // can queue), not the previous source's summary or callback.
+        final ready = state != null && _selectionSettled;
+        final summary = ready ? (state?.filterSummary ?? '') : '';
         final colorScheme = context.colorScheme;
         return Tooltip(
-          message: summary.isEmpty ? "Filter".tl : summary,
+          message: !ready
+              ? "Loading".tl
+              : (summary.isEmpty ? "Filter".tl : summary),
           child: Badge(
             isLabelVisible: summary.isNotEmpty,
             smallSize: 8,
@@ -205,14 +376,16 @@ class _ExplorePageState extends State<ExplorePage>
               floating: true,
               radius: BorderRadius.circular(28),
               child: InkWell(
-                onTap: () => state.showFilterPanel(),
+                onTap: _requestVisibleFilterPanel,
                 child: SizedBox(
                   width: 55,
                   height: 55,
                   child: Icon(
                     Icons.filter_list,
                     size: 26,
-                    color: colorScheme.onSurfaceVariant,
+                    color: ready
+                        ? colorScheme.onSurfaceVariant
+                        : colorScheme.onSurfaceVariant.withValues(alpha: .45),
                   ),
                 ),
               ),
@@ -270,7 +443,8 @@ class _ExplorePageState extends State<ExplorePage>
     }
     // 「分类」页只显示设置里勾选的分类，没有勾选就先补上，否则跳过去是空的。
     final configured = List<String>.from(
-      (appdata.settings['categories'] as List?)?.whereType<String>() ?? const [],
+      (appdata.settings['categories'] as List?)?.whereType<String>() ??
+          const [],
     );
     if (!configured.contains(categoryKey)) {
       configured.add(categoryKey);
@@ -299,7 +473,7 @@ class _ExplorePageState extends State<ExplorePage>
       i,
       key: _keyOf(i),
       pagination: _paginationOf(i),
-      onStateChanged: _onTabStateChanged,
+      onStateChanged: () => _onTabStateChanged(i),
     ),
   );
 
@@ -451,6 +625,29 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   String get _filterStorageKey =>
       'explore_filters::$comicSourceKey::${widget.title}';
 
+  bool _validStored(SearchOptions f, String v) {
+    switch (f.type) {
+      case 'text':
+        return true;
+      case 'checkbox':
+        return v == 'true' || v == 'false';
+      case 'sort':
+        final parts = v.split(':');
+        return parts.length == 2 &&
+            f.options.containsKey(parts[0]) &&
+            ['asc', 'desc'].contains(parts[1]);
+      case 'multi-select':
+        try {
+          final list = jsonDecode(v);
+          return list is List && list.every(f.options.containsKey);
+        } catch (_) {
+          return false;
+        }
+      default:
+        return f.options.containsKey(v);
+    }
+  }
+
   List<String> _loadFilterValues() {
     final filters = _filters;
     if (filters.isEmpty) {
@@ -463,7 +660,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       if (stored is List &&
           i < stored.length &&
           stored[i] is String &&
-          filter.options.containsKey(stored[i])) {
+          _validStored(filter, stored[i])) {
         values.add(stored[i] as String);
       } else {
         values.add(filter.defaultValue);
@@ -479,7 +676,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   /// Public surface for the floating row's filter button.
   bool get supportsFilters => _supportsFilters;
 
-  void showFilterPanel() => _showFilterPanel();
+  Future<void> showFilterPanel() => _showFilterPanel();
 
   /// "全部 · 中文" style summary of the selected filters, empty when untouched.
   String get filterSummary {
@@ -529,7 +726,10 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final content = ScrollConfiguration(behavior: readerScrollBehavior, child: _buildContent());
+    final content = ScrollConfiguration(
+      behavior: readerScrollBehavior,
+      child: _buildContent(),
+    );
     // The page chip lives on the same row as the shell's floating bar, parked
     // just left of it. It is stacked here (not inside ComicList) so every list
     // variant — plain, multi-part and mixed — gets one.
@@ -604,6 +804,14 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
         final index = int.tryParse(parts.first) ?? 0;
         final ascending = parts.length > 1 ? parts[1] != 'desc' : true;
         return '${filter.options['$index'] ?? ''}${ascending ? '↑' : '↓'}';
+      case 'multi-select':
+        try {
+          return (jsonDecode(value) as List)
+              .map((k) => filter.options[k] ?? '')
+              .join('、');
+        } catch (_) {
+          return '';
+        }
       case 'text':
         return value;
       default:
@@ -617,80 +825,116 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       return;
     }
     final temp = List<String>.from(_filterValues);
+    final rank = filters.indexWhere((g) => g.label == '榜单');
     final applied = await showGlassBottomSheet<bool>(
       context: context,
       useRootNavigator: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: const BoxConstraints(maxWidth: 476),
       builder: (context) {
-        return StatefulBuilder(
-          builder: (context, setSheetState) {
-            return SafeArea(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 16, 8, 0),
-                    child: Row(
-                      children: [
-                        Text(
-                          "筛选".tl,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const Spacer(),
-                        TextButton(
-                          onPressed: () {
-                            setSheetState(() {
-                              for (var i = 0; i < temp.length; i++) {
-                                temp[i] = filters[i].defaultValue;
-                              }
-                            });
-                          },
-                          child: Text("重置".tl),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          for (var i = 0; i < filters.length; i++)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: SearchOptionWidget(
-                                option: filters[i],
-                                value: temp[i],
-                                onChanged: (v) {
-                                  setSheetState(() {
-                                    temp[i] = v;
-                                  });
-                                },
-                                sourceKey: comicSourceKey,
+        final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+        final height = MediaQuery.sizeOf(context).height;
+        return Padding(
+          padding: EdgeInsets.only(bottom: keyboard),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: (height * .62).clamp(0.0, 440.0),
+            ),
+            child: SafeArea(
+              top: false,
+              child: StatefulBuilder(
+                builder: (context, setSheetState) {
+                  void reset() {
+                    for (var i = 0; i < temp.length; i++) {
+                      temp[i] = filters[i].defaultValue;
+                    }
+                  }
+
+                  void change(int i, String v) {
+                    setSheetState(() {
+                      if (rank >= 0 && i != rank && comicSourceKey != 'wnacg') {
+                        temp[rank] = filters[rank].defaultValue;
+                      }
+                      temp[i] = v;
+                    });
+                  }
+
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 6, 12, 2),
+                        child: Row(
+                          children: [
+                            Text(
+                              '筛选'.tl,
+                              style: Theme.of(context).textTheme.titleSmall
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                widget.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall,
                               ),
                             ),
-                        ],
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () => setSheetState(reset),
+                              child: Text('重置'.tl),
+                            ),
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                minimumSize: const Size(64, 40),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                ),
+                              ),
+                              onPressed: () => Navigator.of(context).pop(true),
+                              child: Text('应用'.tl),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: FilledButton(
-                        onPressed: () => Navigator.of(context).pop(true),
-                        child: Text("应用".tl),
+                      Flexible(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                          child: ExploreFilters(
+                            filters: filters,
+                            values: temp,
+                            sourceKey: comicSourceKey,
+                            change: change,
+                            launch: (i, id) {
+                              // WNACG accepts both a time range and a category.
+                              if (comicSourceKey == 'wnacg') {
+                                temp[i] = id;
+                              } else {
+                                final clear = temp[i] == id;
+                                reset();
+                                if (!clear) temp[i] = id;
+                              }
+                              Navigator.of(context).pop(true);
+                            },
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                ],
+                    ],
+                  );
+                },
               ),
-            );
-          },
+            ),
+          ),
         );
       },
     );
-    if (applied != true || !mounted) {
+    if (!mounted) return;
+    if (applied != true) {
       return;
     }
     var changed = false;
@@ -1010,5 +1254,119 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
     for (var part in parts!) {
       yield* _buildExplorePagePart(context, part, widget.comicSourceKey);
     }
+  }
+}
+
+/// Ranking choices apply immediately to the current discovery list.
+class ExploreFilters extends StatelessWidget {
+  const ExploreFilters({
+    super.key,
+    required this.filters,
+    required this.values,
+    required this.sourceKey,
+    required this.change,
+    required this.launch,
+  });
+  final List<SearchOptions> filters;
+  final List<String> values;
+  final String sourceKey;
+  final void Function(int, String) change;
+  final void Function(int, String) launch;
+
+  @override
+  Widget build(BuildContext context) {
+    final rank = filters.indexWhere((f) => f.label == '榜单');
+    final fav = filters.indexWhere((f) => f.label == '只看收藏');
+    final sort = filters.indexWhere((f) => ['排序', 'Sort By'].contains(f.label));
+    final favorites = fav >= 0 && values[fav] == 'true';
+    // Komiic's global hotComics ignores FAVORITE_COUNT. The category
+    // query has a distinct, working favorite sort.
+    final types = filters.indexWhere((g) => g.type == 'multi-select');
+    final conditional =
+        sort >= 0 &&
+        types >= 0 &&
+        filters[sort].options.containsKey('FAVORITE_COUNT');
+    final hasType = conditional && !['', '[]'].contains(values[types]);
+    final order = [
+      if (sort >= 0) sort,
+      if (rank >= 0) rank,
+      for (var i = 0; i < filters.length; i++)
+        if (i != sort && i != rank && (i != fav || rank < 0) && !favorites) i,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final i in order)
+          if (i == rank)
+            FilterChoices(
+              key: ValueKey('links-$sourceKey'),
+              label: sourceKey == 'wnacg' ? '排序' : '榜单',
+              choices: sourceKey == 'wnacg'
+                  ? filters[i].options
+                  : (Map.of(filters[i].options)..remove('')),
+              selected: [values[i]],
+              shortcuts: true,
+              keepOpen: true,
+              onPick: (k) => launch(i, k),
+              trailing: fav < 0
+                  ? null
+                  : FilterPill(
+                      label: '只看收藏',
+                      active: favorites,
+                      icon: favorites
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      onTap: () {
+                        if (!favorites) {
+                          for (var j = 0; j < filters.length; j++) {
+                            if (j != fav && j != sort) {
+                              change(j, filters[j].defaultValue);
+                            }
+                          }
+                          if (sort >= 0 &&
+                              !['dd', 'da'].contains(values[sort])) {
+                            change(sort, 'dd');
+                          }
+                        }
+                        change(fav, (!favorites).toString());
+                      },
+                    ),
+            )
+          else if (i == sort && conditional)
+            FilterChoices(
+              label: '排序',
+              choices: {
+                for (final e in filters[i].options.entries)
+                  if (hasType || e.key != 'FAVORITE_COUNT') e.key: e.value,
+              },
+              selected: [values[i]],
+              onPick: (k) => change(i, k),
+            )
+          else if (i == sort && favorites)
+            FilterChoices(
+              label: '收藏时间',
+              choices: const {'dd': '最新收藏', 'da': '最早收藏'},
+              selected: [values[i]],
+              onPick: (v) => change(i, v),
+            )
+          else if (!filters[i].isDisplayOnly &&
+              !(filters[i].type == 'select' && filters[i].options.length <= 1))
+            SearchOptionWidget(
+              key: ValueKey('$sourceKey/$i'),
+              option: filters[i],
+              value: values[i],
+              onChanged: (v) {
+                if (conditional &&
+                    i == types &&
+                    v == '[]' &&
+                    values[sort] == 'FAVORITE_COUNT') {
+                  change(sort, filters[sort].defaultValue);
+                }
+                change(i, v);
+              },
+              sourceKey: sourceKey,
+            ),
+      ],
+    );
   }
 }

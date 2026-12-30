@@ -1,3 +1,4 @@
+import 'package:venera/pages/filter_choices.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -326,6 +327,7 @@ class _SearchPageState extends State<SearchPage> {
       final option = searchOptions[i];
       children.add(
         SearchOptionWidget(
+          key: ValueKey('$searchTarget/$i/${option.type}'),
           option: option,
           value: options[i],
           onChanged: (value) {
@@ -567,9 +569,9 @@ class _SearchOptionWidgetState extends State<SearchOptionWidget> {
         padding: const EdgeInsets.only(top: 12, bottom: 4),
         child: Text(
           option.label.ts(sourceKey),
-          style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
+          style: Theme.of(
+            context,
+          ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
         ),
       );
     }
@@ -586,53 +588,75 @@ class _SearchOptionWidgetState extends State<SearchOptionWidget> {
       );
     }
 
+    if (option.type == 'text') {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: TextField(
+          controller: _textController,
+          style: Theme.of(context).textTheme.bodyMedium,
+          decoration: InputDecoration(
+            labelText: option.label.ts(sourceKey),
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 13.5,
+              vertical: 12.5,
+            ),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(13.5),
+            ),
+          ),
+          onChanged: widget.onChanged,
+        ),
+      );
+    }
+    if (option.type == 'sort') {
+      final (index, ascending) = _sortValue;
+      return FilterChoices(
+        label: option.label.ts(sourceKey),
+        choices: option.options.map((k, v) => MapEntry(k, v.ts(sourceKey))),
+        selected: ['$index'],
+        onPick: (key) => widget.onChanged('$key:${ascending ? 'asc' : 'desc'}'),
+        trailing: FilterPill(
+          label: (ascending ? '升序' : '降序').tl,
+          active: false,
+          icon: ascending
+              ? Icons.arrow_upward_rounded
+              : Icons.arrow_downward_rounded,
+          onTap: () => widget.onChanged('$index:${ascending ? 'desc' : 'asc'}'),
+        ),
+      );
+    }
+    if (option.type == 'select' || option.type == 'multi-select') {
+      final multi = option.type == 'multi-select';
+      final selected = multi ? _decodeSelection(value) : [value];
+      return FilterChoices(
+        key: ValueKey('$sourceKey/${option.label}'),
+        label: option.label.ts(sourceKey),
+        choices: option.options.map((k, v) => MapEntry(k, v.ts(sourceKey))),
+        selected: selected,
+        keepOpen:
+            sourceKey == 'picacomic' ||
+            sourceKey == 'wnacg' ||
+            FilterChoices.isRankingLabel(option.label),
+        multiple: multi,
+        onPick: (key) {
+          if (!multi) return widget.onChanged(key);
+          final next = [...selected];
+          if (!next.remove(key)) next.add(key);
+          widget.onChanged(jsonEncode(next));
+        },
+      );
+    }
     final children = <Widget>[
-      ListTile(
-        contentPadding: EdgeInsets.zero,
-        title: Text(option.label.ts(sourceKey)),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 10, 4, 8),
+        child: Text(
+          option.label.ts(sourceKey),
+          style: Theme.of(context).textTheme.titleSmall,
+        ),
       ),
     ];
-
     switch (option.type) {
-      case 'select':
-        children.add(
-          Wrap(
-            runSpacing: 8,
-            spacing: 8,
-            children: option.options.entries.map((e) {
-              return OptionChip(
-                text: e.value.ts(sourceKey),
-                isSelected: value == e.key,
-                onTap: () {
-                  widget.onChanged(e.key);
-                },
-              );
-            }).toList(),
-          ),
-        );
-      case 'multi-select':
-        final selected = _decodeSelection(value);
-        children.add(
-          Wrap(
-            runSpacing: 8,
-            spacing: 8,
-            children: option.options.entries.map((e) {
-              return OptionChip(
-                text: e.value.ts(sourceKey),
-                isSelected: selected.contains(e.key),
-                onTap: () {
-                  final list = _decodeSelection(value);
-                  if (list.contains(e.key)) {
-                    list.remove(e.key);
-                  } else {
-                    list.add(e.key);
-                  }
-                  widget.onChanged(jsonEncode(list));
-                },
-              );
-            }).toList(),
-          ),
-        );
       case 'dropdown':
         children.add(
           Select(
@@ -642,17 +666,6 @@ class _SearchOptionWidgetState extends State<SearchOptionWidget> {
               widget.onChanged(option.options.keys.elementAt(index));
             },
             minWidth: 96,
-          ),
-        );
-      case 'text':
-        children.add(
-          TextField(
-            controller: _textController,
-            decoration: const InputDecoration(
-              isDense: true,
-              border: OutlineInputBorder(),
-            ),
-            onChanged: widget.onChanged,
           ),
         );
       case 'tristate':
@@ -670,31 +683,6 @@ class _SearchOptionWidgetState extends State<SearchOptionWidget> {
                 },
               );
             }),
-          ),
-        );
-      case 'sort':
-        final (index, ascending) = _sortValue;
-        children.add(
-          Row(
-            children: [
-              Expanded(
-                child: Select(
-                  current: option.options['$index'],
-                  values: option.options.values.toList(),
-                  onTap: (selected) {
-                    widget.onChanged('$selected:${ascending ? 'asc' : 'desc'}');
-                  },
-                  minWidth: 96,
-                ),
-              ),
-              IconButton(
-                tooltip: (ascending ? "升序" : "降序").tl,
-                icon: Icon(ascending ? Icons.arrow_upward : Icons.arrow_downward),
-                onPressed: () {
-                  widget.onChanged('$index:${ascending ? 'desc' : 'asc'}');
-                },
-              ),
-            ],
           ),
         );
     }

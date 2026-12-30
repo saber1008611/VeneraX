@@ -7,6 +7,7 @@ import 'package:flutter_saf/flutter_saf.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
+import 'package:venera/foundation/comic_source/bundled_source_migration.dart';
 import 'package:venera/foundation/eink_screen.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
@@ -86,6 +87,7 @@ Future<void> initDeferred() async {
     // exist before ComicSourceManager scans sources, otherwise the libraries
     // would only appear after a manual reload.
     await initRemoteStorageRuntime().wait();
+    await migrateBundledSources().wait();
     var futures = [
       App.initComponents().wait(),
       TagsTranslation.readData().wait(),
