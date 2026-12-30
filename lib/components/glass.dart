@@ -7,15 +7,16 @@ import 'package:flutter/material.dart';
 /// Only floating surfaces sample the backdrop. A list of settings shares
 /// the panel's single blur, regardless of how many rows it contains.
 enum GlassStyle {
-  clear('Clear glass', 10, .57, .42),
-  off('Off', 0, 1, 1);
+  clear('Clear glass', 10),
+  semi('Semi-transparent', 0),
+  off('Off', 0);
 
-  const GlassStyle(this.label, this.sigma, this.opacity, this.cardOpacity);
+  const GlassStyle(this.label, this.sigma);
   final String label;
-  final double sigma, opacity, cardOpacity;
+  final double sigma;
 
   static GlassStyle parse(Object? value) =>
-      values.where((item) => item.name == value).firstOrNull ?? clear;
+      values.where((item) => item.name == value).firstOrNull ?? semi;
 
   static GlassStyle of(BuildContext context) =>
       MediaQuery.maybeHighContrastOf(context) == true
@@ -26,9 +27,13 @@ enum GlassStyle {
     if (this == off) return colors.surface;
     final dark = colors.brightness == Brightness.dark;
     final base = dark ? const Color(0xff11151f) : Colors.white;
-    return Color.lerp(base, colors.surface, .24)!.withValues(
-      alpha: ((card ? cardOpacity : opacity) + (dark ? .08 : 0)).clamp(0, 1),
-    );
+    // Semi uses the same tint as clear glass while the list is moving.
+    final alpha = (card ? .42 : .57) + (dark ? .08 : 0);
+    return Color.lerp(
+      base,
+      colors.surface,
+      .24,
+    )!.withValues(alpha: this == semi ? .73 + .24 * alpha : alpha);
   }
 }
 
@@ -173,20 +178,26 @@ class _GlassMotionState extends State<GlassMotion> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      NotificationListener<ScrollNotification>(
-        onNotification: _observe,
-        child: Listener(
-          // The first drag samples precede ScrollStart by the touch slop.
-          // Release the backdrop then, without flashing on simple taps.
-          onPointerMove: (event) {
-            if (_timer == null && event.delta.distanceSquared > 1) {
-              _markMoving();
-            }
-          },
-          child: _GlassActivity(notifier: _moving, child: widget.child),
-        ),
-      );
+  Widget build(BuildContext context) {
+    // Keep the subtree in place on a style switch, but skip scroll timers
+    // and pointer tracking when there is no live backdrop to suspend.
+    final track = GlassStyle.of(context) == GlassStyle.clear;
+    return NotificationListener<ScrollNotification>(
+      onNotification: track ? _observe : (_) => false,
+      child: Listener(
+        // The first drag samples precede ScrollStart by the touch slop.
+        // Release the backdrop then, without flashing on simple taps.
+        onPointerMove: !track
+            ? null
+            : (event) {
+                if (_timer == null && event.delta.distanceSquared > 1) {
+                  _markMoving();
+                }
+              },
+        child: _GlassActivity(notifier: _moving, child: widget.child),
+      ),
+    );
+  }
 }
 
 /// A stationary surface with a fine light edge. Cards use only the tint
@@ -219,9 +230,10 @@ class GlassSurface extends StatelessWidget {
     final dark = colors.brightness == Brightness.dark;
     final active = effect != GlassStyle.off;
     final moving =
-        active && (suspendBlur || (floating && GlassMotion.moving(context)));
-    final base = effect.tint(colors, card: !blur);
-    final tint = moving ? base.withValues(alpha: .73 + .24 * base.a) : base;
+        effect == GlassStyle.clear &&
+        (suspendBlur || (floating && GlassMotion.moving(context)));
+    final surface = moving ? GlassStyle.semi : effect;
+    final tint = surface.tint(colors, card: !blur);
     final edgeColor = Colors.white.withValues(alpha: dark ? .17 : .77);
     Widget body = DecoratedBox(
       decoration: BoxDecoration(
@@ -252,7 +264,7 @@ class GlassSurface extends StatelessWidget {
         child: child,
       ),
     );
-    if (blur) {
+    if (blur && effect != GlassStyle.semi) {
       body = BackdropFilter(
         enabled: active && !moving,
         filter: ui.ImageFilter.blur(
@@ -263,10 +275,10 @@ class GlassSurface extends StatelessWidget {
         child: body,
       );
     }
-    return Container(
+    final panel = Container(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: elevated && !moving
+        boxShadow: elevated && surface != GlassStyle.semi
             ? [
                 BoxShadow(
                   color: colors.shadow.withValues(alpha: dark ? .25 : .12),
@@ -288,6 +300,11 @@ class GlassSurface extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: body,
     );
+    // The semi-transparent floating bar never samples the grid underneath.
+    // Keep its paint commands separate from the scrolling content.
+    return effect == GlassStyle.semi && floating && elevated
+        ? RepaintBoundary(child: panel)
+        : panel;
   }
 }
 

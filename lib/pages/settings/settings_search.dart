@@ -516,7 +516,7 @@ final _settingsSearchIndex = <_SettingsSearchEntry>[
   _SettingsSearchEntry(
     "Glass effect",
     0,
-    keywords: ["glass", "blur", "毛玻璃", "透明", "高透"],
+    keywords: ["glass", "blur", "毛玻璃", "透明", "高透", "半透", "semi-transparent"],
   ),
   _SettingsSearchEntry("Theme Color", 0, keywords: ["accent", "color"]),
   _SettingsSearchEntry(

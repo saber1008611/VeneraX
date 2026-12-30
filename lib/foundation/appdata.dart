@@ -389,6 +389,12 @@ class Appdata with Init, ChangeNotifier {
       // Comic lists scroll continuously by default now (seamless endless
       // scroll without the page selector bar); an explicit choice survives.
       final touchedForList = settings['touchedSettings'];
+      // Older installs persisted the old default even without a user choice.
+      if (touchedForList is List &&
+          !touchedForList.contains('glassStyle') &&
+          settings['glassStyle'] == 'clear') {
+        settings['glassStyle'] = 'semi';
+      }
       // Older builds saved the old default for every user. The switch now
       // records an explicit choice so subsequent starts preserve opt-ins.
       if (touchedForList is List &&
@@ -460,7 +466,7 @@ class Settings with ChangeNotifier {
     'comicGridColumns': 3, // 2-10, cards per row
     'color': 'system', // red, pink, purple, green, orange, blue
     'theme_mode': 'system', // light, dark, system
-    'glassStyle': 'clear',
+    'glassStyle': 'semi',
     'floatingBarPosition': 'right',
     'newFavoriteAddTo': 'end', // start, end
     'moveFavoriteAfterRead': 'none', // none, end, start

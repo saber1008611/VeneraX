@@ -5,13 +5,89 @@ import 'package:venera/foundation/app_page_route.dart';
 import 'package:venera/foundation/appdata.dart';
 
 void main() {
-  test('only clear and off remain, retired glass styles use clear', () {
-    expect(GlassStyle.values, [GlassStyle.clear, GlassStyle.off]);
-    for (final old in ['full', 'mist', 'frost']) {
-      expect(GlassStyle.parse(old), GlassStyle.clear);
+  test('semi is the default and explicit glass choices round-trip', () {
+    expect(appdata.settings['glassStyle'], 'semi');
+    for (final legacy in [null, 'full', 'mist', 'frost']) {
+      expect(GlassStyle.parse(legacy), GlassStyle.semi);
     }
-    expect(GlassStyle.parse('off'), GlassStyle.off);
+    for (final style in GlassStyle.values) {
+      expect(GlassStyle.parse(style.name), style);
+    }
   });
+
+  for (final brightness in Brightness.values) {
+    testWidgets(
+      'semi matches moving clear glass at rest and during scroll ($brightness)',
+      (tester) async {
+        const key = ValueKey('surface');
+        Widget scene(GlassStyle style) => MaterialApp(
+          themeAnimationDuration: Duration.zero,
+          theme: ThemeData(
+            brightness: brightness,
+            extensions: [GlassTheme(style)],
+          ),
+          home: GlassMotion(
+            child: Stack(
+              children: [
+                ListView(children: const [SizedBox(height: 4000)]),
+                const GlassSurface(
+                  key: key,
+                  floating: true,
+                  elevated: true,
+                  child: SizedBox.square(dimension: 50),
+                ),
+              ],
+            ),
+          ),
+        );
+        Iterable<BoxDecoration> decorations() => tester
+            .widgetList<DecoratedBox>(
+              find.descendant(
+                of: find.byKey(key),
+                matching: find.byType(DecoratedBox),
+              ),
+            )
+            .map((w) => w.decoration)
+            .whereType<BoxDecoration>();
+        Gradient tint() =>
+            decorations().singleWhere((d) => d.gradient != null).gradient!;
+        bool shadow() => decorations().any((d) => d.boxShadow != null);
+        await tester.pumpWidget(scene(GlassStyle.clear));
+        expect(shadow(), isTrue);
+        final idle = tint();
+        await tester.drag(find.byType(ListView), const Offset(0, -250));
+        await tester.pump();
+        final moving = tint();
+        expect(moving, isNot(idle));
+        expect(shadow(), isFalse);
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tint(), idle);
+        await tester.pumpWidget(scene(GlassStyle.semi));
+        await tester.pumpAndSettle();
+        void checkSemi() {
+          expect(tint(), moving);
+          expect(shadow(), isFalse);
+          expect(
+            find.descendant(
+              of: find.byKey(key),
+              matching: find.byType(RepaintBoundary),
+            ),
+            findsOneWidget,
+          );
+          expect(find.byType(BackdropFilter), findsNothing);
+        }
+
+        checkSemi();
+        await tester.fling(find.byType(ListView), const Offset(0, -300), 1700);
+        await tester.pump(const Duration(milliseconds: 50));
+        checkSemi();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        checkSemi();
+      },
+    );
+  }
 
   for (final position in ['left', 'center', 'right']) {
     for (final width in [320.0, 800.0]) {
@@ -140,44 +216,40 @@ void main() {
     }
   }
 
-  testWidgets(
-    'legacy full setting uses clear glass and pauses blur during a fling',
-    (tester) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: ThemeData(extensions: [GlassTheme(GlassStyle.parse('full'))]),
-          home: GlassMotion(
-            child: Stack(
-              children: [
-                ListView(children: const [SizedBox(height: 4000)]),
-                const GlassSurface(
-                  floating: true,
-                  child: SizedBox.square(dimension: 50),
-                ),
-                const GlassSurface(
-                  suspendBlur: true,
-                  child: SizedBox.square(dimension: 40),
-                ),
-                const GlassSurface(
-                  blur: false,
-                  child: SizedBox.square(dimension: 30),
-                ),
-              ],
-            ),
+  testWidgets('clear glass pauses blur during a fling', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(extensions: const [GlassTheme(GlassStyle.clear)]),
+        home: GlassMotion(
+          child: Stack(
+            children: [
+              ListView(children: const [SizedBox(height: 4000)]),
+              const GlassSurface(
+                floating: true,
+                child: SizedBox.square(dimension: 50),
+              ),
+              const GlassSurface(
+                suspendBlur: true,
+                child: SizedBox.square(dimension: 40),
+              ),
+              const GlassSurface(
+                blur: false,
+                child: SizedBox.square(dimension: 30),
+              ),
+            ],
           ),
         ),
-      );
-      await tester.fling(find.byType(ListView), const Offset(0, -380), 1700);
-      await tester.pump(const Duration(milliseconds: 40));
-      final filters = tester.widgetList<BackdropFilter>(
-        find.byType(BackdropFilter),
-      );
-      expect(GlassStyle.parse('full'), GlassStyle.clear);
-      expect(filters, hasLength(2));
-      expect(filters.every((filter) => !filter.enabled), isTrue);
-      await tester.pumpAndSettle();
-    },
-  );
+      ),
+    );
+    await tester.fling(find.byType(ListView), const Offset(0, -380), 1700);
+    await tester.pump(const Duration(milliseconds: 40));
+    final filters = tester.widgetList<BackdropFilter>(
+      find.byType(BackdropFilter),
+    );
+    expect(filters, hasLength(2));
+    expect(filters.every((filter) => !filter.enabled), isTrue);
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('the floating bar releases its blur while scrolling', (
     tester,
