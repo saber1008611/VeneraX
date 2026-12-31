@@ -44,6 +44,29 @@ void main() {
     expect(blockedTagOf(['loli']), 'loli');
   });
 
+  test('a short ASCII tag matches a complete word only', () {
+    appdata.settings['blockedTags'] = ['BL'];
+    expect(blockedTagOf(['male:blowjob']), isNull);
+    expect(blockedTagOf(['female:blackmail']), isNull);
+    expect(blockedTagOf(['female:blindfold']), isNull);
+    expect(blockedTagOf(['male:blue skin']), isNull);
+    expect(blockedTagOf(['male:bl']), 'BL');
+    expect(blockedTagOf(['BL']), 'BL');
+    expect(blockedTagOf(['male:bl-only']), 'BL');
+  });
+
+  test('a short namespaced tag keeps both the namespace and word boundary', () {
+    appdata.settings['blockedTags'] = ['male:bl'];
+    expect(blockedTagOf(['male:blowjob']), isNull);
+    expect(blockedTagOf(['female:bl']), isNull);
+    expect(blockedTagOf(['male:bl']), 'male:bl');
+  });
+
+  test('a non-BL tag that starts with BL does not activate BL aliases', () {
+    appdata.settings['blockedTags'] = ['BL'];
+    expect(blockedTagOf(['male:blowjob', 'female:sole male']), isNull);
+  });
+
   test('an entry written with a namespace only matches that namespace', () {
     appdata.settings['blockedTags'] = ['female:sole'];
     expect(blockedTagOf(['female:sole male']), 'female:sole');

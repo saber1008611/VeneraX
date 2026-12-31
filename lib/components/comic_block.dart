@@ -203,11 +203,15 @@ String? isBlocked(Comic item) {
 
 /// The first entry of the tag blocklist matched by [tags], or null.
 ///
-/// Unlike the title word list, matching is a substring test and also runs on the
-/// localized tag text, since users type what they see on screen. A bare entry is
-/// compared against the value half of `namespace:value`, which is the form the
-/// block dialog stores; an entry typed with a namespace is compared whole, for
-/// users who want to pin a rule to one namespace.
+/// Matching also runs on the localized tag text, since users type what they see
+/// on screen. A bare entry is compared against the value half of
+/// `namespace:value`, which is the form the block dialog stores; an entry typed
+/// with a namespace is compared whole, for users who want to pin a rule to one
+/// namespace.
+///
+/// Longer entries remain substring matches (for example `loli` covers
+/// `lolicon`). Short ASCII abbreviations such as `BL` instead match a complete
+/// alphanumeric word, so they do not hide unrelated tags such as `blowjob`.
 String? blockedTagOf(List<String>? tags) {
   if (tags == null || tags.isEmpty) return null;
   var blocked = appdata.settings['blockedTags'];
@@ -229,10 +233,52 @@ String? blockedTagOf(List<String>? tags) {
     if (entry is! String || entry.isEmpty) continue;
     var needle = entry.toLowerCase();
     for (var candidate in entry.contains(':') ? whole : plain) {
-      if (candidate.contains(needle)) {
+      if (_matchesBlockedTag(candidate, needle)) {
         return entry;
       }
     }
   }
   return null;
 }
+
+final _asciiTagWord = RegExp(r'^[a-z0-9]+$');
+
+bool _matchesBlockedTag(String candidate, String entry) {
+  final separator = entry.indexOf(':');
+  if (separator >= 0) {
+    final value = entry.substring(separator + 1);
+    if (_isShortAsciiTag(value)) {
+      final prefix = entry.substring(0, separator + 1);
+      return candidate.startsWith(prefix) &&
+          _hasStandaloneAsciiWord(candidate.substring(prefix.length), value);
+    }
+    return candidate.contains(entry);
+  }
+  if (_isShortAsciiTag(entry)) {
+    return _hasStandaloneAsciiWord(candidate, entry);
+  }
+  return candidate.contains(entry);
+}
+
+bool _isShortAsciiTag(String value) =>
+    value.length <= 3 && _asciiTagWord.hasMatch(value);
+
+bool _hasStandaloneAsciiWord(String candidate, String word) {
+  var start = 0;
+  while (true) {
+    final index = candidate.indexOf(word, start);
+    if (index < 0) return false;
+    final before =
+        index == 0 || !_isAsciiLetterOrDigit(candidate.codeUnitAt(index - 1));
+    final end = index + word.length;
+    final after =
+        end == candidate.length ||
+        !_isAsciiLetterOrDigit(candidate.codeUnitAt(end));
+    if (before && after) return true;
+    start = index + 1;
+  }
+}
+
+bool _isAsciiLetterOrDigit(int codeUnit) =>
+    (codeUnit >= 0x30 && codeUnit <= 0x39) ||
+    (codeUnit >= 0x61 && codeUnit <= 0x7a);
