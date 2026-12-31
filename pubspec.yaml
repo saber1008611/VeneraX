@@ -2,7 +2,7 @@ name: venera
 description: "A comic app."
 publish_to: 'none'
 
-version: 4.42.8+80084
+version: 4.43.2+80088
 environment:
   sdk: '>=3.12.0 <4.0.0'
   flutter: '>=3.44.3'
@@ -103,6 +103,9 @@ dependencies:
       ref: c0e5af7888a07d7d0ca1fcdbdf15d06023093f77
   unorm_dart: ^0.3.2
   ffi: ^2.2.0
+  flutter_avif_platform_interface: 3.1.0
+  flutter_avif_windows: 3.1.0
+  flutter_avif_android: 3.1.0
   # Used by the cloud storage library sources (firstWhereOrNull and friends).
   collection: ^1.19.0
   # Cloud storage libraries (remote ZIP/CBZ, EPUB, PDF readers) ported from

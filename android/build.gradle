@@ -26,6 +26,19 @@ subprojects {
     }
 }
 
+// The AVIF plugin targets Java 11 while this build's Kotlin compiler targets 17.
+project(':flutter_avif_android') {
+    plugins.withId('com.android.library') {
+        // 3.1.0 ships identical Java and Kotlin classes under the same name.
+        // Keep its Kotlin registration stub and native decoder.
+        androidComponents.finalizeDsl { dsl ->
+            dsl.sourceSets.main.java.setSrcDirs(['src/main/kotlin'])
+            dsl.compileOptions.sourceCompatibility = JavaVersion.VERSION_17
+            dsl.compileOptions.targetCompatibility = JavaVersion.VERSION_17
+        }
+    }
+}
+
 rootProject.buildDir = "../build"
 subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"

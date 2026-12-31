@@ -17,7 +17,7 @@ class Zaimanhua extends ComicSource {
 
   name = "再漫画";
   key = "zaimanhua";
-  version = "1.0.7";
+  version = "1.0.9";
   minAppVersion = "1.0.0";
   url =
     "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/zaimanhua.js";
@@ -38,6 +38,11 @@ class Zaimanhua extends ComicSource {
 
   // 新版网页 /api/v1 的筛选项（来自 filter_type 实测）
   // 官网当前「热门人气」(sortType=1) 服务端返回 comicList:null，去真站核对也为空，故不提供该空选项。
+  // 官网分榜的 theme 不是书库题材 ID。分榜与普通人气、点击互斥。
+  static RANK_GROUPS = [
+    "a3262-少年", "a3263-少女", "a3264-青年",
+    "t1-搞笑", "t2-科幻", "t3-魔法", "t4-热血", "t5-冒险",
+  ];
   static SORTS = { "0": "更新时间" };
   static THEMES = {
     "0": "全部",
@@ -504,10 +509,15 @@ class Zaimanhua extends ComicSource {
           options: Zaimanhua.toOptions(Zaimanhua.FIRST_LETTERS),
         },
           { label: "榜单", type: "select", options: ["-不启用", "11-周人气榜", "12-周点击榜", "21-月人气榜", "22-月点击榜", "31-总人气榜", "32-总点击榜"] },
+          { label: "人气分榜", type: "select", options: ["0-全部", ...Zaimanhua.RANK_GROUPS] },
       ],
       load: async (page, options, filters) => {
-          const rank = filters?.["榜单"] || options?.[6]
-          if (/^[123][12]$/.test(rank)) return this.categoryComics.load("排行", rank[0], [rank[1]], page)
+        const rank = filters?.["榜单"] ?? options?.[6] ?? "";
+        if (/^[123][12]$/.test(rank)) {
+          const sub = filters?.["人气分榜"] ?? options?.[7] ?? "0";
+          const group = rank[1] === "1" && Zaimanhua.RANK_GROUPS.some(o => o.split("-")[0] === sub) ? sub : rank[1];
+          return this.categoryComics.load("排行", rank[0], [group], page);
+        }
         options = options || [];
         const firstLetter = Zaimanhua.firstLetterValue(options[5]);
         const params = {
@@ -556,13 +566,15 @@ class Zaimanhua extends ComicSource {
     load: async (category, param, options, page) => {
       options = options || [];
       if (category.includes("排行")) {
+        const key = String(options[0] || "1");
+        const sub = Zaimanhua.RANK_GROUPS.some(o => o.split("-")[0] === key);
         const data = await this.newGet("comic1/rank_list", {
           page,
           size: 20,
           duration: param || "1",
-          cate: options[0] || "1",
-          tag: "0",
-          theme: "0",
+          cate: sub ? "0" : (key === "2" ? "2" : "1"),
+          tag: sub && key.startsWith("a") ? key.slice(1) : "0",
+          theme: sub && key.startsWith("t") ? key.slice(1) : "0",
         });
         return {
           comics: ((data && data.list) || []).map((item) =>
@@ -619,7 +631,7 @@ class Zaimanhua extends ComicSource {
       {
         // 新版 rank_list 的 cate=3/4/5 实测无有效条目，只保留有数据的两个榜单
         label: "榜单",
-        options: ["1-人气榜", "2-点击榜"],
+        options: ["1-人气榜", "2-点击榜", ...Zaimanhua.RANK_GROUPS.map(x => x + "人气榜")],
         showWhen: ["周排行", "月排行", "总排行"],
       },
     ],

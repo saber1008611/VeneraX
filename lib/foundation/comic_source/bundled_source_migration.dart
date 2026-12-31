@@ -23,7 +23,7 @@ const _knownSourceUpdates = <String, (String, String)>{
   ),
   'jm.js': (
     'a468b890f1654d7543ecc57fe020fd2877cc4777f5aa1553c0c244bfa9b5f5e3',
-    '1f6a9640ce15dc14c4ea08f2cb7787cfdce9b74d40c5c6d25cf0593727eb6619',
+    '5dbc453d164b815780b8d287d93feef7261ab9dfc185642a2a35855986c5cbdd',
   ),
   'komiic.js': (
     '3c6af79c2476b7a2e22f15419348068e15f875241490ee055501db86826073a3',
@@ -39,7 +39,7 @@ const _knownSourceUpdates = <String, (String, String)>{
   ),
   'mynos.js': (
     '3ce29742cfbe3592c7263cb718066cd236d0fbcb028462c8d4589ba41605ed0c',
-    '2265aaa91a9ea0997dd75a07d2c6355d1b18096d04aa5469af5f4c90123cc147',
+    '6e71254ad2b5a523acff448a35a343188551029137e8f93402a4ba6160ba3a28',
   ),
   'picacomic.js': (
     '24393534017be4a7dfaf00e4e12820b534e781256e72b1dd05115d216bc5a874',
@@ -55,7 +55,7 @@ const _knownSourceUpdates = <String, (String, String)>{
   ),
   'zaimanhua.js': (
     '6188faf985ee9bddb3646a5e3e56655f5c814f130175da7d07f61350dc4f5584',
-    '9d3cdd31888d2af04a565f5ee9c5389b821d14d21126fcfaaa4b3b1b3a904928',
+    '205dd62584de11b2fbc955123586b92461b842f977b5c6929399032a0d846f7f',
   ),
   'zerobyw33.js': (
     '4b28a9970d70647a2138a5cf41f13f758793905c63e6145cb16f23aaf9a90631',
@@ -63,22 +63,72 @@ const _knownSourceUpdates = <String, (String, String)>{
   ),
 };
 
-/// Upgrade scripts only when their current bytes exactly match our previous
-/// shipped source. Do not add a source or overwrite custom edits.
-Future<void> migrateBundledSources() async {
+/// Upgrade only known versions. A personal release can opt into installing
+/// the new source once, without enabling them for general builds.
+Future<void> migrateBundledSources({
+  bool installAdditions = const bool.fromEnvironment(
+    'INSTALL_SOURCE_ADDITIONS',
+  ),
+}) async {
   if (!App.isWindows && !App.isAndroid) return;
+  final scripts = Directory('${App.dataPath}/comic_source');
+  Future<Uint8List> loadAsset(String name) async {
+    final asset = await rootBundle.load('assets/source_updates/$name');
+    return asset.buffer.asUint8List(asset.offsetInBytes, asset.lengthInBytes);
+  }
+
   await migrateKnownSources(
-    scripts: Directory('${App.dataPath}/comic_source'),
+    scripts: scripts,
     backups: Directory('${App.dataPath}/source_migration_backups/4.42.7'),
     knownUpdates: _knownSourceUpdates,
-    loadUpdate: (name) async {
-      final asset = await rootBundle.load('assets/source_updates/$name');
-      return asset.buffer.asUint8List(asset.offsetInBytes, asset.lengthInBytes);
+    loadUpdate: loadAsset,
+  );
+  await migrateKnownSources(
+    scripts: scripts,
+    backups: Directory('${App.dataPath}/source_migration_backups/4.43.2'),
+    knownUpdates: {
+      'jm.js': (
+        '1f6a9640ce15dc14c4ea08f2cb7787cfdce9b74d40c5c6d25cf0593727eb6619',
+        '5dbc453d164b815780b8d287d93feef7261ab9dfc185642a2a35855986c5cbdd',
+      ),
+      'mynos.js': (
+        '2265aaa91a9ea0997dd75a07d2c6355d1b18096d04aa5469af5f4c90123cc147',
+        '6e71254ad2b5a523acff448a35a343188551029137e8f93402a4ba6160ba3a28',
+      ),
+      'zaimanhua.js': (
+        '9d3cdd31888d2af04a565f5ee9c5389b821d14d21126fcfaaa4b3b1b3a904928',
+        '205dd62584de11b2fbc955123586b92461b842f977b5c6929399032a0d846f7f',
+      ),
+      'bilimanga.js': (
+        '',
+        '5d843106275de3baed97e54213e48bba1e255b1057011992ca5a1badf308f086',
+      ),
     },
+    loadUpdate: loadAsset,
+    // Also recognize official scripts installed from the repository or a
+    // previous local release. Unrecognized bytes still belong to the user.
+    previousHashes: const {
+      'jm.js': {
+        '0b1faffd5998e43dccd96593be894207c9f31cc10b12c0036f2c9734ff084852',
+        '8393484b6e6f2e436c600c672e16bb7d544284349459c0fc198cfa4e3f5ed08e',
+      },
+      'mynos.js': {
+        'b16f8e7c97f687f2125c9c7dd833f470b2bf699fe3e7d644b15ce9472928a207',
+      },
+      'zaimanhua.js': {
+        '76548e1294e53f80acceff4bc765ad41ed1065ca345cc94c44ee4259d1b4c2da',
+        'fb0b9311ac08dfe630ce30756090e19c05ad3814492a02324d1e201268c9833c',
+      },
+    },
+    additions: installAdditions
+        ? const {'bilimanga.js': 'bilimanga'}
+        : const {},
   );
 }
 
 Future<void> migrateKnownSources({
+  Map<String, String> additions = const {},
+  Map<String, Set<String>> previousHashes = const {},
   required Directory scripts,
   required Directory backups,
   required Map<String, (String, String)> knownUpdates,
@@ -99,6 +149,8 @@ Future<void> migrateKnownSources({
       await _migrateOneSource(
         scripts: scripts,
         backups: backups,
+        additionKey: additions[name],
+        previousHashes: previousHashes[name] ?? const {},
         name: name,
         oldHash: entry.value.$1,
         newHash: entry.value.$2,
@@ -117,18 +169,43 @@ Future<void> _migrateOneSource({
   required Directory scripts,
   required Directory backups,
   required String name,
+  required String? additionKey,
+  required Set<String> previousHashes,
   required String oldHash,
   required String newHash,
   required Future<Uint8List> Function(String) loadUpdate,
 }) async {
   if (oldHash == newHash) return;
   final file = File('${scripts.path}/$name');
-  if (await FileSystemEntity.type(file.path, followLinks: false) !=
-      FileSystemEntityType.file) {
+  final type = await FileSystemEntity.type(file.path, followLinks: false);
+  if (type == FileSystemEntityType.notFound && additionKey != null) {
+    await scripts.create(recursive: true);
+    final key = RegExp("""\\bkey\\s*=\\s*["']$additionKey["']""");
+    await for (final other in scripts.list(followLinks: false)) {
+      if (other is File &&
+          other.path.endsWith('.js') &&
+          key.hasMatch(await other.readAsString()))
+        return;
+    }
+    final bytes = await loadUpdate(name);
+    if (sha256.convert(bytes).toString() != newHash) {
+      throw StateError('New source asset failed integrity check');
+    }
+    await file.create(exclusive: true);
+    try {
+      await file.writeAsBytes(bytes, flush: true);
+    } catch (_) {
+      await file.delete();
+      rethrow;
+    }
+    return;
+  }
+  if (type != FileSystemEntityType.file || oldHash.isEmpty) {
     return; // Do not create an absent source or follow links.
   }
   final oldBytes = await file.readAsBytes();
-  if (sha256.convert(oldBytes).toString() != oldHash) return;
+  final actualHash = sha256.convert(oldBytes).toString();
+  if (actualHash != oldHash && !previousHashes.contains(actualHash)) return;
   final nextBytes = await loadUpdate(name);
   if (sha256.convert(nextBytes).toString() != newHash) {
     throw StateError('Source update asset failed integrity check');
@@ -138,7 +215,7 @@ Future<void> _migrateOneSource({
     await backup.create(exclusive: true);
     await backup.writeAsBytes(oldBytes, flush: true);
   }
-  if (sha256.convert(await backup.readAsBytes()).toString() != oldHash) {
+  if (sha256.convert(await backup.readAsBytes()).toString() != actualHash) {
     throw StateError('Source update backup differs from original');
   }
   final scratch = await scripts.createTemp('.source-migration-');
@@ -147,7 +224,7 @@ Future<void> _migrateOneSource({
     await candidate.writeAsBytes(nextBytes, flush: true);
     if (await FileSystemEntity.type(file.path, followLinks: false) !=
             FileSystemEntityType.file ||
-        sha256.convert(await file.readAsBytes()).toString() != oldHash) {
+        sha256.convert(await file.readAsBytes()).toString() != actualHash) {
       return; // The source changed since it was first read; preserve it.
     }
     await candidate.rename(file.path);

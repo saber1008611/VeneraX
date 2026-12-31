@@ -31,7 +31,7 @@ void main() {
     final temp = await Directory.systemTemp.createTemp('filter-actions-');
     App.dataPath = temp.path;
     App.cachePath = (await Directory('${temp.path}/cache').create()).path;
-    App.versionForTest = '4.42.7';
+    App.versionForTest = '4.43.2';
     await appdata.init();
     await AppTranslation.init();
     await JsEngine().init();
@@ -56,10 +56,11 @@ void main() {
       JsEngine().runCode('void (ComicSource.sources.${src.key}.init=()=>{})');
       pages[src.key] = src.explorePages.first;
     }
-    expect(pages, hasLength(14));
+    expect(pages, hasLength(15));
   });
   for (final key in [
     "bakamh",
+    "bilimanga",
     "copy_manga",
     "copy_manga_hot",
     "dm5",
@@ -151,7 +152,17 @@ void main() {
         }
       }
 
+      Future<void> pick(String label) async {
+        final item = find.text(label);
+        await t.ensureVisible(item);
+        await t.pumpAndSettle();
+        await t.tap(item);
+        await t.pumpAndSettle();
+      }
+
       expectRankOpen();
+      if (key == 'jm') await pick('同人');
+      if (key == 'zaimanhua') await pick('少年');
       if (key == 'wnacg') {
         expect(find.text('AI图集'), findsOneWidget);
         expect(find.text('最近更新'), findsOneWidget);
@@ -177,10 +188,38 @@ void main() {
           expect(calls.length, before + 1);
           expect(calls.last[rank], e.key);
           if (key == 'wnacg') expect(calls.last[1], '5');
+          if (key == 'jm') expect(calls.last[1], 'doujin');
+          if (key == 'zaimanhua')
+            expect(calls.last[7], e.key == '11' ? 'a3262' : '0');
           await open();
           expectRankOpen();
         }
         print('RANKS $key ${groups[rank].options.length - 1}');
+      }
+      if (key == 'jm') {
+        await pick('單本');
+        await pick('应用'.tl);
+        expect(calls.last, ['mr', 'single', 'mv']);
+        await open();
+        await pick('最新');
+        await pick('应用'.tl);
+        expect(calls.last, ['mr', 'single', '']);
+        await open();
+      }
+      if (key == 'zaimanhua') {
+        await pick('月人气榜');
+        await open();
+        await pick('科幻');
+        await pick('应用'.tl);
+        expect(calls.last[6], '21');
+        expect(calls.last[7], 't2');
+        await open();
+        await pick('总人气榜');
+        expect(calls.last[7], 't2');
+        await open();
+        await pick('周点击榜');
+        expect(calls.last[7], '0');
+        await open();
       }
       if (key == 'wnacg') {
         await t.ensureVisible(find.text('单行本'));

@@ -16,7 +16,7 @@ void main() {
         'filter-registration-',
       );
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-      App.versionForTest = '4.42.7';
+      App.versionForTest = '4.43.2';
       App.dataPath = temp.path;
       App.cachePath = (await Directory('${temp.path}/cache').create()).path;
       await appdata.init();
@@ -39,16 +39,24 @@ void main() {
       }
       await ComicSourceManager().init();
       final sources = ComicSourceManager().scriptSources;
-      expect(sources, hasLength(14));
+      expect(sources, hasLength(15));
       final titles = appdata.settings['explore_pages'] as List;
       for (final s in sources) {
         final title = s.explorePages.first.title;
         expect(titles, contains(title), reason: s.key);
+        if (s.key == "bilimanga") {
+          expect(appdata.settings['categories'], contains(s.categoryData!.key));
+          expect(title, "嗶哩漫畫");
+        }
+        if (s.key == "mynos") {
+          expect(s.categoryData!.categories.first.categories.length, 6);
+          expect(s.categoryData!.categories[1].categories.length, 4);
+        }
         debugPrint('${s.key} => $title');
       }
       expect(
         sources.map((s) => s.explorePages.first.title).toSet(),
-        hasLength(14),
+        hasLength(15),
       );
       await Future<void>.delayed(const Duration(milliseconds: 200));
       debugDefaultTargetPlatformOverride = null;

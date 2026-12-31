@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/log.dart';
 import 'avif_fallback.dart';
+import 'reader_avif.dart';
 
 abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     extends ImageProvider<T> {
@@ -54,7 +55,10 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
       targetWidth = (targetWidth * ratio).round();
       targetHeight = (targetHeight * ratio).round();
     }
-    return TargetImageSize(width: max(1, targetWidth), height: max(1, targetHeight));
+    return TargetImageSize(
+      width: max(1, targetWidth),
+      height: max(1, targetHeight),
+    );
   }
 
   static TargetImageSize _getTargetSize(int width, int height) {
@@ -185,6 +189,13 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         }
       }
       try {
+        if (useReaderAvif && data != null) {
+          final codec = await decodeReaderAvif(
+            data,
+            enableResize ? decodeTargetSize : null,
+          );
+          if (codec != null) return _GuardedCodec(codec, _onFrameDecodeFailed);
+        }
         final buffer = cached ?? await ImmutableBuffer.fromUint8List(data!);
         final codec = await decode(
           buffer,
@@ -261,6 +272,8 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   /// also publishes in another format. Providers that load from the network
   /// override this; a null result just means no redirect is possible.
   String? get fallbackUrl => null;
+
+  bool get useReaderAvif => false;
 
   /// Key of the on-disk [CacheManager] entry, when it differs from [key].
   ///

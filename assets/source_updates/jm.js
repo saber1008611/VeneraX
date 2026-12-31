@@ -65,7 +65,7 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.4.8"
+    version = "1.4.11"
 
     minAppVersion = "1.5.0"
 
@@ -471,7 +471,7 @@ class JM extends ComicSource {
      * @param secret {string}
      * @returns {string}
      */
-    convertData(input, secret) {  
+    convertData(input, secret) {
         let key = Convert.encodeUtf8(Convert.hexEncode(Convert.md5(Convert.encodeUtf8(secret))))
         let data = Convert.decodeBase64(input)
         let decrypted = Convert.decryptAesEcb(data, key)
@@ -699,7 +699,7 @@ class JM extends ComicSource {
                     label: "分类",
                     type: "select",
                     options: [
-                        "0-最新A漫",
+                        "0-全部",
                         "doujin-同人",
                         "single-單本",
                         "short-短篇",
@@ -711,20 +711,24 @@ class JM extends ComicSource {
                         "禁漫漢化組-禁漫漢化組",
                     ],
                 },
+                // 榜期和类别分别对应 o、c。普通排序和榜期共用 o，互斥。
                 { label: "榜单", type: "select", options: ["-不启用", "mv_t-日榜", "mv_w-周榜", "mv_m-月榜", "mv-总榜"] },
             ],
             load: async (page, options, filters) => {
-                const rank = filters?.["榜单"] || options?.[2]
-                if (["mv_t","mv_w","mv_m","mv"].includes(rank)) return this.categoryComics.load("排行", "0", [rank], page)
                 options = options || []
-                let sort = filters?.["排序"] || options[0] || "mr"
-                let cate = filters?.["分类"] || options[1] || "0"
+                // Empty ranking is an explicit selection; do not restore a stale positional rank.
+                const rank = filters?.["榜单"] ?? filters?.["榜单排序"] ?? options[2] ?? ""
+                let sort = (filters?.["排序"] ?? options[0]) || "mr"
+                let cate = (filters?.["分类"] ?? options[1]) || "0"
+                if (["mv_t", "mv_w", "mv_m", "mv"].includes(rank)) {
+                    return this.categoryComics.load("排行", cate, [rank], page)
+                }
                 let res = await this.get(
                     `${this.baseUrl}/categories/filter?o=${sort}&c=${encodeURIComponent(cate)}&page=${page}`
                 )
                 let data = JSON.parse(res)
                 let total = data.total
-                let maxPage = Math.ceil(total / 80)
+                let maxPage = Math.max(1, Math.ceil(Number(total || 0) / 80))
                 let comics = data.content.map((e) => this.parseComic(e))
                 return {
                     comics: comics,
@@ -861,7 +865,7 @@ class JM extends ComicSource {
                 let res = await this.get(`${this.baseUrl}/categories/filter?o=${options[0]}&c=${param}&page=${page}`)
                 let data = JSON.parse(res)
                 let total = data.total
-                let maxPage = Math.ceil(total / 80)
+                let maxPage = Math.max(1, Math.ceil(Number(total || 0) / 80))
                 let comics = data.content.map((e) => this.parseComic(e))
                 return {
                     comics: comics,
@@ -963,7 +967,7 @@ class JM extends ComicSource {
             let res = await this.get(url)
             let data = JSON.parse(res)
             let total = data.total
-            let maxPage = Math.ceil(total / 80)
+            let maxPage = Math.max(1, Math.ceil(Number(total || 0) / 80))
             let comics = data.content.map((e) => this.parseComic(e))
             return {
                 comics: comics,

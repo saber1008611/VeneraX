@@ -10,12 +10,12 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
-    '14 bundled sources parse with VeneraX QuickJS and expose filters',
+    '15 bundled sources parse with VeneraX QuickJS and expose filters',
     () async {
       final temp = await Directory.systemTemp.createTemp('filter-sources-');
       final previous = debugDefaultTargetPlatformOverride;
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-      App.versionForTest = '4.42.7';
+      App.versionForTest = '4.43.2';
       App.dataPath = temp.path;
       App.cachePath = (await Directory('${temp.path}/cache').create()).path;
       await appdata.init();
@@ -32,7 +32,7 @@ void main() {
                   p.startsWith('assets/source_updates/') && p.endsWith('.js'),
             )
             .toList();
-        expect(paths, hasLength(14));
+        expect(paths, hasLength(15));
         final keys = <String>{};
         var links = 0;
         for (final path in paths) {
@@ -65,7 +65,7 @@ void main() {
         }
         expect(keys, contains('dm5'));
         expect(keys, isNot(contains('qingman')));
-        expect(links, 54);
+        expect(links, 64);
         await Future<void>.delayed(const Duration(milliseconds: 200));
       } finally {
         // The settings callbacks live until the test isolate shuts down.

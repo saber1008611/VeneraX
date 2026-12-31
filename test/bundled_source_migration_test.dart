@@ -90,4 +90,31 @@ void main() {
     expect(await backup('matched.js').readAsBytes(), custom);
     expect(await File('${backups.path}/.complete').exists(), false);
   });
+
+  test(
+    'additions are opt-in, skip duplicate keys and respect removal',
+    () async {
+      await original(
+        'different.js',
+      ).writeAsString('class Custom { key = "existing"; }');
+      Future<void> upgrade() => migrateKnownSources(
+        scripts: scripts,
+        backups: backups,
+        knownUpdates: {
+          'new.js': ('', hash(next)),
+          'renamed.js': ('', hash(next)),
+          'disabled.js': ('', hash(next)),
+        },
+        additions: const {'new.js': 'new', 'renamed.js': 'existing'},
+        loadUpdate: (_) async => next,
+      );
+      await upgrade();
+      expect(await original('new.js').readAsBytes(), next);
+      expect(await original('renamed.js').exists(), isFalse);
+      expect(await original('disabled.js').exists(), isFalse);
+      await original('new.js').delete();
+      await upgrade();
+      expect(await original('new.js').exists(), isFalse);
+    },
+  );
 }

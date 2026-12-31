@@ -103,7 +103,6 @@ class ReaderImageProvider
       : '$diskCacheKey@$letteringVariant';
   bool get awaitingTranslation => translationKey != null && !translated;
 
-
   final String comicTitle;
   final String comicCover;
   final String chapterTitle;
@@ -229,7 +228,8 @@ class ReaderImageProvider
     if (preferRaw) {
       // A continuous bitmap base is never replaced in place. It still has
       // to submit its original bytes for the separate enhanced layer.
-      if (queueEnhancement && !upscaler.hasPendingOrResidentCopy(enhancementKey)) {
+      if (queueEnhancement &&
+          !upscaler.hasPendingOrResidentCopy(enhancementKey)) {
         unawaited(_submitOriginal(bytes));
       }
       return bytes;
@@ -267,7 +267,9 @@ class ReaderImageProvider
   @protected
   Future<Uint8List> loadOriginal(chunkEvents, checkStop) async {
     Uint8List? imageBytes;
-    if(imageKey.startsWith(DownloadCbz.prefix)){imageBytes=await DownloadCbz.read(imageKey);}else if (imageKey.startsWith('file://')) {
+    if (imageKey.startsWith(DownloadCbz.prefix)) {
+      imageBytes = await DownloadCbz.read(imageKey);
+    } else if (imageKey.startsWith('file://')) {
       var file = File(imageKey);
       if (await file.exists()) {
         imageBytes = await readLocalPage(file);
@@ -451,7 +453,11 @@ class ReaderImageProvider
   /// A translated page is rendered locally, so a decode failure there says
   /// nothing about the server's encoding of the original.
   @override
-  String? get fallbackUrl => translationKey == null ? imageKey : null;
+  bool get useReaderAvif => sourceKey == 'bilimanga';
+
+  @override
+  String? get fallbackUrl =>
+      translationKey == null && !useReaderAvif ? imageKey : null;
 }
 
 /// Reads one page file from the local library.

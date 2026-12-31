@@ -312,8 +312,9 @@ class _ExplorePageState extends State<ExplorePage>
   }
 
   Future<void> _openVisibleFilterPanel() async {
-    if (!_canOpenFilterHere || _openingFilterPanel || !_selectionSettled)
+    if (!_canOpenFilterHere || _openingFilterPanel || !_selectionSettled) {
       return;
+    }
     final state = _visibleTabState;
     if (state == null || !state.supportsFilters) return;
     _openingFilterPanel = true;
@@ -361,7 +362,7 @@ class _ExplorePageState extends State<ExplorePage>
         // have mounted yet. Show a loading current-source action (its tap
         // can queue), not the previous source's summary or callback.
         final ready = state != null && _selectionSettled;
-        final summary = ready ? (state?.filterSummary ?? '') : '';
+        final summary = ready ? state.filterSummary : '';
         final colorScheme = context.colorScheme;
         return Tooltip(
           message: !ready
@@ -826,6 +827,30 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
     }
     final temp = List<String>.from(_filterValues);
     final rank = filters.indexWhere((g) => g.label == '榜单');
+    final subgroup = filters.indexWhere((g) => g.label == '人气分榜');
+    // Day/week/month/total periods can be applied to a filtered list.
+    final periodRank =
+        rank >= 0 &&
+        filters[rank].options.keys.toSet().containsAll(const [
+          'day',
+          'week',
+          'month',
+          'total',
+        ]);
+    String selectedGroup() {
+      if (subgroup < 0) return '0';
+      if (temp[subgroup] != '0') return temp[subgroup];
+      for (final label in ['题材', '受众']) {
+        final i = filters.indexWhere((g) => g.label == label);
+        if (i < 0 || temp[i] == filters[i].defaultValue) continue;
+        final title = filters[i].options[temp[i]];
+        for (final e in filters[subgroup].options.entries) {
+          if (e.value == title) return e.key;
+        }
+      }
+      return '0';
+    }
+
     final applied = await showGlassBottomSheet<bool>(
       context: context,
       useRootNavigator: true,
@@ -853,8 +878,17 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
 
                   void change(int i, String v) {
                     setSheetState(() {
-                      if (rank >= 0 && i != rank && comicSourceKey != 'wnacg') {
+                      final compatible =
+                          comicSourceKey == 'wnacg' ||
+                          (periodRank && filters[i].label != '排序') ||
+                          (comicSourceKey == 'jm' &&
+                              filters[i].label == '分类') ||
+                          i == subgroup;
+                      if (rank >= 0 && i != rank && !compatible) {
                         temp[rank] = filters[rank].defaultValue;
+                        if (subgroup >= 0) {
+                          temp[subgroup] = filters[subgroup].defaultValue;
+                        }
                       }
                       temp[i] = v;
                     });
@@ -914,10 +948,26 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
                               // WNACG accepts both a time range and a category.
                               if (comicSourceKey == 'wnacg') {
                                 temp[i] = id;
+                              } else if (comicSourceKey == 'jm' || periodRank) {
+                                final sort = filters.indexWhere(
+                                  (g) => g.label == '排序',
+                                );
+                                if (sort >= 0) {
+                                  temp[sort] = filters[sort].defaultValue;
+                                }
+                                temp[i] = temp[i] == id
+                                    ? filters[i].defaultValue
+                                    : id;
                               } else {
                                 final clear = temp[i] == id;
+                                final group = selectedGroup();
                                 reset();
-                                if (!clear) temp[i] = id;
+                                if (!clear) {
+                                  temp[i] = id;
+                                  if (subgroup >= 0 && id.endsWith('1')) {
+                                    temp[subgroup] = group;
+                                  }
+                                }
                               }
                               Navigator.of(context).pop(true);
                             },
@@ -1279,6 +1329,8 @@ class ExploreFilters extends StatelessWidget {
     final fav = filters.indexWhere((f) => f.label == '只看收藏');
     final sort = filters.indexWhere((f) => ['排序', 'Sort By'].contains(f.label));
     final favorites = fav >= 0 && values[fav] == 'true';
+    final ranked = rank >= 0 && values[rank].isNotEmpty;
+    final subgroup = filters.indexWhere((f) => f.label == '人气分榜');
     // Komiic's global hotComics ignores FAVORITE_COUNT. The category
     // query has a distinct, working favorite sort.
     final types = filters.indexWhere((g) => g.type == 'multi-select');
@@ -1290,8 +1342,14 @@ class ExploreFilters extends StatelessWidget {
     final order = [
       if (sort >= 0) sort,
       if (rank >= 0) rank,
+      if (subgroup >= 0 && ranked && values[rank].endsWith('1')) subgroup,
       for (var i = 0; i < filters.length; i++)
-        if (i != sort && i != rank && (i != fav || rank < 0) && !favorites) i,
+        if (i != sort &&
+            i != rank &&
+            i != subgroup &&
+            (i != fav || rank < 0) &&
+            !favorites)
+          i,
     ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1331,6 +1389,16 @@ class ExploreFilters extends StatelessWidget {
                         change(fav, (!favorites).toString());
                       },
                     ),
+            )
+          else if (i == sort &&
+              ranked &&
+              filters[i].type == 'select' &&
+              filters[i].options.length > 1)
+            FilterChoices(
+              label: filters[i].label,
+              choices: filters[i].options,
+              selected: const [],
+              onPick: (k) => change(i, k),
             )
           else if (i == sort && conditional)
             FilterChoices(
