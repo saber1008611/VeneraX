@@ -20,8 +20,8 @@ import 'package:venera/foundation/image_provider/avif_fallback.dart';
 import 'package:venera/foundation/log.dart';
 
 import 'app_dio.dart';
-import 'app_dio_io.dart' show sharedIOImageAdapter;
-import 'bakamh.dart';
+import 'app_dio_io.dart' show sharedIOImageAdapter, buildRhttpDnsOverrides;
+import 'browser_session.dart';
 import 'image_load_queue.dart';
 import 'proxy.dart' show getProxy;
 
@@ -254,25 +254,38 @@ abstract class ImageDownloader {
     }
 
     List<int> buffer;
-    final browserCover = sourceKey == 'bakamh' ? BakaSession.cover(normalizedUrl) : null;
+    final browserCover = BrowserSession.cover(normalizedUrl);
     if (browserCover != null) {
       buffer = browserCover;
     } else if (loadBytes != null) {
       buffer = await priority.run(() => loadBytes(CancelToken()));
     } else {
+      final extra = <String, dynamic>{'allowImageHttp3Fallback': true};
+      if (configs['dnsFallback'] is Map) {
+        extra['dnsFallback'] = configs['dnsFallback'];
+      }
+      if (configs['dohFallback'] == true) {
+        extra['dohFallback'] = true;
+      }
       var dio = AppDio(
         BaseOptions(
           headers: thumbnailHeaders,
           method: configs['method'] ?? 'GET',
           responseType: ResponseType.stream,
-          extra: const {'allowImageHttp3Fallback': true},
+          extra: extra,
         ),
       );
       if (thumbnailUseDartIo) {
         // A cover grid can request dozens of thumbnails at once. Reuse one
         // pool instead of building a separate transport for every cover.
         final proxy = await getProxy();
-        dio.httpClientAdapter = sharedIOImageAdapter(proxy: proxy);
+        final extraDns = configs['dnsFallback'] is Map
+            ? buildRhttpDnsOverrides(enabled: true, config: configs['dnsFallback'])
+            : null;
+        dio.httpClientAdapter = sharedIOImageAdapter(
+          proxy: proxy,
+          extraOverrides: extraDns?.isEmpty == true ? null : extraDns,
+        );
       }
 
       String requestUrl = normalizedUrl;
@@ -537,17 +550,33 @@ abstract class ImageDownloader {
           // `http_client: dart:io`. The marker is consumed here and never
           // forwarded. Other sources keep the existing rhttp path.
           final useDartIo = headers.remove('http_client') == 'dart:io';
+          final extra = <String, dynamic>{'allowImageHttp3Fallback': true};
+          if (configs['dnsFallback'] is Map) {
+            extra['dnsFallback'] = configs['dnsFallback'];
+          }
+          if (configs['dohFallback'] == true) {
+            extra['dohFallback'] = true;
+          }
           var dio = AppDio(
             BaseOptions(
               headers: headers,
               method: configs['method'] ?? 'GET',
               responseType: ResponseType.stream,
-              extra: const {'allowImageHttp3Fallback': true},
+              extra: extra,
             ),
           );
           if (useDartIo) {
             final proxy = await getProxy();
-            dio.httpClientAdapter = sharedIOImageAdapter(proxy: proxy);
+            final extraDns = configs['dnsFallback'] is Map
+                ? buildRhttpDnsOverrides(
+                    enabled: true,
+                    config: configs['dnsFallback'],
+                  )
+                : null;
+            dio.httpClientAdapter = sharedIOImageAdapter(
+              proxy: proxy,
+              extraOverrides: extraDns?.isEmpty == true ? null : extraDns,
+            );
           }
 
           var req = await requestImageWithHeaderTimeout(

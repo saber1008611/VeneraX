@@ -18,7 +18,9 @@ class _LoginPageState extends State<_LoginPage> {
 
   final Map<String, String> _cookies = {};
 
-  bool get _baka => widget.source.key == 'bakamh' && (App.isWindows || App.isAndroid);
+  bool get _webviewSession =>
+      widget.config.webviewLoginCookiePrefixes != null &&
+      (App.isWindows || App.isAndroid);
 
   @override
   Widget build(BuildContext context) {
@@ -34,7 +36,8 @@ class _LoginPageState extends State<_LoginPage> {
               children: [
                 Text("Login".tl, style: const TextStyle(fontSize: 24)),
                 const SizedBox(height: 32),
-                if (!_baka && widget.config.cookieFields == null)
+                if ((!_webviewSession || !widget.config.webviewHidePasswordForm) &&
+                    widget.config.cookieFields == null)
                   TextField(
                     decoration: InputDecoration(
                       labelText: "Username".tl,
@@ -46,7 +49,8 @@ class _LoginPageState extends State<_LoginPage> {
                     },
                     autofillHints: const [AutofillHints.username],
                   ).paddingBottom(16),
-                if (!_baka && widget.config.cookieFields == null)
+                if ((!_webviewSession || !widget.config.webviewHidePasswordForm) &&
+                    widget.config.cookieFields == null)
                   TextField(
                     decoration: InputDecoration(
                       labelText: "Password".tl,
@@ -72,8 +76,8 @@ class _LoginPageState extends State<_LoginPage> {
                       _cookies[field] = s;
                     },
                   ).paddingBottom(16),
-                if (_baka)
-                  const Text('在网页中点击「登录」。登录成功后会自动返回。原插件提示，使用第三方客户端登录有封号风险。')
+                if (_webviewSession)
+                  const Text('请在网页中完成登录，登录成功后会自动返回。')
                 else if (widget.config.login == null &&
                     widget.config.cookieFields == null)
                   Row(
@@ -94,8 +98,8 @@ class _LoginPageState extends State<_LoginPage> {
                 if (widget.config.loginWebsite != null)
                   TextButton(
                     onPressed: () {
-                      if (_baka) {
-                        _loginBaka();
+                      if (_webviewSession) {
+                        _loginWebviewSession();
                       } else if (App.isLinux) {
                         loginWithWebview2();
                       } else {
@@ -174,22 +178,36 @@ class _LoginPageState extends State<_LoginPage> {
   }
 
 
-  Future<void> _loginBaka() async {
-    final site = BakaSession.site(
-      widget.source.data['settings']?['base_url'] ?? widget.config.loginWebsite!,
-    );
+  Future<void> _loginWebviewSession() async {
+    final settingKey = widget.config.webviewUrlSettingKey;
+    final rawUrl = settingKey != null
+        ? (widget.source.data['settings']?[settingKey] ??
+            widget.config.loginWebsite!)
+        : widget.config.loginWebsite!;
+    final site = BrowserSession.normalizeOrigin(rawUrl.toString());
     if (site == null) {
       context.showMessage(message: '请先设置有效的 HTTPS 基础 URL');
       return;
     }
+    final loginPrefixes = widget.config.webviewLoginCookiePrefixes!;
+    final syncNames =
+        widget.config.webviewSyncCookieNames ?? const ['cf_clearance'];
     bool open = true, checking = false, success = false;
     Timer? timer;
     Future<void> check(InAppWebViewController view) async {
       if (!open || checking || !mounted) return;
       checking = true;
       try {
-        success = await BakaSession.sync(view, site,
-          login: true, active: () => open && mounted);
+        success = await BrowserSession.syncCookies(
+          view,
+          site,
+          loginCookiePrefixes: loginPrefixes,
+          syncCookieNames: syncNames,
+          requireLogin: true,
+          syncUserAgent: widget.config.webviewSyncUserAgent,
+          legacyUaKey: widget.source.key == 'bakamh' ? 'bakaUserAgent' : null,
+          active: () => open && mounted,
+        );
         if (success && open && mounted) {
           open = false;
           App.mainNavigatorKey?.currentContext?.pop();
@@ -216,7 +234,10 @@ class _LoginPageState extends State<_LoginPage> {
     }
     if (!success || !mounted) return;
     widget.source.data['account'] = 'ok';
-    widget.source.data['_bakaOrigin'] = site.origin;
+    widget.source.data['_browserSessionOrigin'] = site.origin;
+    if (widget.source.key == 'bakamh') {
+      widget.source.data['_bakaOrigin'] = site.origin;
+    }
     await widget.source.saveData();
     if (mounted) context.pop();
   }

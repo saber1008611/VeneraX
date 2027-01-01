@@ -219,6 +219,36 @@ class ComicSourceParser {
 
     await source.loadData();
 
+    // Register optional source-declared static DNS fallbacks and DoH host lists.
+    final rawDnsFallback =
+        _getValue("dnsFallback") ?? _getValue("dnsOverrides");
+    if (rawDnsFallback is Map) {
+      final parsed = <String, List<String>>{};
+      rawDnsFallback.forEach((host, value) {
+        if (host is! String || host.trim().isEmpty) return;
+        if (value is String && value.trim().isNotEmpty) {
+          parsed[host.trim()] = [value.trim()];
+        } else if (value is Iterable) {
+          final addrs = value
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList();
+          if (addrs.isNotEmpty) parsed[host.trim()] = addrs;
+        }
+      });
+      if (parsed.isNotEmpty) {
+        SourceDnsRegistry.register(key, parsed);
+      }
+    }
+    final rawDohHosts = _getValue("dohHosts");
+    if (rawDohHosts is Iterable) {
+      SourceDnsRegistry.registerDohHosts(
+        key,
+        rawDohHosts.whereType<String>(),
+      );
+    }
+
     if (_checkExists("init")) {
       unawaited(
         Future.delayed(const Duration(milliseconds: 50), () async {
@@ -324,6 +354,43 @@ class ComicSourceParser {
       };
     }
 
+    List<String>? stringList(dynamic raw) {
+      if (raw is! Iterable) return null;
+      final list = raw
+          .whereType<String>()
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      return list.isEmpty ? null : list;
+    }
+
+    var loginPrefixes = stringList(
+      _getValue("account.loginWithWebview?.loginCookiePrefixes"),
+    );
+    var logoutPrefixes = stringList(
+      _getValue("account.loginWithWebview?.logoutCookiePrefixes"),
+    );
+    var syncNames = stringList(
+      _getValue("account.loginWithWebview?.syncCookieNames"),
+    );
+    var urlSettingKey =
+        _getValue("account.loginWithWebview?.urlSettingKey") as String?;
+    var syncUserAgent =
+        _getValue("account.loginWithWebview?.syncUserAgent") == true;
+    var hidePasswordForm =
+        _getValue("account.loginWithWebview?.hidePasswordForm") == true;
+
+    // Backward-compatible defaults for existing bakamh.js revisions that predate
+    // declarative WebView session config.
+    if (_key == 'bakamh' && loginPrefixes == null) {
+      loginPrefixes = const ['wordpress_logged_in_'];
+      logoutPrefixes ??= const ['wordpress_logged_in_', 'wordpress_sec_'];
+      syncNames ??= const ['cf_clearance'];
+      urlSettingKey ??= 'base_url';
+      syncUserAgent = true;
+      hidePasswordForm = true;
+    }
+
     return AccountConfig(
       login,
       _getValue("account.loginWithWebview?.url"),
@@ -333,6 +400,12 @@ class ComicSourceParser {
       onLoginSuccess,
       ListOrNull.from(_getValue("account.loginWithCookies?.fields")),
       validateCookies,
+      webviewLoginCookiePrefixes: loginPrefixes,
+      webviewLogoutCookiePrefixes: logoutPrefixes,
+      webviewSyncCookieNames: syncNames,
+      webviewUrlSettingKey: urlSettingKey,
+      webviewSyncUserAgent: syncUserAgent,
+      webviewHidePasswordForm: hidePasswordForm,
     );
   }
 
@@ -725,6 +798,9 @@ class ComicSourceParser {
             map,
             List.from(element["notShowWhen"] ?? []),
             element["showWhen"] == null ? null : List.from(element["showWhen"]),
+            keepOpen: element["keepOpen"] is bool
+                ? element["keepOpen"] as bool
+                : null,
           ),
         );
       }
@@ -771,6 +847,9 @@ class ComicSourceParser {
                 element["showWhen"] == null
                     ? null
                     : List.from(element["showWhen"]),
+                keepOpen: element["keepOpen"] is bool
+                    ? element["keepOpen"] as bool
+                    : null,
               ),
             );
           }
@@ -922,12 +1001,45 @@ class ComicSourceParser {
         var value = split.join("-");
         map[key] = value;
       }
+      final rawCompatible = element['compatibleWith'];
+      final List<String>? compatibleWith = rawCompatible is List
+          ? rawCompatible
+                .whereType<String>()
+                .map((s) => s.trim())
+                .where((s) => s.isNotEmpty)
+                .toList()
+          : null;
+      final rawMaxSelect = element['maxSelect'];
+      final int? maxSelect = rawMaxSelect is num && rawMaxSelect.toInt() > 0
+          ? rawMaxSelect.toInt()
+          : null;
       options.add(
         SearchOptions(
           map,
           label,
           type,
           _optionDefaultValue(type, element),
+          keepOpen: element['keepOpen'] is bool
+              ? element['keepOpen'] as bool
+              : null,
+          maxSelect: maxSelect,
+          role: element['role'] is String && (element['role'] as String).isNotEmpty
+              ? element['role'] as String
+              : null,
+          displayLabel: element['displayLabel'] is String &&
+                  (element['displayLabel'] as String).isNotEmpty
+              ? element['displayLabel'] as String
+              : null,
+          exclusive: element['exclusive'] is bool
+              ? element['exclusive'] as bool
+              : null,
+          compatibleWith: compatibleWith,
+          instantApply: element['instantApply'] is bool
+              ? element['instantApply'] as bool
+              : null,
+          keepDefaultInShortcuts: element['keepDefaultInShortcuts'] is bool
+              ? element['keepDefaultInShortcuts'] as bool
+              : null,
         ),
       );
     }

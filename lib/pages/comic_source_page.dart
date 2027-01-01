@@ -11,7 +11,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_source/source_library.dart';
 import 'package:venera/foundation/comic_source_update_tasks.dart';
 import 'package:venera/foundation/log.dart';
-import 'package:venera/network/bakamh.dart';
+import 'package:venera/network/browser_session.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/network/source_url.dart';
 import 'package:venera/pages/webview.dart';

@@ -635,10 +635,11 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
                       ? null
                       : RegExp(item.value['validator']),
                   onConfirm: (value) {
-                    if (source.key == 'bakamh' && key == 'base_url' &&
+                    if (source.account?.webviewUrlSettingKey == key &&
                         source.isLogged &&
-                        BakaSession.site(value) != BakaSession.site(current)) {
-                      return '请先退出巴卡漫画账号，再切换站点';
+                        BrowserSession.normalizeOrigin(value) !=
+                            BrowserSession.normalizeOrigin(current)) {
+                      return '请先退出当前账号，再切换站点';
                     }
                     source.data['settings'][key] = value;
                     source.saveData();
@@ -725,14 +726,22 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
       yield ListTile(
         title: Text("Log out".tl),
         onTap: () async {
-          final origin = source.data['_bakaOrigin'];
-          if (source.key == 'bakamh' && origin is String &&
-              BakaSession.site(origin) != null) {
+          final origin =
+              source.data['_browserSessionOrigin'] ?? source.data['_bakaOrigin'];
+          final logoutPrefixes = source.account?.webviewLogoutCookiePrefixes;
+          final normalizedOrigin = origin is String
+              ? BrowserSession.normalizeOrigin(origin)
+              : null;
+          if (logoutPrefixes != null && normalizedOrigin != null) {
             try {
-              await BakaSession.logout(BakaSession.site(origin)!);
+              await BrowserSession.logout(
+                normalizedOrigin,
+                cookiePrefixes: logoutPrefixes,
+              );
             } catch (_) {
               if (mounted) context.showMessage(message: '网页会话清理失败，请在网页中退出登录');
             }
+            source.data.remove('_browserSessionOrigin');
             source.data.remove('_bakaOrigin');
           } else {
             source.account?.logout();

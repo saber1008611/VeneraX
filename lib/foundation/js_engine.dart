@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
-import 'package:dio/io.dart';
 import 'package:enough_convert/enough_convert.dart';
 import 'package:flutter/foundation.dart' show protected;
 import 'package:flutter/services.dart';
@@ -24,11 +23,14 @@ import 'package:pointycastle/block/modes/ofb.dart';
 import 'package:uuid/uuid.dart';
 import 'package:venera/components/js_ui.dart';
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/js_pool.dart';
 import 'package:venera/network/app_dio.dart';
 import 'package:venera/network/app_dio_io.dart';
 import 'package:venera/network/bakamh.dart';
+import 'package:venera/network/browser_session.dart';
 import 'package:venera/network/cookie_jar.dart';
+import 'package:venera/network/doh_resolver.dart';
 import 'package:venera/network/proxy.dart';
 import 'package:venera/utils/init.dart';
 
@@ -161,6 +163,33 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
             source?.saveData();
           case 'http':
             return _http(Map.from(message));
+          case 'resolve_dns':
+            final host = message["host"];
+            if (host is! String || host.trim().isEmpty) {
+              return const <String>[];
+            }
+            return DohResolver.resolve(host);
+          case 'set_dns_fallback':
+            final key = message["key"];
+            final overrides = message["overrides"];
+            if (key is String && key.isNotEmpty && overrides is Map) {
+              final parsed = <String, List<String>>{};
+              overrides.forEach((host, value) {
+                if (host is! String || host.trim().isEmpty) return;
+                if (value is String && value.trim().isNotEmpty) {
+                  parsed[host.trim()] = [value.trim()];
+                } else if (value is Iterable) {
+                  final addrs = value
+                      .whereType<String>()
+                      .map((s) => s.trim())
+                      .where((s) => s.isNotEmpty)
+                      .toList();
+                  if (addrs.isNotEmpty) parsed[host.trim()] = addrs;
+                }
+              });
+              SourceDnsRegistry.register(key, parsed);
+            }
+            return null;
           case 'html':
             return handleHtmlCallback(Map.from(message));
           case 'convert':
@@ -238,6 +267,37 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
           return {'status': 200, 'body': html, 'headers': <String, String>{}};
         }
       }
+      final rawWebviewFetch = extra.remove('webviewFetch');
+      if (rawWebviewFetch is Map &&
+          req['http_method'] == 'GET' && req['bytes'] != true) {
+        final rawSelectors = rawWebviewFetch['selectors'];
+        final selectors = rawSelectors is Iterable
+            ? rawSelectors.whereType<String>().toList()
+            : const <String>[];
+        final rawStrip = rawWebviewFetch['stripSelectors'];
+        final stripSelectors = rawStrip is Iterable
+            ? rawStrip.whereType<String>().toList()
+            : const ['script', 'style', 'iframe', 'form', 'input', 'textarea'];
+        final rawTimeoutMs = rawWebviewFetch['timeoutMs'];
+        final timeout = rawTimeoutMs is num && rawTimeoutMs > 0
+            ? Duration(milliseconds: rawTimeoutMs.toInt().clamp(1000, 60000))
+            : const Duration(seconds: 20);
+        final html = await BrowserSession.fetchDocument(
+          Uri.parse(req['url']),
+          selectors: selectors,
+          emptySelector: rawWebviewFetch['emptySelector'] as String?,
+          waitImagesSelector: rawWebviewFetch['waitImagesSelector'] as String?,
+          captureImagesSelector:
+              rawWebviewFetch['captureImagesSelector'] as String?,
+          captureUrlPrefix: rawWebviewFetch['captureUrlPrefix'] as String?,
+          stripSelectors: stripSelectors,
+          timeout: timeout,
+          allowCrossPath: rawWebviewFetch['allowCrossPath'] == true,
+        );
+        if (html != null) {
+          return {'status': 200, 'body': html, 'headers': <String, String>{}};
+        }
+      }
       if (headers["user-agent"] == null && headers["User-Agent"] == null) {
         headers["User-Agent"] = webUA;
       }
@@ -246,7 +306,8 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
       // networks even when the signed headers are accepted. Keep the source
       // portable via the internal marker, and cover already-published MyNows
       // source revisions by sending its two official API hosts through IO.
-      final host = Uri.tryParse(req["url"]?.toString() ?? "")?.host;
+      final uri = Uri.tryParse(req["url"]?.toString() ?? "");
+      final host = uri?.host;
       final useDartIo = headers.remove('http_client') == "dart:io" ||
           (host == "api.pttdak.com" || host == "api.hotedge.org");
       if (useDartIo) {
@@ -257,8 +318,31 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
           ),
         );
         var proxy = await getProxy();
-        dio.httpClientAdapter = IOHttpClientAdapter(
-          createHttpClient: () => createIOHttpClient(proxy: proxy),
+        Map<String, List<String>>? extraDns;
+        final rawDns = extra['dnsFallback'];
+        if (rawDns is Map) {
+          final parsed = buildRhttpDnsOverrides(enabled: true, config: rawDns);
+          if (parsed.isNotEmpty) extraDns = parsed;
+        }
+        final userOverrides = buildRhttpDnsOverrides(
+          enabled: appdata.settings['enableDnsOverrides'] == true,
+          config: appdata.settings['dnsOverrides'],
+        );
+        final lowerHost = host?.toLowerCase();
+        if (proxy == null &&
+            lowerHost != null &&
+            lowerHost.isNotEmpty &&
+            !userOverrides.containsKey(lowerHost) &&
+            (extra['dohFallback'] == true ||
+                SourceDnsRegistry.shouldUseDoh(lowerHost))) {
+          final resolved = await DohResolver.resolve(lowerHost);
+          if (resolved.isNotEmpty) {
+            extraDns = {...?extraDns, lowerHost: resolved};
+          }
+        }
+        dio.httpClientAdapter = sharedIOHttpAdapter(
+          proxy: proxy,
+          extraOverrides: extraDns,
         );
         dio.interceptors.add(
           CookieManagerSql(SingleInstanceCookieJar.instance!),

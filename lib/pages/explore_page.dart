@@ -826,8 +826,12 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
       return;
     }
     final temp = List<String>.from(_filterValues);
-    final rank = filters.indexWhere((g) => g.label == '榜单');
-    final subgroup = filters.indexWhere((g) => g.label == '人气分榜');
+    final rank = _findRoleIndex(filters, 'ranking', (f) => f.label == '榜单');
+    final subgroup = _findRoleIndex(
+      filters,
+      'subgroup',
+      (f) => f.label == '人气分榜',
+    );
     // Day/week/month/total periods can be applied to a filtered list.
     final periodRank =
         rank >= 0 &&
@@ -878,12 +882,14 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
 
                   void change(int i, String v) {
                     setSheetState(() {
-                      final compatible =
-                          comicSourceKey == 'wnacg' ||
-                          (periodRank && filters[i].label != '排序') ||
-                          (comicSourceKey == 'jm' &&
-                              filters[i].label == '分类') ||
-                          i == subgroup;
+                      final compatible = rank >= 0 &&
+                          isFilterCompatibleWithRank(
+                            filters[rank],
+                            filters[i],
+                            isSubgroup: i == subgroup,
+                            periodRank: periodRank,
+                            sourceKey: comicSourceKey,
+                          );
                       if (rank >= 0 && i != rank && !compatible) {
                         temp[rank] = filters[rank].defaultValue;
                         if (subgroup >= 0) {
@@ -945,18 +951,46 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
                             sourceKey: comicSourceKey,
                             change: change,
                             launch: (i, id) {
-                              // WNACG accepts both a time range and a category.
-                              if (comicSourceKey == 'wnacg') {
+                              final rankOpt = filters[i];
+                              if (rankOpt.exclusive == false) {
+                                temp[i] = id;
+                              } else if (rankOpt.compatibleWith != null) {
+                                final group = selectedGroup();
+                                final clear = temp[i] == id;
+                                for (var j = 0; j < filters.length; j++) {
+                                  if (j == i || j == subgroup) continue;
+                                  final keep = isFilterCompatibleWithRank(
+                                    rankOpt,
+                                    filters[j],
+                                    isSubgroup: false,
+                                    periodRank: periodRank,
+                                    sourceKey: comicSourceKey,
+                                  );
+                                  if (!keep) {
+                                    temp[j] = filters[j].defaultValue;
+                                  }
+                                }
+                                if (subgroup >= 0) {
+                                  temp[subgroup] =
+                                      (!clear && id.endsWith('1'))
+                                      ? group
+                                      : filters[subgroup].defaultValue;
+                                }
+                                temp[i] = clear ? rankOpt.defaultValue : id;
+                              } else if (comicSourceKey == 'wnacg') {
+                                // WNACG accepts both a time range and a category.
                                 temp[i] = id;
                               } else if (comicSourceKey == 'jm' || periodRank) {
-                                final sort = filters.indexWhere(
+                                final sort = _findRoleIndex(
+                                  filters,
+                                  'sort',
                                   (g) => g.label == '排序',
                                 );
                                 if (sort >= 0) {
                                   temp[sort] = filters[sort].defaultValue;
                                 }
                                 temp[i] = temp[i] == id
-                                    ? filters[i].defaultValue
+                                    ? rankOpt.defaultValue
                                     : id;
                               } else {
                                 final clear = temp[i] == id;
@@ -1307,6 +1341,39 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
   }
 }
 
+int _findRoleIndex(
+  List<SearchOptions> filters,
+  String role,
+  bool Function(SearchOptions) fallback,
+) {
+  final byRole = filters.indexWhere((f) => f.role == role);
+  if (byRole >= 0) return byRole;
+  return filters.indexWhere(fallback);
+}
+
+@visibleForTesting
+bool isFilterCompatibleWithRank(
+  SearchOptions rankOpt,
+  SearchOptions target, {
+  required bool isSubgroup,
+  required bool periodRank,
+  required String sourceKey,
+}) {
+  final compat = rankOpt.compatibleWith;
+  if (compat != null) {
+    if (isSubgroup) return true;
+    if (compat.contains('!${target.label}')) return false;
+    if (compat.contains('*')) return true;
+    return compat.contains(target.label);
+  }
+  if (rankOpt.exclusive == false) return true;
+  if (rankOpt.exclusive == true) return isSubgroup;
+  return sourceKey == 'wnacg' ||
+      (periodRank && target.label != '排序') ||
+      (sourceKey == 'jm' && target.label == '分类') ||
+      isSubgroup;
+}
+
 /// Ranking choices apply immediately to the current discovery list.
 class ExploreFilters extends StatelessWidget {
   const ExploreFilters({
@@ -1325,12 +1392,20 @@ class ExploreFilters extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final rank = filters.indexWhere((f) => f.label == '榜单');
-    final fav = filters.indexWhere((f) => f.label == '只看收藏');
-    final sort = filters.indexWhere((f) => ['排序', 'Sort By'].contains(f.label));
+    final rank = _findRoleIndex(filters, 'ranking', (f) => f.label == '榜单');
+    final fav = _findRoleIndex(filters, 'favorites', (f) => f.label == '只看收藏');
+    final sort = _findRoleIndex(
+      filters,
+      'sort',
+      (f) => ['排序', 'Sort By'].contains(f.label),
+    );
     final favorites = fav >= 0 && values[fav] == 'true';
     final ranked = rank >= 0 && values[rank].isNotEmpty;
-    final subgroup = filters.indexWhere((f) => f.label == '人气分榜');
+    final subgroup = _findRoleIndex(
+      filters,
+      'subgroup',
+      (f) => f.label == '人气分榜',
+    );
     // Komiic's global hotComics ignores FAVORITE_COUNT. The category
     // query has a distinct, working favorite sort.
     final types = filters.indexWhere((g) => g.type == 'multi-select');
@@ -1358,8 +1433,10 @@ class ExploreFilters extends StatelessWidget {
           if (i == rank)
             FilterChoices(
               key: ValueKey('links-$sourceKey'),
-              label: sourceKey == 'wnacg' ? '排序' : '榜单',
-              choices: sourceKey == 'wnacg'
+              label: filters[i].displayLabel ??
+                  (sourceKey == 'wnacg' ? '排序' : '榜单'),
+              choices: (filters[i].keepDefaultInShortcuts ??
+                      sourceKey == 'wnacg')
                   ? filters[i].options
                   : (Map.of(filters[i].options)..remove('')),
               selected: [values[i]],

@@ -453,11 +453,11 @@ class ReaderImageProvider
   /// A translated page is rendered locally, so a decode failure there says
   /// nothing about the server's encoding of the original.
   @override
-  bool get useReaderAvif => sourceKey == 'bilimanga';
+  bool get useReaderAvif => true;
 
   @override
   String? get fallbackUrl =>
-      translationKey == null && !useReaderAvif ? imageKey : null;
+      translationKey == null && sourceKey != 'bilimanga' ? imageKey : null;
 }
 
 /// Reads one page file from the local library.

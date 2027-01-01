@@ -202,9 +202,10 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
                   (k, v) => MapEntry(k, v.ts(sourceKey)),
                 ),
                 keepOpen:
-                    sourceKey == 'picacomic' ||
-                    sourceKey == 'wnacg' ||
-                    FilterChoices.isRankingLabel(options![g].label),
+                    options![g].keepOpen ??
+                    (sourceKey == 'picacomic' ||
+                        sourceKey == 'wnacg' ||
+                        FilterChoices.isRankingLabel(options![g].label)),
                 selected: [optionsValue[g]],
                 onPick: (key) {
                   if (optionsValue[g] != key) {

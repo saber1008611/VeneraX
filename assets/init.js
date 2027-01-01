@@ -608,6 +608,30 @@ let Network = {
             url: url,
         });
     },
+
+    /**
+     * Resolves a hostname to public IPv4 addresses via direct DoH.
+     * @param {string} host
+     * @returns {Promise<string[]>}
+     */
+    resolveDns(host) {
+        return sendMessage({
+            method: 'resolve_dns',
+            host: host,
+        });
+    },
+
+    /**
+     * Fetches sanitized DOM fragments via headless platform WebView.
+     * @param {string} url
+     * @param {Object} options
+     * @returns {Promise<{status: number, headers: {}, body: string}>}
+     */
+    async webviewFetch(url, options) {
+        return this.sendRequest('GET', url, {}, null, {
+            webviewFetch: options || {},
+        });
+    },
 };
 
 /**
@@ -1214,6 +1238,19 @@ class ComicSource {
     translate(key) {
         let locale = APP.locale;
         return this.translation[locale]?.[key] ?? key;
+    }
+
+    /**
+     * Register runtime DNS fallback mappings for this source.
+     * Lower priority than explicit user DNS overrides and ignored when proxied.
+     * @param {Object<string, string | string[]>} overrides
+     */
+    setDnsFallback(overrides) {
+        return sendMessage({
+            method: 'set_dns_fallback',
+            key: this.key,
+            overrides: overrides,
+        });
     }
 
     init() { }

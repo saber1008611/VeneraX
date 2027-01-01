@@ -13,6 +13,7 @@ import 'package:rhttp/rhttp.dart' as rhttp;
 import 'package:rhttp/src/rust/frb_generated.dart' show RustLib;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/network/doh_resolver.dart';
 import 'package:venera/network/http3_client_pool.dart';
 import 'package:venera/network/image_http3_fallback.dart';
 import 'package:venera/network/proxy.dart';
@@ -71,8 +72,13 @@ HttpClientAdapter createIOAdapter({bool enableProxy = true}) =>
 /// trusts only Flutter's built-in root list, never the system store, so a
 /// MITM proxy's own root — which the rhttp path accepts — otherwise fails
 /// on those paths alone.
-HttpClient createIOHttpClient({String? proxy}) {
+HttpClient createIOHttpClient({
+  String? proxy,
+  Map<String, List<String>>? extraOverrides,
+}) {
   final client = HttpClient();
+  client.maxConnectionsPerHost = 12;
+  client.idleTimeout = const Duration(seconds: 30);
   client.findProxy = (uri) => proxy == null ? 'DIRECT' : 'PROXY $proxy';
   final ignoreBadCertificate = appdata.settings['ignoreBadCertificate'] == true;
   if (ignoreBadCertificate) {
@@ -83,6 +89,7 @@ HttpClient createIOHttpClient({String? proxy}) {
           proxy: proxy,
           enabled: appdata.settings['enableDnsOverrides'] == true,
           config: appdata.settings['dnsOverrides'],
+          extraOverrides: extraOverrides,
         )
       : const <String, List<String>>{};
   if (overrides.isNotEmpty) {
@@ -156,31 +163,114 @@ Future<ConnectionTask<Socket>> _secureDioTask(
 
 final Map<String, IOHttpClientAdapter> _sharedIOImageAdapters = {};
 
-/// One connection-pooling `dart:io` adapter for image requests which explicitly
-/// opt in with `http_client: dart:io`.
+/// One connection-pooling `dart:io` adapter shared by image and JS requests
+/// which explicitly opt in with `http_client: dart:io`.
 ///
-/// The old path built an adapter and an HttpClient for every image, paying a
-/// fresh DNS/TCP/TLS setup per page. Keep the pool key tied to the settings
+/// The old path built an adapter and an HttpClient for every request, paying a
+/// fresh DNS/TCP/TLS setup each time. Keep the pool key tied to the settings
 /// that shape the sockets so switching proxy/DNS never reuses stale routing.
-IOHttpClientAdapter sharedIOImageAdapter({String? proxy}) {
+IOHttpClientAdapter sharedIOImageAdapter({
+  String? proxy,
+  Map<String, List<String>>? extraOverrides,
+}) => sharedIOHttpAdapter(proxy: proxy, extraOverrides: extraOverrides);
+
+IOHttpClientAdapter sharedIOHttpAdapter({
+  String? proxy,
+  Map<String, List<String>>? extraOverrides,
+}) {
   final enabled = appdata.settings['enableDnsOverrides'] == true;
+  final effectiveOverrides = proxy == null
+      ? resolveDnsOverrides(
+          proxy: proxy,
+          enabled: enabled,
+          config: appdata.settings['dnsOverrides'],
+          extraOverrides: extraOverrides,
+        )
+      : const <String, List<String>>{};
   final key = jsonEncode([
     proxy,
-    proxy == null
-        ? resolveDnsOverrides(
-            proxy: proxy,
-            enabled: enabled,
-            config: appdata.settings['dnsOverrides'],
-          )
-        : const <String, List<String>>{},
+    effectiveOverrides,
     appdata.settings['ignoreBadCertificate'] == true,
   ]);
   return _sharedIOImageAdapters.putIfAbsent(
     key,
     () => IOHttpClientAdapter(
-      createHttpClient: () => createIOHttpClient(proxy: proxy),
+      createHttpClient: () => createIOHttpClient(
+        proxy: proxy,
+        extraOverrides: extraOverrides,
+      ),
     ),
   );
+}
+
+/// Source-declared static DNS fallbacks and optional DoH host lists.
+///
+/// Lower priority than explicit user DNS overrides, and never applied when a
+/// proxy is active.
+class SourceDnsRegistry {
+  SourceDnsRegistry._();
+
+  static final Map<String, Map<String, List<String>>> _overrides = {};
+  static final Map<String, Set<String>> _dohHosts = {};
+
+  static void register(String sourceKey, Map<String, List<String>> overrides) {
+    final normalized = <String, List<String>>{};
+    overrides.forEach((host, addrs) {
+      final h = host.trim().toLowerCase();
+      final valid = addrs
+          .map((a) => a.trim())
+          .where((a) => a.isNotEmpty)
+          .toList();
+      if (h.isNotEmpty && valid.isNotEmpty) {
+        normalized[h] = valid;
+      }
+    });
+    if (normalized.isEmpty) {
+      _overrides.remove(sourceKey);
+    } else {
+      _overrides[sourceKey] = normalized;
+    }
+  }
+
+  static void registerDohHosts(String sourceKey, Iterable<String> hosts) {
+    final normalized = hosts
+        .map((h) => h.trim().toLowerCase())
+        .where((h) => h.isNotEmpty)
+        .toSet();
+    if (normalized.isEmpty) {
+      _dohHosts.remove(sourceKey);
+    } else {
+      _dohHosts[sourceKey] = normalized;
+    }
+  }
+
+  static void unregister(String sourceKey) {
+    _overrides.remove(sourceKey);
+    _dohHosts.remove(sourceKey);
+  }
+
+  static void clear() {
+    _overrides.clear();
+    _dohHosts.clear();
+  }
+
+  static Map<String, List<String>> get mergedOverrides {
+    final result = <String, List<String>>{};
+    for (final map in _overrides.values) {
+      for (final entry in map.entries) {
+        result[entry.key] = List<String>.of(entry.value);
+      }
+    }
+    return result;
+  }
+
+  static bool shouldUseDoh(String host) {
+    final normalized = host.trim().toLowerCase();
+    for (final hosts in _dohHosts.values) {
+      if (hosts.contains(normalized)) return true;
+    }
+    return false;
+  }
 }
 
 /// Built-in fallback for official image hosts which are affected by polluted
@@ -193,19 +283,38 @@ const builtInDnsOverrides = <String, List<String>>{
 
 /// Returns the effective static DNS table for a connection.
 ///
-/// Built-in Pica addresses are always available on direct connections, even
-/// when the user has not configured DNS overrides. An enabled user mapping
-/// replaces the built-in entry for the same host.
+/// Priority (lowest -> highest) on direct connections:
+/// 1. [builtInDnsOverrides]
+/// 2. [SourceDnsRegistry.mergedOverrides]
+/// 3. [extraOverrides] (per-request `extra['dnsFallback']` or DoH lookup)
+/// 4. Explicit user overrides in settings
+///
+/// When [proxy] is non-null, only explicit user overrides are returned.
 Map<String, List<String>> resolveDnsOverrides({
   required String? proxy,
   required bool enabled,
   required Object? config,
+  Map<String, List<String>>? extraOverrides,
 }) {
-  final result = <String, List<String>>{
-    if (proxy == null)
-      for (final entry in builtInDnsOverrides.entries)
-        entry.key: List<String>.of(entry.value),
-  };
+  final result = <String, List<String>>{};
+  if (proxy == null) {
+    for (final entry in builtInDnsOverrides.entries) {
+      result[entry.key] = List<String>.of(entry.value);
+    }
+    result.addAll(SourceDnsRegistry.mergedOverrides);
+    if (extraOverrides != null) {
+      extraOverrides.forEach((host, addrs) {
+        final h = host.trim().toLowerCase();
+        final valid = addrs
+            .map((a) => a.trim())
+            .where((a) => a.isNotEmpty)
+            .toList();
+        if (h.isNotEmpty && valid.isNotEmpty) {
+          result[h] = valid;
+        }
+      });
+    }
+  }
   final custom = buildRhttpDnsOverrides(enabled: enabled, config: config);
   result.addAll(custom);
   return result;
@@ -249,17 +358,15 @@ rhttp.ClientSettings buildRhttpClientSettings({
   required bool sni,
   required bool verifyCertificates,
   Duration? timeout,
+  Map<String, List<String>>? extraDnsOverrides,
+  rhttp.HttpVersionPref httpVersionPref = rhttp.HttpVersionPref.all,
 }) {
   return rhttp.ClientSettings(
     proxySettings: proxy == null
         ? const rhttp.ProxySettings.noProxy()
         : rhttp.ProxySettings.proxy(proxy),
     redirectSettings: const rhttp.RedirectSettings.limited(5),
-    // `connectTimeout` only bounds connection establishment; `timeout` bounds
-    // the whole request. Without the latter, a connected-but-stalled socket
-    // (e.g. an iOS LAN socket left half-open after a network-state change) hangs
-    // forever. Callers needing a hard ceiling (WebDAV sync) pass one in; null
-    // keeps the previous unbounded behavior for long streaming image reads.
+    httpVersionPref: httpVersionPref,
     timeoutSettings: rhttp.TimeoutSettings(
       timeout: timeout,
       connectTimeout: const Duration(seconds: 15),
@@ -272,6 +379,7 @@ rhttp.ClientSettings buildRhttpClientSettings({
         proxy: proxy,
         enabled: enableDnsOverrides,
         config: dnsOverrides,
+        extraOverrides: extraDnsOverrides,
       ),
     ),
     tlsSettings: rhttp.TlsSettings(
@@ -291,49 +399,66 @@ class RHttpAdapter implements HttpClientAdapter {
   /// the existing behavior for long streaming image reads.
   final Duration? timeout;
 
-  // rhttp settings use identity equality. Keep one stable key per adapter
-  // (one RemoteRangeReader per archive), never a global account/session key.
-  (String?, bool, bool, String)? _rangeConfig;
-  rhttp.ClientSettings? _rangeSettings;
+  Future<rhttp.ClientSettings> get settings async => (await _resolveClient(
+    httpVersionPref: rhttp.HttpVersionPref.all,
+  )).$1;
 
-  Future<rhttp.ClientSettings> get settings => _settingsFor(false);
+  static Object _poolKey({
+    required String? proxy,
+    required bool sni,
+    required bool verify,
+    required Map<String, List<String>> overrides,
+    required Duration? timeout,
+    required rhttp.HttpVersionPref httpVersionPref,
+  }) => (
+    proxy,
+    sni,
+    verify,
+    jsonEncode(overrides),
+    timeout?.inMilliseconds,
+    httpVersionPref,
+  );
 
-  Future<rhttp.ClientSettings> _settingsFor(bool range) async {
+  Future<(rhttp.ClientSettings, Object, String?)> _resolveClient({
+    required rhttp.HttpVersionPref httpVersionPref,
+    Map<String, List<String>>? extraDnsOverrides,
+  }) async {
     final proxy = enableProxy ? await getProxy() : null;
     final sni = appdata.settings['sni'] != false;
     final verify = appdata.settings['ignoreBadCertificate'] != true;
     final dns = appdata.settings['dnsOverrides'];
     final enabled = appdata.settings['enableDnsOverrides'] == true;
-    if (range) {
-      final key = (
-        proxy,
-        sni,
-        verify,
-        jsonEncode(
-          resolveDnsOverrides(proxy: proxy, enabled: enabled, config: dns),
-        ),
-      );
-      if (key == _rangeConfig) return _rangeSettings!;
-      _rangeConfig = key;
-    }
-    final result = buildRhttpClientSettings(
+    final effectiveOverrides = resolveDnsOverrides(
+      proxy: proxy,
+      enabled: enabled,
+      config: dns,
+      extraOverrides: extraDnsOverrides,
+    );
+    final key = _poolKey(
+      proxy: proxy,
+      sni: sni,
+      verify: verify,
+      overrides: effectiveOverrides,
+      timeout: timeout,
+      httpVersionPref: httpVersionPref,
+    );
+    final clientSettings = buildRhttpClientSettings(
       proxy: proxy,
       enableDnsOverrides: enabled,
       dnsOverrides: dns,
       sni: sni,
       verifyCertificates: verify,
       timeout: timeout,
+      extraDnsOverrides: extraDnsOverrides,
+      httpVersionPref: httpVersionPref,
     );
-    if (range) _rangeSettings = result;
-    return result;
+    return (clientSettings, key, proxy);
   }
 
   @override
   void close({bool force = false}) {
-    final settings = _rangeSettings;
-    if (settings != null) RhttpClientPool.discard(settings);
-    _rangeSettings = null;
-    _rangeConfig = null;
+    // Shared clients in RhttpClientPool are reclaimed on idle timeout so
+    // closing one AppDio instance never disrupts concurrent requests.
   }
 
   @override
@@ -356,18 +481,34 @@ class RHttpAdapter implements HttpClientAdapter {
     final overridesHost = options.headers.keys.any(
       (key) => key.toLowerCase() == 'host',
     );
-    final range =
-        options.extra['reuseArchiveConnection'] == true &&
-        options.method == 'GET' &&
-        requestStream == null &&
-        !overridesHost;
-    var configured = range ? await _settingsFor(true) : await settings;
-    if (overridesHost &&
-        configured.httpVersionPref != rhttp.HttpVersionPref.http1_1) {
-      configured = configured.copyWith(
-        httpVersionPref: rhttp.HttpVersionPref.http1_1,
-      );
+    final httpVersionPref = overridesHost
+        ? rhttp.HttpVersionPref.http1_1
+        : rhttp.HttpVersionPref.all;
+
+    final proxy = enableProxy ? await getProxy() : null;
+    final extraDns = _parseExtraDnsOverrides(options.extra['dnsFallback']);
+    final userOverrides = buildRhttpDnsOverrides(
+      enabled: appdata.settings['enableDnsOverrides'] == true,
+      config: appdata.settings['dnsOverrides'],
+    );
+    final host = options.uri.host.toLowerCase();
+    final wantDoh =
+        proxy == null &&
+        !userOverrides.containsKey(host) &&
+        (options.extra['dohFallback'] == true ||
+            SourceDnsRegistry.shouldUseDoh(host));
+    Map<String, List<String>>? effectiveExtraDns = extraDns;
+    if (wantDoh) {
+      final resolved = await DohResolver.resolve(host);
+      if (resolved.isNotEmpty) {
+        effectiveExtraDns = {...?extraDns, host: resolved};
+      }
     }
+
+    final (configured, poolKey, _) = await _resolveClient(
+      httpVersionPref: httpVersionPref,
+      extraDnsOverrides: effectiveExtraDns,
+    );
 
     // dio only reports the cancellation to its own caller; without forwarding
     // it the Rust side keeps streaming the body to completion. Harmless for a
@@ -381,93 +522,153 @@ class RHttpAdapter implements HttpClientAdapter {
       });
     }
 
-    late rhttp.HttpResponse res;
-    try {
-      // HTTP/3 fallback is on by default.
-      //
-      // It used to be opt-in per source (`allowHttp3Fallback`), which meant only
-      // one of the nine bundled sources ever enabled it — and that one did not
-      // enable it for covers or page images. Meanwhile the fallback is the only
-      // working path on ISPs that silently drop TCP to these hosts: measured
-      // here, www.wnacg.site and zerobyw33.com time out 2/2 over TCP but answer
-      // 4/4 over QUIC, and a browser (which speaks HTTP/3) opens them fine.
-      //
-      // Opting *out* is still possible via `disableHttp3Fallback`, because a
-      // source that knows its host only speaks HTTP/2 should not pay for a QUIC
-      // attempt that cannot succeed.
-      final fallbackDisabled = options.extra['disableHttp3Fallback'] == true;
-      if (fallbackDisabled) {
-        res = await _request(options, requestStream, cancelToken, configured);
-      } else {
-        try {
-          res = await _request(options, requestStream, cancelToken, configured);
-        } catch (originalError) {
-          // A blocked handshake surfaces either as a TLS reset or — when the SYN
-          // is silently dropped — as a plain connect timeout. Both must retry
-          // over QUIC; a real 4xx/5xx or a certificate problem must not.
-          //
-          // HEAD qualifies too: `cache.dart` revalidates a stale cached GET by
-          // re-issuing it as HEAD. Leaving HEAD out meant a host reachable only
-          // over QUIC failed that revalidation, and the revalidation error was
-          // what the caller saw instead of the cached response.
-          final eligible =
-              !cancelled &&
-              const {"GET", "HEAD"}.contains(options.method.toUpperCase()) &&
-              options.uri.scheme == 'https' &&
-              options.data == null &&
-              requestStream == null &&
-              configured.httpVersionPref == rhttp.HttpVersionPref.all &&
-              configured.proxySettings == const rhttp.ProxySettings.noProxy() &&
-              shouldFallbackToHttp3(originalError);
-          if (!eligible) rethrow;
-          final fallbackToken = rhttp.CancelToken();
-          if (cancelled) fallbackToken.cancel();
-          final timeout = imageHttp3HeaderTimeout(options, configured);
-          final http3Settings = configured.copyWith(
-            httpVersionPref: rhttp.HttpVersionPref.http3,
+    final isIdempotent =
+        const {"GET", "HEAD"}.contains(options.method.toUpperCase()) &&
+        requestStream == null;
+    final fallbackDisabled = options.extra['disableHttp3Fallback'] == true;
+    final preferHttp3 =
+        !fallbackDisabled &&
+        !overridesHost &&
+        isIdempotent &&
+        options.uri.scheme == 'https' &&
+        options.data == null &&
+        proxy == null &&
+        options.extra['preferHttp3'] == true;
+
+    rhttp.HttpResponse? res;
+    if (preferHttp3) {
+      final h3Key = _poolKey(
+        proxy: proxy,
+        sni: configured.tlsSettings?.sni ?? true,
+        verify: configured.tlsSettings?.verifyCertificates ?? true,
+        overrides: resolveDnsOverrides(
+          proxy: proxy,
+          enabled: appdata.settings['enableDnsOverrides'] == true,
+          config: appdata.settings['dnsOverrides'],
+          extraOverrides: effectiveExtraDns,
+        ),
+        timeout: timeout,
+        httpVersionPref: rhttp.HttpVersionPref.http3,
+      );
+      final h3Settings = configured.copyWith(
+        httpVersionPref: rhttp.HttpVersionPref.http3,
+      );
+      final h3Token = rhttp.CancelToken();
+      if (cancelled) h3Token.cancel();
+      final h3Timeout = imageHttp3HeaderTimeout(options, configured);
+      try {
+        final client = await RhttpClientPool.acquire(h3Settings, key: h3Key);
+        res = await _requestWith(client, options, null, h3Token).timeout(
+          h3Timeout,
+          onTimeout: () {
+            h3Token.cancel();
+            throw DioException.connectionTimeout(
+              requestOptions: options,
+              timeout: h3Timeout,
+            );
+          },
+        );
+        RhttpClientPool.touch(h3Key);
+      } catch (_) {
+        RhttpClientPool.discard(h3Key);
+        if (cancelled) rethrow;
+        // Fall through to normal TCP/H2 pooled request below.
+      }
+    }
+
+    if (res == null) {
+      try {
+        if (fallbackDisabled) {
+          res = await _requestPooled(
+            options,
+            requestStream,
+            cancelToken,
+            configured,
+            poolKey,
+            retryOnDeadConnection: isIdempotent && !cancelled,
           );
-          // A UDP path to the same host is often lossy: a dropped packet breaks
-          // the QUIC stream, which rhttp reports as a body decoding error. A
-          // request built by `Rhttp.request` also has no client to reuse, so it
-          // pays for a fresh QUIC handshake every time — and the handshake is
-          // what fails most often. Going through Http3ClientPool keeps one
-          // connection alive, so retries only cover genuinely dead connections.
-          Object? fallbackError;
-          for (var attempt = 0; attempt < imageHttp3Attempts; attempt++) {
-            if (cancelled) break;
-            final token = attempt == 0 ? fallbackToken : rhttp.CancelToken();
-            try {
-              final client = await Http3ClientPool.acquire(http3Settings);
-              res = await _requestWith(client, options, null, token).timeout(
-                timeout,
-                onTimeout: () {
-                  token.cancel();
-                  throw DioException.connectionTimeout(
-                    requestOptions: options,
-                    timeout: timeout,
-                  );
-                },
-              );
-              Http3ClientPool.touch(http3Settings);
-              fallbackError = null;
-              break;
-            } catch (error) {
-              fallbackError = error;
-              Http3ClientPool.discard(http3Settings);
+        } else {
+          try {
+            res = await _requestPooled(
+              options,
+              requestStream,
+              cancelToken,
+              configured,
+              poolKey,
+              retryOnDeadConnection: isIdempotent && !cancelled,
+            );
+          } catch (originalError) {
+            final eligible =
+                !cancelled &&
+                isIdempotent &&
+                options.uri.scheme == 'https' &&
+                options.data == null &&
+                configured.httpVersionPref == rhttp.HttpVersionPref.all &&
+                configured.proxySettings ==
+                    const rhttp.ProxySettings.noProxy() &&
+                shouldFallbackToHttp3(originalError);
+            if (!eligible) rethrow;
+            final fallbackToken = rhttp.CancelToken();
+            if (cancelled) fallbackToken.cancel();
+            final h3Timeout = imageHttp3HeaderTimeout(options, configured);
+            final http3Settings = configured.copyWith(
+              httpVersionPref: rhttp.HttpVersionPref.http3,
+            );
+            final h3Key = _poolKey(
+              proxy: proxy,
+              sni: configured.tlsSettings?.sni ?? true,
+              verify: configured.tlsSettings?.verifyCertificates ?? true,
+              overrides: resolveDnsOverrides(
+                proxy: proxy,
+                enabled: appdata.settings['enableDnsOverrides'] == true,
+                config: appdata.settings['dnsOverrides'],
+                extraOverrides: effectiveExtraDns,
+              ),
+              timeout: timeout,
+              httpVersionPref: rhttp.HttpVersionPref.http3,
+            );
+            Object? fallbackError;
+            for (var attempt = 0; attempt < imageHttp3Attempts; attempt++) {
               if (cancelled) break;
-              await Future.delayed(Duration(milliseconds: 150 * (attempt + 1)));
+              final token = attempt == 0 ? fallbackToken : rhttp.CancelToken();
+              try {
+                final client = await Http3ClientPool.acquire(
+                  http3Settings,
+                  key: h3Key,
+                );
+                res = await _requestWith(client, options, null, token).timeout(
+                  h3Timeout,
+                  onTimeout: () {
+                    token.cancel();
+                    throw DioException.connectionTimeout(
+                      requestOptions: options,
+                      timeout: h3Timeout,
+                    );
+                  },
+                );
+                Http3ClientPool.touch(h3Key);
+                fallbackError = null;
+                break;
+              } catch (error) {
+                fallbackError = error;
+                Http3ClientPool.discard(h3Key);
+                if (cancelled) break;
+                await Future.delayed(
+                  Duration(milliseconds: 150 * (attempt + 1)),
+                );
+              }
+            }
+            if (fallbackError != null) {
+              throw ImageHttp3FallbackFailure(
+                originalError: originalError,
+                fallbackError: fallbackError,
+              );
             }
           }
-          if (fallbackError != null) {
-            throw ImageHttp3FallbackFailure(
-              originalError: originalError,
-              fallbackError: fallbackError,
-            );
-          }
         }
+      } catch (_) {
+        rethrow;
       }
-    } catch (_) {
-      rethrow;
     }
     if (res is! rhttp.HttpStreamResponse) {
       throw Exception('Invalid response type: ${res.runtimeType}');
@@ -488,25 +689,43 @@ class RHttpAdapter implements HttpClientAdapter {
     );
   }
 
-  Future<rhttp.HttpResponse> _request(
+  static Map<String, List<String>>? _parseExtraDnsOverrides(Object? raw) {
+    if (raw is! Map) return null;
+    final parsed = buildRhttpDnsOverrides(enabled: true, config: raw);
+    return parsed.isEmpty ? null : parsed;
+  }
+
+  Future<rhttp.HttpResponse> _requestPooled(
     RequestOptions options,
     Stream<Uint8List>? requestStream,
     rhttp.CancelToken? cancelToken,
     rhttp.ClientSettings settings,
-  ) async {
-    if (identical(settings, _rangeSettings)) {
-      final client = await RhttpClientPool.acquire(settings);
-      return _requestWith(client, options, requestStream, cancelToken);
+    Object poolKey, {
+    required bool retryOnDeadConnection,
+  }) async {
+    try {
+      final client = await RhttpClientPool.acquire(settings, key: poolKey);
+      final response = await _requestWith(
+        client,
+        options,
+        requestStream,
+        cancelToken,
+      );
+      RhttpClientPool.touch(poolKey);
+      return response;
+    } on rhttp.RhttpConnectionException {
+      RhttpClientPool.discard(poolKey);
+      if (!retryOnDeadConnection) rethrow;
+      final freshClient = await RhttpClientPool.acquire(settings, key: poolKey);
+      final response = await _requestWith(
+        freshClient,
+        options,
+        requestStream,
+        cancelToken,
+      );
+      RhttpClientPool.touch(poolKey);
+      return response;
     }
-    return rhttp.Rhttp.request(
-      method: rhttp.HttpMethod(options.method),
-      url: options.uri.toString(),
-      settings: settings,
-      expectBody: rhttp.HttpExpectBody.stream,
-      cancelToken: cancelToken,
-      body: requestStream == null ? null : rhttp.HttpBody.stream(requestStream),
-      headers: _headers(options),
-    );
   }
 
   /// Same as [_request] but reuses an existing [rhttp.RhttpClient], which is

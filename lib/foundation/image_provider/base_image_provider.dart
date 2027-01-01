@@ -189,12 +189,19 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         }
       }
       try {
-        if (useReaderAvif && data != null) {
-          final codec = await decodeReaderAvif(
-            data,
-            enableResize ? decodeTargetSize : null,
-          );
-          if (codec != null) return _GuardedCodec(codec, _onFrameDecodeFailed);
+        if (useReaderAvif && data != null && isReaderAvif(data)) {
+          try {
+            final codec = await decodeReaderAvif(
+              data,
+              enableResize ? decodeTargetSize : null,
+            );
+            if (codec != null) return _GuardedCodec(codec, _onFrameDecodeFailed);
+          } catch (e) {
+            Log.warning(
+              'Image Loading',
+              'Local AVIF decode failed, falling back: $e',
+            );
+          }
         }
         final buffer = cached ?? await ImmutableBuffer.fromUint8List(data!);
         final codec = await decode(

@@ -635,20 +635,24 @@ class _SearchOptionWidgetState extends State<SearchOptionWidget> {
         choices: option.options.map((k, v) => MapEntry(k, v.ts(sourceKey))),
         selected: selected,
         keepOpen:
-            sourceKey == 'picacomic' ||
-            sourceKey == 'wnacg' ||
-            FilterChoices.isRankingLabel(option.label),
+            option.keepOpen ??
+            (sourceKey == 'picacomic' ||
+                sourceKey == 'wnacg' ||
+                FilterChoices.isRankingLabel(option.label)),
         multiple: multi,
         onPick: (key) {
           if (!multi) return widget.onChanged(key);
           final next = [...selected];
           if (!next.remove(key)) {
-            if (sourceKey == 'bilimanga' &&
-                option.label == '主题' &&
-                next.length >= 4) {
-              ScaffoldMessenger.maybeOf(
-                context,
-              )?.showSnackBar(const SnackBar(content: Text('主题最多选择 4 个')));
+            final maxSelect =
+                option.maxSelect ??
+                (sourceKey == 'bilimanga' && option.label == '主题' ? 4 : null);
+            if (maxSelect != null && next.length >= maxSelect) {
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                SnackBar(
+                  content: Text('${option.label.ts(sourceKey)}最多选择 $maxSelect 个'),
+                ),
+              );
               return;
             }
             next.add(key);

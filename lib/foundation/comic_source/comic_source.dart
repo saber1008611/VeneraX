@@ -24,6 +24,7 @@ import 'package:venera/utils/init.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
+import 'package:venera/network/app_dio_io.dart' show SourceDnsRegistry;
 import '../js_engine.dart';
 import '../log.dart';
 
@@ -289,6 +290,7 @@ class ComicSourceManager with ChangeNotifier, Init {
     _recoverableParseWarnings.clear();
     _collectionSourceKeys.clear();
     _runtimeSourceKeys.clear();
+    SourceDnsRegistry.clear();
     JsEngine().runCode("ComicSource.sources = {};");
     await doInit();
     notifyListeners();
@@ -399,6 +401,7 @@ class ComicSourceManager with ChangeNotifier, Init {
 
   void remove(String key) {
     _sources.removeWhere((element) => element.key == key);
+    SourceDnsRegistry.unregister(key);
     // Drop cached update state so a reinstalled source with the same key does
     // not inherit a stale version badge, download URL, or switch hint.
     _availableUpdates.remove(key);
@@ -738,6 +741,18 @@ class AccountConfig {
 
   final Future<bool> Function(List<String>)? validateCookies;
 
+  final List<String>? webviewLoginCookiePrefixes;
+
+  final List<String>? webviewLogoutCookiePrefixes;
+
+  final List<String>? webviewSyncCookieNames;
+
+  final String? webviewUrlSettingKey;
+
+  final bool webviewSyncUserAgent;
+
+  final bool webviewHidePasswordForm;
+
   const AccountConfig(
     this.login,
     this.loginWebsite,
@@ -746,8 +761,14 @@ class AccountConfig {
     this.checkLoginStatus,
     this.onLoginWithWebviewSuccess,
     this.cookieFields,
-    this.validateCookies,
-  ) : infoItems = const [];
+    this.validateCookies, {
+    this.webviewLoginCookiePrefixes,
+    this.webviewLogoutCookiePrefixes,
+    this.webviewSyncCookieNames,
+    this.webviewUrlSettingKey,
+    this.webviewSyncUserAgent = false,
+    this.webviewHidePasswordForm = false,
+  }) : infoItems = const [];
 }
 
 class AccountInfoItem {
@@ -878,7 +899,42 @@ class SearchOptions {
 
   final String? defaultVal;
 
-  const SearchOptions(this.options, this.label, this.type, this.defaultVal);
+  final bool? keepOpen;
+
+  final int? maxSelect;
+
+  /// Optional semantic role: 'ranking' | 'sort' | 'filter' | 'subgroup' | 'favorites'.
+  final String? role;
+
+  /// Optional heading override shown in the explore filter sheet.
+  final String? displayLabel;
+
+  /// When false, selecting a ranking option does not reset other filters.
+  final bool? exclusive;
+
+  /// Filter group labels compatible with a ranking option. Supports '*' and '!label'.
+  final List<String>? compatibleWith;
+
+  /// Optional hint for applying a choice immediately.
+  final bool? instantApply;
+
+  /// Whether shortcut pills for ranking keep the empty default option.
+  final bool? keepDefaultInShortcuts;
+
+  const SearchOptions(
+    this.options,
+    this.label,
+    this.type,
+    this.defaultVal, {
+    this.keepOpen,
+    this.maxSelect,
+    this.role,
+    this.displayLabel,
+    this.exclusive,
+    this.compatibleWith,
+    this.instantApply,
+    this.keepDefaultInShortcuts,
+  });
 
   String get defaultValue => defaultVal ?? options.keys.firstOrNull ?? "";
 
@@ -952,12 +1008,15 @@ class CategoryComicsOptions {
 
   final List<String>? showWhen;
 
+  final bool? keepOpen;
+
   const CategoryComicsOptions(
     this.label,
     this.options,
     this.notShowWhen,
-    this.showWhen,
-  );
+    this.showWhen, {
+    this.keepOpen,
+  });
 }
 
 class LinkHandler {
