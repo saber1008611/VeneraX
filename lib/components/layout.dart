@@ -16,24 +16,13 @@ class SliverGridViewWithFixedItemHeight extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SliverLayoutBuilder(
-      builder: (context, constraints) => SliverGrid(
-        delegate: delegate,
-        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: maxCrossAxisExtent,
-          childAspectRatio: calcChildAspectRatio(constraints.crossAxisExtent),
-        ),
+    return SliverGrid(
+      delegate: delegate,
+      gridDelegate: SliverGridDelegateWithFixedHeight(
+        maxCrossAxisExtent: maxCrossAxisExtent,
+        itemHeight: itemHeight,
       ),
     );
-  }
-
-  double calcChildAspectRatio(double width) {
-    var crossItems = width ~/ maxCrossAxisExtent;
-    if (width % maxCrossAxisExtent != 0) {
-      crossItems += 1;
-    }
-    final itemWidth = width / crossItems;
-    return itemWidth / itemHeight;
   }
 }
 

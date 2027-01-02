@@ -1,17 +1,23 @@
 part of 'comic_page.dart';
 
 class _ComicChapters extends StatelessWidget {
-  const _ComicChapters({this.history, required this.groupedMode});
+  const _ComicChapters({
+    this.history,
+    required this.groupedMode,
+    required this.availableWidth,
+  });
 
   final History? history;
 
   final bool groupedMode;
 
+  final double availableWidth;
+
   @override
   Widget build(BuildContext context) {
     return groupedMode
-        ? _GroupedComicChapters(history)
-        : _NormalComicChapters(history);
+        ? _GroupedComicChapters(history, availableWidth)
+        : _NormalComicChapters(history, availableWidth);
   }
 }
 
@@ -245,9 +251,11 @@ mixin _ChapterSelectionMixin<T extends StatefulWidget> on State<T> {
 }
 
 class _NormalComicChapters extends StatefulWidget {
-  const _NormalComicChapters(this.history);
+  const _NormalComicChapters(this.history, this.availableWidth);
 
   final History? history;
+
+  final double availableWidth;
 
   @override
   State<_NormalComicChapters> createState() => _NormalComicChaptersState();
@@ -350,23 +358,21 @@ class _NormalComicChaptersState extends State<_NormalComicChapters>
     // update() on the page state — recompute here so the change lands without
     // waiting for a details refresh.
     _computeVisible();
-    return SliverLayoutBuilder(
-      builder: (context, constrains) {
-        int length = visible.length;
-        bool canShowAll = showAll || selectMode;
-        if (!canShowAll) {
-          var width = constrains.crossAxisExtent - 16;
-          var crossItems = width ~/ 200;
-          if (width % 200 != 0) {
-            crossItems += 1;
-          }
-          length = math.min(length, crossItems * 8);
-          if (length == visible.length) {
-            canShowAll = true;
-          }
-        }
+    int length = visible.length;
+    bool canShowAll = showAll || selectMode;
+    if (!canShowAll) {
+      var width = widget.availableWidth - 16;
+      var crossItems = width ~/ 200;
+      if (width % 200 != 0) {
+        crossItems += 1;
+      }
+      length = math.min(length, crossItems * 8);
+      if (length == visible.length) {
+        canShowAll = true;
+      }
+    }
 
-        return SliverMainAxisGroup(
+    return SliverMainAxisGroup(
           slivers: [
             SliverToBoxAdapter(
               child: selectMode
@@ -465,15 +471,15 @@ class _NormalComicChaptersState extends State<_NormalComicChapters>
             const SliverPadding(padding: EdgeInsets.only(bottom: 12)),
           ],
         );
-      },
-    );
   }
 }
 
 class _GroupedComicChapters extends StatefulWidget {
-  const _GroupedComicChapters(this.history);
+  const _GroupedComicChapters(this.history, this.availableWidth);
 
   final History? history;
+
+  final double availableWidth;
 
   @override
   State<_GroupedComicChapters> createState() => _GroupedComicChaptersState();
@@ -772,24 +778,22 @@ class _GroupedComicChaptersState extends State<_GroupedComicChapters>
     // update() on the page state — recompute here so the change lands without
     // waiting for a details refresh.
     _computeVisible();
-    return SliverLayoutBuilder(
-      builder: (context, constrains) {
-        var group = chapters.getGroupByIndex(index);
-        int length = visible.length;
-        bool canShowAll = showAll || selectMode;
-        if (!canShowAll) {
-          var width = constrains.crossAxisExtent - 16;
-          var crossItems = width ~/ 200;
-          if (width % 200 != 0) {
-            crossItems += 1;
-          }
-          length = math.min(length, crossItems * 8);
-          if (length == visible.length) {
-            canShowAll = true;
-          }
-        }
+    var group = chapters.getGroupByIndex(index);
+    int length = visible.length;
+    bool canShowAll = showAll || selectMode;
+    if (!canShowAll) {
+      var width = widget.availableWidth - 16;
+      var crossItems = width ~/ 200;
+      if (width % 200 != 0) {
+        crossItems += 1;
+      }
+      length = math.min(length, crossItems * 8);
+      if (length == visible.length) {
+        canShowAll = true;
+      }
+    }
 
-        return SliverMainAxisGroup(
+    return SliverMainAxisGroup(
           slivers: [
             SliverToBoxAdapter(
               child: selectMode
@@ -915,8 +919,6 @@ class _GroupedComicChaptersState extends State<_GroupedComicChapters>
             const SliverPadding(padding: EdgeInsets.only(bottom: 12)),
           ],
         );
-      },
-    );
   }
 }
 

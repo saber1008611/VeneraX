@@ -1,7 +1,9 @@
 part of 'comic_page.dart';
 
 class _ComicThumbnails extends StatefulWidget {
-  const _ComicThumbnails();
+  const _ComicThumbnails({required this.availableWidth});
+
+  final double availableWidth;
 
   @override
   State<_ComicThumbnails> createState() => _ComicThumbnailsState();
@@ -57,10 +59,8 @@ class _ComicThumbnailsState extends State<_ComicThumbnails> {
 
   @override
   Widget build(BuildContext context) {
-    return SliverLayoutBuilder(
-      builder: (context, constraints) {
-        final compact = constraints.crossAxisExtent < 600;
-        return MultiSliver(
+    final compact = widget.availableWidth < 600;
+    return MultiSliver(
           children: [
             SliverToBoxAdapter(
               child: _ComicSectionHeader(
@@ -160,7 +160,5 @@ class _ComicThumbnailsState extends State<_ComicThumbnails> {
             const SliverPadding(padding: EdgeInsets.only(bottom: 12)),
           ],
         );
-      },
-    );
   }
 }

@@ -238,6 +238,14 @@ class _ContinuousModeState extends State<_ContinuousMode>
       final speed = reader.effectiveSetting('readerTouchSpeed');
       return speed is num ? speed.toDouble() : 1.5;
     },
+    wheelSpeed: () {
+      final speed = appdata.settings.getReaderSetting(
+        reader.cid,
+        reader.type.sourceKey,
+        'readerScrollSpeed',
+      );
+      return speed is num && speed.isFinite ? speed.toDouble() : 1.0;
+    },
     enabled: () => _snapScrollToPixel,
     redistribute: () => _redistributeDeltas,
   );
@@ -1887,47 +1895,12 @@ class _ContinuousModeState extends State<_ContinuousMode>
     Log.info('ReaderPrefetch', 'next chapter=$chapter head pages=$pages');
   }
 
-  double? _futurePosition;
-
   void smoothTo(double offset) {
     if (HardwareKeyboard.instance.isShiftPressed) {
       return;
     }
-    var currentLocation = scrollController.position.pixels;
-    var old = _futurePosition;
-    _futurePosition ??= currentLocation;
-    double k = (_futurePosition! - currentLocation).abs() / 1600 + 1;
-    final customSpeed = appdata.settings.getReaderSetting(
-      context.reader.cid,
-      context.reader.type.sourceKey,
-      "readerScrollSpeed",
-    );
-    if (customSpeed is num && customSpeed.isFinite) {
-      k *= customSpeed.clamp(0.5, 3.0);
-    }
-    _futurePosition = _futurePosition! + offset * k;
-    var beforeOffset = (_futurePosition! - currentLocation).abs();
-    _futurePosition = _futurePosition!.clamp(
-      scrollController.position.minScrollExtent,
-      scrollController.position.maxScrollExtent,
-    );
-    var afterOffset = (_futurePosition! - currentLocation).abs();
-    if (_futurePosition == old) return;
-    var target = _futurePosition!;
-    var duration = const Duration(milliseconds: 160);
-    if (afterOffset < beforeOffset) {
-      duration = duration * (afterOffset / beforeOffset);
-      if (duration < Duration(milliseconds: 10)) {
-        duration = Duration(milliseconds: 10);
-      }
-    }
-    scrollController
-        .animateTo(_futurePosition!, duration: duration, curve: Curves.linear)
-        .then((_) {
-          if (mounted && target == _futurePosition) {
-            _futurePosition = null;
-          }
-        });
+    if (!scrollController.hasClients) return;
+    _scrollController.applyWheelScroll(offset);
   }
 
   void onPointerSignal(PointerSignalEvent event) {
@@ -2072,7 +2045,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
       return;
     }
     if (position is! ScrollPositionWithSingleContext) return;
-    _futurePosition = null;
     final activity = AutoScrollActivity(
       position,
       vsync: position.context.vsync,
@@ -3574,7 +3546,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
         // Don't leave the chapter from under a finger; releasing re-decides.
         _autoScrollEndTimer?.cancel();
         _autoScrollEndTimer = null;
-        _futurePosition = null;
 
       },
       onPointerUp: (event) {
@@ -4164,7 +4135,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
       _turnInteractionGeneration++;
       _boundaryTurnChapter = null;
     }
-    _futurePosition = null;
     unawaited(_pageTurnCoordinator.request(stop));
   }
 
@@ -4192,7 +4162,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
         ) ==
         true;
     final animate = reader.enablePageAnimation(reader.cid, reader.type);
-    _futurePosition = null;
     return _goToEntry(
       entry.chapter,
       entry.page,
@@ -4255,7 +4224,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
     reader.page = targetPage;
     context.readerScaffold.update();
     final animate = reader.enablePageAnimation(reader.cid, reader.type);
-    _futurePosition = null;
     _goToEntry(chapter, targetPage, animate: animate);
     return true;
   }
@@ -4373,7 +4341,6 @@ class _ContinuousModeState extends State<_ContinuousMode>
 
   @override
   void toPage(int page) {
-    _futurePosition = null;
     _goToEntry(reader.chapter, page, animate: false);
   }
 
@@ -4618,6 +4585,11 @@ double _listTouchSpeed() {
   return value is num && value.isFinite ? value.toDouble().clamp(.5, 3) : 1.5;
 }
 
+double _listWheelSpeed() {
+  final value = appdata.settings.getDeviceReaderSetting('readerScrollSpeed');
+  return value is num && value.isFinite ? value.toDouble().clamp(0.5, 3.0) : 1.0;
+}
+
 /// Vertical platform lists with their own controller (including dialogs).
 /// ReaderScrollController owns both phases itself and bypasses this scaling.
 class AppTouchPhysics extends ScrollPhysics {
@@ -4710,6 +4682,7 @@ class ReaderScrollController extends ScrollController {
     required this.devicePixelRatio,
     required this.refreshRate,
     this.touchSpeed,
+    this.wheelSpeed,
     this.handlesWheel = false,
     this.brakeOnHold = false,
     required this.enabled,
@@ -4719,10 +4692,21 @@ class ReaderScrollController extends ScrollController {
   final double Function() devicePixelRatio;
   final double Function() refreshRate;
   final double Function()? touchSpeed;
+  final double Function()? wheelSpeed;
   final bool handlesWheel;
   final bool brakeOnHold;
   final bool Function() enabled;
   final bool Function() redistribute;
+
+  /// Routes a mouse wheel or trackpad scroll delta through the high-refresh
+  /// smoothing engine.
+  void applyWheelScroll(double delta) {
+    if (!hasClients) return;
+    final pos = position;
+    if (pos is _PixelSnappedScrollPosition) {
+      pos.applyWheelDelta(delta);
+    }
+  }
 
   @override
   ScrollPosition createScrollPosition(
@@ -4742,6 +4726,7 @@ class ReaderScrollController extends ScrollController {
       devicePixelRatio: devicePixelRatio,
       refreshRate: refreshRate,
       touchSpeed: touchSpeed,
+      wheelSpeed: wheelSpeed,
       handlesWheel: handlesWheel,
       brakeOnHold: brakeOnHold,
       enabled: enabled,
@@ -4769,6 +4754,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     required this._devicePixelRatio,
     required this._refreshRate,
     required this._touchSpeed,
+    required this._wheelSpeed,
     required this.handlesWheel,
     required this.brakeOnHold,
     required this._enabled,
@@ -4783,15 +4769,44 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   final double Function() _devicePixelRatio;
   final double Function() _refreshRate;
   final double Function()? _touchSpeed;
+  final double Function()? _wheelSpeed;
   final bool handlesWheel;
   final bool brakeOnHold;
   bool _brakeHeldTouch = false;
 
-  // Scrollable resolves the signal after the reader Listener. Its default
-  // pointerScroll cancels the just-started speed-scaled animation.
+  // Scrollable resolves the signal after the reader Listener. When the host
+  // handles the wheel directly (reader continuous mode), skip default handling
+  // here; otherwise route wheel deltas into the unified physics engine.
   @override
   void pointerScroll(double delta) {
-    if (!handlesWheel) super.pointerScroll(delta);
+    if (handlesWheel) return;
+    applyWheelDelta(delta);
+  }
+
+  void applyWheelDelta(double delta) {
+    if (delta == 0 || !hasPixels) return;
+    if (HardwareKeyboard.instance.isShiftPressed) return;
+    final rawSpeed = _wheelSpeed?.call() ?? _listWheelSpeed();
+    final mult = rawSpeed.isFinite ? rawSpeed.clamp(0.5, 3.0) : 1.0;
+    final scaled = delta * mult;
+    if ((pixels <= minScrollExtent && scaled < 0) ||
+        (pixels >= maxScrollExtent && scaled > 0)) {
+      _stopOwnFling();
+      goIdle();
+      return;
+    }
+    // Keep tiny high-precision touchpad movements 1:1 with zero latency.
+    if (scaled.abs() < 8.0 && _flingTicker == null) {
+      super.pointerScroll(scaled);
+      return;
+    }
+    if (_flingTicker != null && _isWheelFling && _wheelRemaining * scaled > 0) {
+      _wheelRemaining += scaled;
+      return;
+    }
+    _cancelStep();
+    _motion.reset();
+    _startWheelScroll(scaled);
   }
   double _dragScale = 1;
   final bool Function() _enabled;
@@ -4869,6 +4884,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       _cancelStep();
       _motion.reset();
     }
+    if (newActivity is! _OwnFlingScrollActivity) {
+      _stopOwnFling();
+    }
     if (newActivity == null) return;
     if (newActivity is DragScrollActivity) {
       _beginInteraction();
@@ -4904,7 +4922,11 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     // into a 0 / 1 px stutter. Fast motion is the opposite case, and it is the
     // one that was making the picture breathe.
     final step = (newPixels - (hasPixels ? pixels : newPixels)).abs() * dpr;
+    if (newPixels <= minScrollExtent || newPixels >= maxScrollExtent) {
+      return super.setPixels(newPixels);
+    }
     if (_flingTicker != null || activity is DragScrollActivity) {
+      if (_isWheelFling) return super.setPixels(newPixels);
       // A steady 2.5 px drag otherwise alternates between 2 and 3 px,
       // then abruptly becomes smooth on release. Use the same gradual
       // alignment for both phases and keep the resting position on-grid.
@@ -4999,6 +5021,19 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       super.applyUserOffset(delta);
       return;
     }
+    // Never queue travel into a clamped edge. Otherwise the finger must
+    // undo all of the overscroll before the list can move back.
+    if ((pixels == minScrollExtent && delta > 0) ||
+        (pixels == maxScrollExtent && delta < 0)) {
+      _cancelStep();
+      _motion.reset();
+      _roundingError = 0;
+      _lastStep = null;
+      _recentSteps.clear();
+      _recentDts.clear();
+      super.applyUserOffset(delta);
+      return;
+    }
     _motion.add(delta);
     _pump();
   }
@@ -5045,7 +5080,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
       // Keep the subpixel remainder from rounding an incremental position.
       final requested = step + _roundingError;
       super.applyUserOffset(requested);
-      _roundingError = outOfRange ? 0 : requested - (before - pixels);
+      _roundingError = atEdge || outOfRange ? 0 : requested - (before - pixels);
     }
     _lastAppliedStep = pixels - before;
     if (_brakeHeldTouch && input == 0 && !_motion.pending) {
@@ -5120,6 +5155,7 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   //    clamped at `maxScrollExtent` cannot later jump to wherever an
   //    independent time curve had got to.
   Ticker? _flingTicker;
+  _OwnFlingScrollActivity? _flingActivity;
   double _flingSpeed = 0;
   int? _flingLastMicros;
   double _releaseLead = 0;
@@ -5128,6 +5164,17 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   double _tailDeceleration = 0;
   double _tailEnd = 0;
   double _flingPeriod = 0;
+  bool _isWheelFling = false;
+  double _wheelRemaining = 0;
+  double _wheelObservedDt = 0;
+
+  double _wheelOmega() {
+    final observedHz = _wheelObservedDt > 0 ? 1.0 / _wheelObservedDt : _hz;
+    final effectiveHz = observedHz.clamp(30.0, 240.0);
+    if (effectiveHz <= 75.0) return 34.0;
+    if (effectiveHz >= 120.0) return 26.0;
+    return 34.0 - ((effectiveHz - 75.0) / 45.0) * 8.0;
+  }
 
   /// Last fling frame displacements, oldest first, for anomaly detection.
   /// Fixed-size so the per-frame path allocates nothing. Only printed when a
@@ -5247,12 +5294,43 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     return super.drag(details, dragCancelCallback);
   }
 
+  void _startWheelScroll(double distance) {
+    _stopOwnFling();
+    if (!hasPixels) {
+      goIdle();
+      return;
+    }
+    final rate = _refreshRate();
+    _hz = rate.isFinite && rate >= 30 ? rate : 60;
+    _isWheelFling = true;
+    _wheelRemaining = distance;
+    _wheelObservedDt = 0;
+    _flingNominalDt = 1 / _hz;
+    _flingDebt = 0;
+    _tailDeceleration = 0;
+    _flingPeriod = _flingNominalDt;
+    _roundingError = 0;
+    _releaseLead = 0;
+    _flingSpeed = 0;
+    _flingLastMicros = null;
+    _flingFrameCount = 0;
+    final activity = _OwnFlingScrollActivity(this, ignorePointer: false);
+    _flingActivity = activity;
+    beginActivity(activity);
+    _flingTicker = context.vsync.createTicker(_onOwnFlingTick)..start();
+  }
+
   void _startOwnFling(double velocity) {
     _stopOwnFling();
     if (!hasPixels) {
       goIdle();
       return;
     }
+    final rate = _refreshRate();
+    _hz = rate.isFinite && rate >= 30 ? rate : 60;
+    _isWheelFling = false;
+    _wheelRemaining = 0;
+    _wheelObservedDt = 0;
     _flingNominalDt = 1 / _hz;
     _flingDebt = 0;
     _tailDeceleration = 0;
@@ -5282,7 +5360,9 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     _flingSpeed = velocity;
     _flingLastMicros = null;
     _flingFrameCount = 0;
-    beginActivity(_OwnFlingScrollActivity(this));
+    final activity = _OwnFlingScrollActivity(this, ignorePointer: true);
+    _flingActivity = activity;
+    beginActivity(activity);
     _flingTicker = context.vsync.createTicker(_onOwnFlingTick)..start();
   }
 
@@ -5294,6 +5374,50 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
     final micros = stamp.inMicroseconds;
     final last = _flingLastMicros;
     _flingLastMicros = micros;
+    if (_isWheelFling) {
+      final nominal = _flingNominalDt.clamp(1 / 240, 1 / 50);
+      final double dt;
+      if (last == null) {
+        dt = nominal;
+      } else {
+        final raw = (micros - last) / 1000000.0;
+        dt = raw > 0 ? raw.clamp(0.002, 0.034) : nominal;
+        _wheelObservedDt =
+            _wheelObservedDt == 0 ? dt : _wheelObservedDt * 0.7 + dt * 0.3;
+      }
+      final omega = _wheelOmega();
+      final x0 = -_wheelRemaining;
+      final v0 = _flingSpeed;
+      final e = math.exp(-omega * dt);
+      final c2 = v0 + omega * x0;
+      final x1 = (x0 + c2 * dt) * e;
+      final v1 = (v0 - omega * c2 * dt) * e;
+      var frameDelta = x1 - x0;
+      _wheelRemaining = -x1;
+      _flingSpeed = v1;
+
+      final dpr = _devicePixelRatio();
+      final settleEps = dpr.isFinite && dpr > 0 ? 0.5 / dpr : 0.25;
+      final settled =
+          _wheelRemaining.abs() <= settleEps && _flingSpeed.abs() < 20;
+      if (settled) {
+        frameDelta += _wheelRemaining;
+        _wheelRemaining = 0;
+        _flingSpeed = 0;
+      }
+
+      final before = pixels;
+      final target = before + frameDelta;
+      final bounded = target.clamp(minScrollExtent, maxScrollExtent);
+      if (bounded != before) setPixels(bounded);
+      _roundingError = 0;
+      if (_traceFling) _recordOwnFlingFrame(pixels - before, dt, _flingSpeed);
+      if (target != bounded || settled) {
+        _stopOwnFling();
+        goIdle();
+      }
+      return;
+    }
     var dt = last == null ? _flingNominalDt : (micros - last) / 1000000.0;
     if (dt <= 0 || dt > 0.05) dt = _flingNominalDt;
     final rawDt = dt;
@@ -5373,8 +5497,13 @@ class _PixelSnappedScrollPosition extends ScrollPositionWithSingleContext {
   void _stopOwnFling() {
     final ticker = _flingTicker;
     _flingTicker = null;
+    _flingActivity = null;
     _flingSpeed = 0;
     _flingLastMicros = null;
+    _isWheelFling = false;
+    _wheelRemaining = 0;
+    _wheelObservedDt = 0;
+    _tailDeceleration = 0;
     if (ticker == null) return;
     _motion.reset();
     // Record every fling, not just detected anomalies: an A/B on a rare
@@ -5583,13 +5712,15 @@ class _SnapStopScrollPhysics extends ScrollPhysics {
 ///    notifications keep their meaning: the strip is still gliding, the reader
 ///    must not treat the lift as "settled" and snap the page indicator.
 class _OwnFlingScrollActivity extends ScrollActivity {
-  _OwnFlingScrollActivity(super.delegate);
+  _OwnFlingScrollActivity(super.delegate, {this.ignorePointer = true});
+
+  final bool ignorePointer;
 
   @override
   bool get isScrolling => true;
 
   @override
-  bool get shouldIgnorePointer => true;
+  bool get shouldIgnorePointer => ignorePointer;
 
   /// ⚠️ 4.40.22 — must be the live fling speed, never a constant 0.
   ///
@@ -5625,7 +5756,9 @@ class _OwnFlingScrollActivity extends ScrollActivity {
   @override
   void dispose() {
     final d = delegate;
-    if (d is _PixelSnappedScrollPosition) d._stopOwnFling();
+    if (d is _PixelSnappedScrollPosition && identical(d._flingActivity, this)) {
+      d._stopOwnFling();
+    }
     super.dispose();
   }
 }

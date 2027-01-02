@@ -113,7 +113,7 @@ class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
   void initState() {
     _ownsController = widget.controller == null;
     _controller = widget.controller ??
-        (widget.preciseDrag || App.isMobile
+        (!App.isMacOS
             ? ReaderScrollController(
                 devicePixelRatio: () => View.of(context).devicePixelRatio,
                 refreshRate: () => View.of(context).display.refreshRate,
@@ -147,6 +147,24 @@ class _SmoothScrollProviderState extends State<SmoothScrollProvider> {
         context,
         _controller,
         const BouncingScrollPhysics(),
+      );
+    }
+    if (_controller is ReaderScrollController) {
+      return ScrollState._(
+        controller: _controller,
+        onChildActive: (id) {
+          activeChildren.add(id);
+        },
+        onChildInactive: (id) {
+          activeChildren.remove(id);
+        },
+        child: widget.builder(
+          context,
+          _controller,
+          App.isDesktop
+              ? const ClampingScrollPhysics()
+              : const BouncingScrollPhysics(),
+        ),
       );
     }
     var child = Listener(

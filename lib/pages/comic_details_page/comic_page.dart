@@ -150,7 +150,13 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   bool showAppbarTitle = false;
 
-  var scrollController = ScrollController();
+  late final ScrollController scrollController = ReaderScrollController(
+    devicePixelRatio: () => View.of(context).devicePixelRatio,
+    refreshRate: () => View.of(context).display.refreshRate,
+    enabled: () => true,
+    redistribute: () => true,
+    brakeOnHold: true,
+  );
 
   bool isDownloaded = false;
 
@@ -325,6 +331,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   @override
   void dispose() {
     scrollController.removeListener(onScroll);
+    scrollController.dispose();
     HistoryManager().removeListener(_onHistoryChanged);
     ComicCollectionStore.changes.removeListener(_onCollectionChanged);
     PreTranslationTaskManager.instance.removeListener(update);
@@ -436,29 +443,37 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
           Positioned.fill(child: _buildFullScreenBackground()),
           RefreshIndicator(
             onRefresh: _refreshComicDetails,
-            child: SmoothCustomScrollView(
-              controller: scrollController,
-              physics: App.isDesktop
-                  ? null
-                  : const AlwaysScrollableScrollPhysics(),
-              // The SliverAppbar scrolls with the content, so inset the thumb by
-              // the top bar height to clear it.
-              scrollbarTopPadding: context.padding.top + 56,
-              slivers: [
-                ...buildTitle(horizontalInset),
-                inset(buildActions()),
-                inset(buildRelatedSources()),
-                inset(buildDescription()),
-                inset(buildChapters()),
-                inset(buildComments()),
-                inset(buildThumbnails()),
-                buildRecommend(),
-                SliverPadding(
-                  padding: EdgeInsets.only(
-                    bottom: context.padding.bottom + 80,
-                  ), // Add additional padding for FAB
-                ),
-              ],
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final contentWidth = math.max(
+                  0.0,
+                  constraints.maxWidth - horizontalInset * 2,
+                );
+                return SmoothCustomScrollView(
+                  controller: scrollController,
+                  physics: App.isDesktop
+                      ? null
+                      : const AlwaysScrollableScrollPhysics(),
+                  // The SliverAppbar scrolls with the content, so inset the thumb by
+                  // the top bar height to clear it.
+                  scrollbarTopPadding: context.padding.top + 56,
+                  slivers: [
+                    ...buildTitle(horizontalInset),
+                    inset(buildActions()),
+                    inset(buildRelatedSources()),
+                    inset(buildDescription()),
+                    inset(buildChapters(contentWidth)),
+                    inset(buildComments()),
+                    inset(buildThumbnails(contentWidth)),
+                    buildRecommend(),
+                    SliverPadding(
+                      padding: EdgeInsets.only(
+                        bottom: context.padding.bottom + 80,
+                      ), // Add additional padding for FAB
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ],
@@ -1760,7 +1775,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     );
   }
 
-  Widget buildChapters() {
+  Widget buildChapters(double availableWidth) {
     if (ComicCollectionStore.isCollectionSourceKey(comic.sourceKey) &&
         ComicCollectionStore.detailDisplayMode ==
             CollectionDetailDisplayMode.covers) {
@@ -1848,6 +1863,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     return _ComicChapters(
       history: history,
       groupedMode: comic.chapters!.isGrouped,
+      availableWidth: availableWidth,
     );
   }
 
@@ -1908,13 +1924,13 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     );
   }
 
-  Widget buildThumbnails() {
+  Widget buildThumbnails(double availableWidth) {
     final source = comicSource;
     if (comic.thumbnails == null &&
         (source == null || source.loadComicThumbnail == null)) {
       return const SliverPadding(padding: EdgeInsets.zero);
     }
-    return const _ComicThumbnails();
+    return _ComicThumbnails(availableWidth: availableWidth);
   }
 
   Widget buildRecommend() {

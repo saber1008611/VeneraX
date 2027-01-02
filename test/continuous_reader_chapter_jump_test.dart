@@ -415,7 +415,9 @@ void main() {
               ),
             );
             await tester.pump();
-            await tester.pump(const Duration(milliseconds: 200));
+            for (var i = 0; i < 60; i++) {
+              await tester.pump(const Duration(milliseconds: 16));
+            }
             return position.pixels - before;
           }
 
