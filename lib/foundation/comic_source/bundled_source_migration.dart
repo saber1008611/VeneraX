@@ -39,7 +39,7 @@ const _knownSourceUpdates = <String, (String, String)>{
   ),
   'mynos.js': (
     '3ce29742cfbe3592c7263cb718066cd236d0fbcb028462c8d4589ba41605ed0c',
-    '6e71254ad2b5a523acff448a35a343188551029137e8f93402a4ba6160ba3a28',
+    '232db5e03eeb81456fc0cd169112a15c1c774ae953733ba60b50bc3636dfa42e',
   ),
   'picacomic.js': (
     '24393534017be4a7dfaf00e4e12820b534e781256e72b1dd05115d216bc5a874',
@@ -93,7 +93,7 @@ Future<void> migrateBundledSources({
       ),
       'mynos.js': (
         '2265aaa91a9ea0997dd75a07d2c6355d1b18096d04aa5469af5f4c90123cc147',
-        '6e71254ad2b5a523acff448a35a343188551029137e8f93402a4ba6160ba3a28',
+        '232db5e03eeb81456fc0cd169112a15c1c774ae953733ba60b50bc3636dfa42e',
       ),
       'zaimanhua.js': (
         '9d3cdd31888d2af04a565f5ee9c5389b821d14d21126fcfaaa4b3b1b3a904928',
@@ -123,6 +123,32 @@ Future<void> migrateBundledSources({
     additions: installAdditions
         ? const {'bilimanga.js': 'bilimanga'}
         : const {},
+  );
+  await migrateKnownSources(
+    scripts: scripts,
+    backups: Directory('${App.dataPath}/source_migration_backups/4.43.5'),
+    knownUpdates: {
+      'hitomi.js': (
+        '08aa8a6fb5dd29b9c3b0163bf826ef91ecc87e1c73082338c7ee5c4683780dd0',
+        '79cf59309c9a9d159e75df0843f68c64ec61726378f0c2ebf684f5908542e182',
+      ),
+      'mynos.js': (
+        '6e71254ad2b5a523acff448a35a343188551029137e8f93402a4ba6160ba3a28',
+        '232db5e03eeb81456fc0cd169112a15c1c774ae953733ba60b50bc3636dfa42e',
+      ),
+    },
+    loadUpdate: loadAsset,
+  );
+  await migrateKnownSources(
+    scripts: scripts,
+    backups: Directory('${App.dataPath}/source_migration_backups/4.43.9'),
+    knownUpdates: {
+      'mynos.js': (
+        '2728ff0da400dcddb4422030f351c5249712ab52d3942abb612e36e5696cc309',
+        '232db5e03eeb81456fc0cd169112a15c1c774ae953733ba60b50bc3636dfa42e',
+      ),
+    },
+    loadUpdate: loadAsset,
   );
 }
 

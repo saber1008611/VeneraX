@@ -23,7 +23,6 @@ import 'package:pointycastle/block/modes/ofb.dart';
 import 'package:uuid/uuid.dart';
 import 'package:venera/components/js_ui.dart';
 import 'package:venera/foundation/app.dart';
-import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/js_pool.dart';
 import 'package:venera/network/app_dio.dart';
 import 'package:venera/network/app_dio_io.dart';
@@ -168,7 +167,9 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
             if (host is! String || host.trim().isEmpty) {
               return const <String>[];
             }
-            return DohResolver.resolve(host);
+            return getProxy().then<List<String>>(
+              (proxy) => proxy == null ? DohResolver.resolve(host) : <String>[],
+            );
           case 'set_dns_fallback':
             final key = message["key"];
             final overrides = message["overrides"];
@@ -260,8 +261,21 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
     try {
       var headers = Map<String, dynamic>.from(req["headers"] ?? {});
       var extra = Map<String, dynamic>.from(req["extra"] ?? {});
+      final rawCertificate = extra.remove('clientCertificate');
+      final rawKey = extra.remove('clientKey');
+      final hasCertificate =
+          rawCertificate is String && rawCertificate.trim().isNotEmpty;
+      final hasKey = rawKey is String && rawKey.trim().isNotEmpty;
+      if (hasCertificate != hasKey) {
+        throw ArgumentError(
+          'clientCertificate and clientKey must be supplied together',
+        );
+      }
+      final clientCertificate = hasCertificate ? rawCertificate : null;
+      final clientKey = hasKey ? rawKey : null;
       if (extra.remove('bakaDocument') == true &&
-          req['http_method'] == 'GET' && req['bytes'] != true) {
+          req['http_method'] == 'GET' &&
+          req['bytes'] != true) {
         final html = await BakaSession.document(Uri.parse(req['url']));
         if (html != null) {
           return {'status': 200, 'body': html, 'headers': <String, String>{}};
@@ -269,7 +283,8 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
       }
       final rawWebviewFetch = extra.remove('webviewFetch');
       if (rawWebviewFetch is Map &&
-          req['http_method'] == 'GET' && req['bytes'] != true) {
+          req['http_method'] == 'GET' &&
+          req['bytes'] != true) {
         final rawSelectors = rawWebviewFetch['selectors'];
         final selectors = rawSelectors is Iterable
             ? rawSelectors.whereType<String>().toList()
@@ -302,14 +317,17 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
         headers["User-Agent"] = webUA;
       }
       var dio = _dio;
-      // MyNows' chapter endpoints reject rhttp's fingerprint on some mobile
-      // networks even when the signed headers are accepted. Keep the source
-      // portable via the internal marker, and cover already-published MyNows
-      // source revisions by sending its two official API hosts through IO.
+      // Sources can explicitly select dart:io. Mutual TLS otherwise uses the
+      // normal rhttp transport, including the per-identity client pool.
       final uri = Uri.tryParse(req["url"]?.toString() ?? "");
       final host = uri?.host;
-      final useDartIo = headers.remove('http_client') == "dart:io" ||
+      final useDartIo =
+          headers.remove('http_client') == "dart:io" ||
           (host == "api.pttdak.com" || host == "api.hotedge.org");
+      if (!useDartIo && clientCertificate != null) {
+        extra['clientCertificate'] = clientCertificate;
+        extra['clientKey'] = clientKey;
+      }
       if (useDartIo) {
         dio = Dio(
           BaseOptions(
@@ -318,31 +336,12 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
           ),
         );
         var proxy = await getProxy();
-        Map<String, List<String>>? extraDns;
-        final rawDns = extra['dnsFallback'];
-        if (rawDns is Map) {
-          final parsed = buildRhttpDnsOverrides(enabled: true, config: rawDns);
-          if (parsed.isNotEmpty) extraDns = parsed;
-        }
-        final userOverrides = buildRhttpDnsOverrides(
-          enabled: appdata.settings['enableDnsOverrides'] == true,
-          config: appdata.settings['dnsOverrides'],
-        );
-        final lowerHost = host?.toLowerCase();
-        if (proxy == null &&
-            lowerHost != null &&
-            lowerHost.isNotEmpty &&
-            !userOverrides.containsKey(lowerHost) &&
-            (extra['dohFallback'] == true ||
-                SourceDnsRegistry.shouldUseDoh(lowerHost))) {
-          final resolved = await DohResolver.resolve(lowerHost);
-          if (resolved.isNotEmpty) {
-            extraDns = {...?extraDns, lowerHost: resolved};
-          }
-        }
+        final extraDns = await resolveRequestDns(host, proxy, extra);
         dio.httpClientAdapter = sharedIOHttpAdapter(
           proxy: proxy,
           extraOverrides: extraDns,
+          clientCertificate: clientCertificate,
+          clientKey: clientKey,
         );
         dio.interceptors.add(
           CookieManagerSql(SingleInstanceCookieJar.instance!),

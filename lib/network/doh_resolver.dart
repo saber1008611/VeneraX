@@ -35,14 +35,13 @@ class DohResolver {
   /// Returns true only for globally routable IPv4 literals (rejecting private,
   /// loopback, link-local, CGNAT, multicast, reserved, and Clash fake-IP
   /// ranges such as 198.18.0.0/15).
-  @visibleForTesting
   static bool isUsablePublicIpv4(String value) {
     final trimmed = value.trim();
     final parts = trimmed.split('.');
     if (parts.length != 4) return false;
     final octets = <int>[];
     for (final part in parts) {
-      if (part.isEmpty || part.length > 3) return false;
+      if (!RegExp(r'^[0-9]{1,3}$').hasMatch(part)) return false;
       final n = int.tryParse(part);
       if (n == null || n < 0 || n > 255) return false;
       if (part.length > 1 && part.startsWith('0')) return false;
@@ -56,6 +55,11 @@ class DohResolver {
     if (a == 127) return false; // 127.0.0.0/8
     if (a == 169 && b == 254) return false; // 169.254.0.0/16
     if (a == 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12
+    final c = octets[2];
+    if (a == 192 && b == 0 && (c == 0 || c == 2)) return false;
+    if (a == 192 && b == 88 && c == 99) return false;
+    if (a == 198 && b == 51 && c == 100) return false;
+    if (a == 203 && b == 0 && c == 113) return false;
     if (a == 192 && b == 168) return false; // 192.168.0.0/16
     if (a == 198 && (b == 18 || b == 19)) return false; // 198.18.0.0/15 fake-IP
     if (a >= 224) return false; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved

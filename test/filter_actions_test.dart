@@ -1,5 +1,3 @@
-import 'dart:collection';
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,14 +7,12 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/utils/translations.dart';
 import 'package:venera/pages/filter_choices.dart';
 import 'package:venera/pages/explore_page.dart';
-import 'package:venera/pages/search_page.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/res.dart';
 
 import 'package:flutter/services.dart';
 import 'package:venera/foundation/js_engine.dart';
-import 'package:flutter/rendering.dart';
-import 'dart:ui' as ui;
+import 'dart:collection';
 
 final calls = <List<String>>[];
 Future<Res<List<Comic>>> load(int page, List<String> options) async {
@@ -56,14 +52,23 @@ void main() {
       JsEngine().runCode('void (ComicSource.sources.${src.key}.init=()=>{})');
       pages[src.key] = src.explorePages.first;
     }
-    expect(pages, hasLength(15));
+    expect(pages, hasLength(16));
+    pages['manual_rank'] = _source('manual_rank', [
+      SearchOptions(LinkedHashMap.of({'new': 'New', 'old': 'Old'}), '排序', 'select', 'new',
+          role: 'sort'),
+      SearchOptions(LinkedHashMap.of({'': 'None', 'day': 'Day'}), '榜单', 'select', '',
+          role: 'ranking', compatibleWith: ['*', '!排序'],
+          exclusive: false, instantApply: false),
+    ], titles: ['Manual rank']).explorePages.first;
   });
   for (final key in [
+    "manual_rank",
     "bakamh",
     "bilimanga",
     "copy_manga",
     "copy_manga_hot",
     "dm5",
+    "hitomi",
     "jm",
     "komiic",
     "lizimh",
@@ -161,6 +166,7 @@ void main() {
       }
 
       expectRankOpen();
+      if (key == 'manual_rank') await pick('Old');
       if (key == 'jm') await pick('同人');
       if (key == 'zaimanhua') await pick('少年');
       if (key == 'wnacg') {
@@ -182,6 +188,12 @@ void main() {
           final before = calls.length;
           await t.tap(chip);
           await t.pumpAndSettle();
+          if (key == 'manual_rank') {
+            expect(sheet, findsOneWidget);
+            expect(calls.length, before);
+            await pick('应用'.tl);
+            expect(calls.last, ['new', 'day']);
+          }
           expect(sheet, findsNothing);
           expect(find.byIcon(Icons.filter_list), findsOneWidget);
           expect(t.element(find.byType(ComicList).first), same(listElement));

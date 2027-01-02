@@ -20,7 +20,7 @@ import 'package:venera/foundation/image_provider/avif_fallback.dart';
 import 'package:venera/foundation/log.dart';
 
 import 'app_dio.dart';
-import 'app_dio_io.dart' show sharedIOImageAdapter, buildRhttpDnsOverrides;
+import 'app_dio_io.dart' show sharedIOImageAdapter, resolveRequestDns;
 import 'browser_session.dart';
 import 'image_load_queue.dart';
 import 'proxy.dart' show getProxy;
@@ -157,9 +157,13 @@ abstract class ImageDownloader {
     // （例如 WebDAV 的 `/dav/`）并拿到 405，日志里全是噪音，因此直接跳过。
     if (url.trim().isEmpty) return;
 
-    if(url.startsWith(DownloadCbz.prefix)){
-      final data=await DownloadCbz.read(url);
-      yield ImageDownloadProgress(currentBytes:data.length,totalBytes:data.length,imageBytes:data);
+    if (url.startsWith(DownloadCbz.prefix)) {
+      final data = await DownloadCbz.read(url);
+      yield ImageDownloadProgress(
+        currentBytes: data.length,
+        totalBytes: data.length,
+        imageBytes: data,
+      );
       return;
     }
     // Apply AVIF fallback if this URL previously failed to decode.
@@ -209,9 +213,11 @@ abstract class ImageDownloader {
     );
     if (sourceKey != null) {
       comicSource = ComicSource.find(sourceKey);
-      configs = (await priority.run(
-        () => comicSource?.getThumbnailLoadingConfig?.call(url, cid),
-      )) ?? {};
+      configs =
+          (await priority.run(
+            () => comicSource?.getThumbnailLoadingConfig?.call(url, cid),
+          )) ??
+          {};
     }
     configs['headers'] ??= {};
     if (configs['headers']['user-agent'] == null &&
@@ -224,6 +230,19 @@ abstract class ImageDownloader {
     final thumbnailHeaders = Map<String, dynamic>.from(
       configs['headers'] as Map,
     );
+    final thumbnailCertificate = configs['clientCertificate'];
+    final thumbnailKey = configs['clientKey'];
+    final thumbnailHasCertificate =
+        thumbnailCertificate is String &&
+        thumbnailCertificate.trim().isNotEmpty;
+    final thumbnailHasKey =
+        thumbnailKey is String && thumbnailKey.trim().isNotEmpty;
+    if (thumbnailHasCertificate != thumbnailHasKey) {
+      throw ArgumentError(
+        'clientCertificate and clientKey must be supplied together',
+      );
+    }
+    final thumbnailMtls = thumbnailHasCertificate && thumbnailHasKey;
     final thumbnailUseDartIo =
         thumbnailHeaders.remove('http_client') == 'dart:io';
     configs['headers'] = thumbnailHeaders;
@@ -264,8 +283,13 @@ abstract class ImageDownloader {
       if (configs['dnsFallback'] is Map) {
         extra['dnsFallback'] = configs['dnsFallback'];
       }
+      if (configs['preferHttp3'] == true) extra['preferHttp3'] = true;
       if (configs['dohFallback'] == true) {
         extra['dohFallback'] = true;
+      }
+      if (!thumbnailUseDartIo && thumbnailMtls) {
+        extra['clientCertificate'] = thumbnailCertificate;
+        extra['clientKey'] = thumbnailKey;
       }
       var dio = AppDio(
         BaseOptions(
@@ -279,12 +303,16 @@ abstract class ImageDownloader {
         // A cover grid can request dozens of thumbnails at once. Reuse one
         // pool instead of building a separate transport for every cover.
         final proxy = await getProxy();
-        final extraDns = configs['dnsFallback'] is Map
-            ? buildRhttpDnsOverrides(enabled: true, config: configs['dnsFallback'])
-            : null;
+        final extraDns = await resolveRequestDns(
+          Uri.tryParse(normalizedUrl)?.host,
+          proxy,
+          extra,
+        );
         dio.httpClientAdapter = sharedIOImageAdapter(
           proxy: proxy,
           extraOverrides: extraDns?.isEmpty == true ? null : extraDns,
+          clientCertificate: thumbnailMtls ? thumbnailCertificate : null,
+          clientKey: thumbnailMtls ? thumbnailKey : null,
         );
       }
 
@@ -419,9 +447,13 @@ abstract class ImageDownloader {
     _PageRead read,
   ) async* {
     final traceStarted = DateTime.now();
-    if(imageKey.startsWith(DownloadCbz.prefix)){
-      final data=await DownloadCbz.read(imageKey);
-      yield ImageDownloadProgress(currentBytes:data.length,totalBytes:data.length,imageBytes:data);
+    if (imageKey.startsWith(DownloadCbz.prefix)) {
+      final data = await DownloadCbz.read(imageKey);
+      yield ImageDownloadProgress(
+        currentBytes: data.length,
+        totalBytes: data.length,
+        imageBytes: data,
+      );
       return;
     }
     // Apply AVIF fallback if this URL previously failed to decode.
@@ -543,9 +575,19 @@ abstract class ImageDownloader {
           final requestUrl = _normalizeImageUrl(
             (configs['url'] ?? imageKey) as String,
           );
-          final headers = Map<String, dynamic>.from(
-            configs['headers'] as Map,
-          );
+          final headers = Map<String, dynamic>.from(configs['headers'] as Map);
+          final clientCertificate = configs['clientCertificate'];
+          final clientKey = configs['clientKey'];
+          final hasCertificate =
+              clientCertificate is String &&
+              clientCertificate.trim().isNotEmpty;
+          final hasKey = clientKey is String && clientKey.trim().isNotEmpty;
+          if (hasCertificate != hasKey) {
+            throw ArgumentError(
+              'clientCertificate and clientKey must be supplied together',
+            );
+          }
+          final useMtls = hasCertificate && hasKey;
           // A source can opt in to dart:io per image with
           // `http_client: dart:io`. The marker is consumed here and never
           // forwarded. Other sources keep the existing rhttp path.
@@ -554,8 +596,13 @@ abstract class ImageDownloader {
           if (configs['dnsFallback'] is Map) {
             extra['dnsFallback'] = configs['dnsFallback'];
           }
+          if (configs['preferHttp3'] == true) extra['preferHttp3'] = true;
           if (configs['dohFallback'] == true) {
             extra['dohFallback'] = true;
+          }
+          if (!useDartIo && useMtls) {
+            extra['clientCertificate'] = clientCertificate;
+            extra['clientKey'] = clientKey;
           }
           var dio = AppDio(
             BaseOptions(
@@ -567,15 +614,16 @@ abstract class ImageDownloader {
           );
           if (useDartIo) {
             final proxy = await getProxy();
-            final extraDns = configs['dnsFallback'] is Map
-                ? buildRhttpDnsOverrides(
-                    enabled: true,
-                    config: configs['dnsFallback'],
-                  )
-                : null;
+            final extraDns = await resolveRequestDns(
+              Uri.tryParse(requestUrl)?.host,
+              proxy,
+              extra,
+            );
             dio.httpClientAdapter = sharedIOImageAdapter(
               proxy: proxy,
               extraOverrides: extraDns?.isEmpty == true ? null : extraDns,
+              clientCertificate: useMtls ? clientCertificate : null,
+              clientKey: useMtls ? clientKey : null,
             );
           }
 

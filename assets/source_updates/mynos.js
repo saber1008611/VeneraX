@@ -21,6 +21,65 @@
 // 书库排序（发现页与分类页共用）。2026-12-25 晚在新机上逐个题材点开官方 APK 的筛选：
 // 20 个题材的排序栏都只提供「上线日期」(debut) 与「评分最高」(score)，默认上线日期。
 // 旧版「最近更新」不在官方筛选栏里；旧版本保存的 update 值由加载函数兜底回 debut。
+// BEGIN NATIVE CLIENT IDENTITY (generated from official app runtime)
+const MYNOS_MTLS_IDENTITY = {
+    clientCertificate: `-----BEGIN CERTIFICATE-----
+MIIEPjCCAiagAwIBAgIQe+pKN4SAauwH1fPUQMp/CTANBgkqhkiG9w0BAQsFADAg
+MR4wHAYDVQQDDBVIZXJtZXMgQ2xpZW50IFJvb3QgQ0EwHhcNMjYxMjI5MTU1NDEw
+WhcNMzYxMjI5MTU1NDEwWjAfMR0wGwYDVQQDDBRNeW5vcy1BbmRyb2lkLU5hdGl2
+ZTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKNsbBFFpwszFlHxd9ji
+hFVlgMHoifg/XmuaBunK1n/QIqYrylptINMSW9tfUhSL4+fBfDyPUaJPAvmosoeJ
+mrIPGb7ELSbGNMllVlZPkBl4XlBv9mU8vUzfokQIett34fak2uqvJOMCUOKFyoz/
+N5yUkz0lfcL1DuMcKSVSMG6bzzWSgXbYr2EjYaHhJphzkkfWL2oqKtLpj/Zv7n/D
+lxsELbOVhohzt1SIypfGcRm9uN+ptdX2G1d2q5cHja4ULpdrGTp+7bvypgWmSosp
+m9UZmobeKoY4zUU3ee/UibFWWKaq7w3iAkpQMogDQCtGxnKN9x8hE/s+tW1Q5Fw2
+c+UCAwEAAaN1MHMwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l
+BAwwCgYIKwYBBQUHAwIwHQYDVR0OBBYEFMfzJdmWcCX1AnYW5SDCc2S1A8EfMB8G
+A1UdIwQYMBaAFFQ3jwKlDjCA83jHck5Pz2/o2pYbMA0GCSqGSIb3DQEBCwUAA4IC
+AQB5HNM1Cj+wCv0iXRsy3UTg3Sttyy3bUFxB37bl8DaIx5Y4NexETAvA7fT4mZsT
+Q15XbFGvRennyAZN6jbz7n1rjUIWi/Bz96TpJuM+lGrYxu4DBDQrJSBC7UUAT4Mo
+IvEYNtri+Ik1RHw70dcN7knpGpsAFoXf2zlJMJC84Snt0K//YONrXy5KZT82iGfd
+kfjQnaaXFmajwWgdQ1viBcrJ9PJ0WgsDFXkutLz63GviTe3GFENN0ntwfGJ4kSeg
+dok40qnU7e+Apqj8iEo/XTLav734ZrK7KGNOwczaqWzICN5e8ZqHxaes9CmkXGrP
+jgU9FIfgRyZ4v8YKvCNLr7wWw6MHcT05VAedIg+PQKpAkYqcwwqxIPapGH9oA1V+
+mc+l+zZ3eaVxBHtDdo5OPtXBIvBQOtd7mCai12G9EBWzhrcLnhGumVCa77OGUsv9
+wYy00n5TJ0CH7yc5WHbkHLNH70SX6YRIvy4xQl0QkQ2Yc1MQVBfb/amv152PS/GH
+iSxVNiCASReim5EsWvXXaoQXQNnI/SMEvWBwzuU/yv1kmOF68JZrz49YKZUi8GhO
+2I2AiMGLy31lDQULjDOA/wKczBdwjP9BBTzkfZfPCqGRXrcBpblUCwkYXghnOJ58
+ludvH4DJtJTQcrcSYjV/rLKGH9DCYjA5Ph++uPS8m+9GEA==
+-----END CERTIFICATE-----
+`,
+    clientKey: `-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCjbGwRRacLMxZR
+8XfY4oRVZYDB6In4P15rmgbpytZ/0CKmK8pabSDTElvbX1IUi+PnwXw8j1GiTwL5
+qLKHiZqyDxm+xC0mxjTJZVZWT5AZeF5Qb/ZlPL1M36JECHrbd+H2pNrqryTjAlDi
+hcqM/zeclJM9JX3C9Q7jHCklUjBum881koF22K9hI2Gh4SaYc5JH1i9qKirS6Y/2
+b+5/w5cbBC2zlYaIc7dUiMqXxnEZvbjfqbXV9htXdquXB42uFC6Xaxk6fu278qYF
+pkqLKZvVGZqG3iqGOM1FN3nv1ImxVlimqu8N4gJKUDKIA0ArRsZyjfcfIRP7PrVt
+UORcNnPlAgMBAAECggEAXmzoKDaxpRP4opI96FBBnEIQ2nmtNoYO3Wda9T0hISq2
+yoLk4cjKPYsPDjsOZxbJMYCncypwRbMXif+CYDQO8TEuc/5QBGZj27Y045wHK+BT
+xnBa0vX8fu18iYjIzASByIxKfW2Dh7Mv3yLk/QD+NffW926xMrN7zZfY4lqR52Yt
+HiU/DTQZA6DnjxHJruxkzAq6sv7Jfh+ICmh5AAFXeEalov1vwLYocAy6Lgds6UAU
+LTCR5AiDN7A0s5oZUf6UCRV2WicDUnMCluDrvPXnut2qVb2s8XoXBElbhVlXAMPt
+j+uH83sc0qJQwwOBfw+lvYU0yoSIcqNatemH7mGUxQKBgQDTWtHriS25O9YQZBtM
+5GOTeJjLbvc3I22hFkr2u5YLY4fTUUTp5H9n01gyDItuFK/WnUqxkktJ8hEu4xFN
+hQcWkSPMON9DPtyR0cE610q8k1icsKZAd1JR+enLkYc+klmnu5Rji627B0QaMCrP
+YJgLh7uxFZaioC9jiWDu+t8GOwKBgQDF8a5z4SO8hx0Q/VmD1xTUvGiCw4Cxw7Dr
+u3qNlSZIInMcrvHYSZEnOx24EB/ZNwjiiphn8aHwkUF26tMjGKhZPtHsB46UN2WP
+2KiHxtfNfeY/UPgEIedkFTJUVX5yWf5Dmhww21/0t8XukVk3zblKmN05NubOFp/l
+zThs6BMsXwKBgQDQC8M9ReAzSPozUkcpTlvSa1CEV+uTZBVjDu2lqAtPlJ673XCn
+h1v+WKSlR4HsTwKzkEtZNfdUh6pwa+W5V+wdQ6toOMdUi0lVZJL/l7MioywDuUM9
+i/cFaKrBzrPBXRBRsqyjvHe79bAM00MgtSWVm/uemfCYjnN3WGCJfXsRxwKBgHG+
++9yjF4ISsmU88N+ODO5ihjv+VEnShiwwQ7BwcNsq0LM+5MLBI6RDmERZH7QWqAhm
+VEYG2GQBVHkdX87fMH54VvEnNot9eeM7QT0kyoXPPyxLPvpA8VLVy2Ii7tKPXElE
+mcaJiY56vEbnRzmGAmAXj6h9IAx1e9T2JOKQSdRJAoGAEJmw4+zwVYK7qeYf+Bng
+zZw5RqMouJYaxorMS3x99+wvlc2nWTJXobKgZDNhVqscGtOflJkRXdwvujz0kC63
+U/T2CfUwCgaYl7RXrR7rL6XFrFK5XfgwATRADP0WWvtsFUoXPWXyk0vBjorHu2fW
+YD1UL5i3X5bcyqfUAxCaOms=
+-----END PRIVATE KEY-----
+`,
+};
+
 const MYNOS_SORTS = [
     ["上线日期", "debut"], ["评分最高", "score"],
 ];
@@ -144,7 +203,7 @@ class MyNows extends ComicSource {
 
     name = "cola漫画";
     key = "mynos";
-    version = "1.1.0";
+    version = "1.1.3";
     minAppVersion = "1.6.0";
     url = "https://gh-proxy.com/https://raw.githubusercontent.com/saber1008611/venera-configs/main/mynos.js";
 
@@ -153,11 +212,11 @@ class MyNows extends ComicSource {
 
     // ======================= 基础常量 =======================
     static APP_ID = "bbfdd89ea64f7ccf31960328bf176aa8";
-    static TID = "fa5826d8a6949e6d953f8508da862cd2";
-    static VER = "v1.0.3.3";
-    static VC = "16";
+    static TID = "f7f002d29f501a576f6d462228369921";
+    static VER = "v1.0.3.4";
+    static VC = "17";
     static UA = "okhttp/4.10.0";
-    static HOSTS = ["api.pttdak.com", "api.hotedge.org"];
+    static HOSTS = ["api.mynos.net:20101"];
     static PS = "319878e4fd6c1871ac48d08f419b2a5d";
 
     // ======================= 字节工具 =======================
@@ -713,16 +772,48 @@ class MyNows extends ComicSource {
         };
     }
 
+    _requests = new Map();
+    _offline = new Map();
+    _blockedUntil = 0;
+    _blockedReason = "";
+
+    restricted(reason, until) {
+        this._blockedReason = reason;
+        this._blockedUntil = until;
+        try { this.saveData("apiPause", { reason, until }); } catch (_) {}
+    }
+
+    checkPause() {
+        if (!this._blockedUntil) {
+            try {
+                const pause = this.loadData("apiPause");
+                if (pause && pause.until > Date.now()) {
+                    this._blockedUntil = pause.until;
+                    this._blockedReason = pause.reason;
+                }
+            } catch (_) {}
+        }
+        if (Date.now() < this._blockedUntil) {
+            const seconds = Math.ceil((this._blockedUntil - Date.now()) / 1000);
+            throw new Error(this._blockedReason + "，请在 " + seconds + " 秒后重试");
+        }
+    }
+
     async request(method, path, body) {
-        let lastErr = "";
+        const failures = [];
+        const fail = (line, msg) => failures.push(line + " " + msg);
         for (let i = 0; i < MyNows.HOSTS.length; i++) {
+            this.checkPause();
             const host = MyNows.HOSTS[i];
+            const line = i === 0 ? "主线路" : "备用线路";
+            const outage = this._offline.get(host);
+            if (outage && outage.until > Date.now()) {
+                fail(line, outage.reason);
+                continue;
+            }
             try {
                 const ts = String(MyNows.nowTs());
                 const headers = MyNows.apiHeaders(path, ts);
-                // 内部传输提示：兼容的 VeneraX 会移除该请求头并改用 dart:io。
-                // 喵诺斯的章节接口在部分移动网络上会拒绝 rhttp 的指纹。
-                headers["http_client"] = "dart:io";
                 let data;
                 if (method !== "GET" && body !== undefined && body !== null) {
                     let text = typeof body === "string" ? body : JSON.stringify(body);
@@ -730,20 +821,70 @@ class MyNows extends ComicSource {
                     data = text;
                     headers["Content-Type"] = "application/json; charset=utf-8";
                 }
-                const res = await Network.sendRequest(method, "https://" + host + path, headers, data);
+                const res = await Network.sendRequest(method, "https://" + host + path, headers, data, MYNOS_MTLS_IDENTITY);
                 if (res.status === 429 || res.status === 403) {
-                    throw new Error("访问受限 (HTTP " + res.status + ")，请稍后重试");
+                    const retry = String(res.headers?.["retry-after"] || res.headers?.["Retry-After"] || "").trim();
+                    const deadline = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+                    fail(line, "HTTP " + res.status);
+                    const until = Math.max(Date.now() + 60000, Number.isFinite(deadline) ? deadline : 0);
+                    this.restricted("访问受限（" + failures.join("，") + "）", until);
+                    this.checkPause();
                 }
-                if (res.status !== 200) { lastErr = "HTTP " + res.status; continue; }
+                if (res.status !== 200) {
+                    if (res.status < 500) throw new Error("接口错误（" + line + " HTTP " + res.status + "）");
+                    fail(line, "HTTP " + res.status);
+                    this._offline.set(host, { reason: "HTTP " + res.status, until: Date.now() + 120000 });
+                    continue;
+                }
+                this._offline.delete(host);
                 return MyNows.parseEnvelope(res.body);
             } catch (e) {
-                lastErr = String(e && e.message ? e.message : e);
-                if (/^(访问受限|接口错误)/.test(lastErr)) throw e;
+                const message = String(e && e.message ? e.message : e);
+                if (/^(访问受限|接口错误)/.test(message)) throw e;
+                fail(line, "连接或响应异常: " + message);
             }
         }
-        throw new Error("cola漫画接口请求失败，请切换移动网络后重试: " + lastErr);
+        throw new Error("cola漫画暂不可用（" + failures.join("，") + "），请稍后重试");
     }
-    apiGet(path) { return this.request("GET", path, undefined); }
+
+    async apiGet(path) {
+        if (this._requests.has(path)) return this._requests.get(path);
+        const task = this.request("GET", path, undefined);
+        this._requests.set(path, task);
+        try { return await task; } finally { this._requests.delete(path); }
+    }
+
+    // Only public library pages. Never persist headers, login data or chapter URLs.
+    async libraryPage(path, page) {
+        const key = "libraryPagesV1";
+        const entries = () => {
+            try {
+                const rows = this.loadData(key);
+                if (Array.isArray(rows)) return rows.filter(row =>
+                    row && row.at <= Date.now() && Date.now() - row.at < 86400000 && Array.isArray(row.comics));
+            } catch (_) {}
+            return [];
+        };
+        try {
+            const result = this.pageResult(await this.apiGet(path), page);
+            if (result.comics.length) {
+                try {
+                    const rows = entries().filter(row => row.path !== path);
+                    const comics = result.comics.map(c => ({
+                        id: c.id, title: c.title, cover: c.cover, tags: c.tags, subTitle: c.subTitle || c.subtitle || "",
+                    }));
+                    this.saveData(key, [{ path, at: Date.now(), comics }, ...rows].slice(0, 6));
+                } catch (_) {}
+            }
+            return result;
+        } catch (e) {
+            if (!/^(访问受限|cola漫画暂不可用)/.test(String(e.message))) throw e;
+            const saved = entries().find(row => row.path === path);
+            if (!saved) throw e;
+            const comics = saved.comics.map(c => new Comic({ ...c, subTitle: "缓存 · " + c.subTitle }));
+            return { comics, maxPage: page };
+        }
+    }
     apiPost(path, body) { return this.request("POST", path, body); }
 
     // ======================= 数据映射工具 =======================
@@ -830,8 +971,7 @@ class MyNows extends ComicSource {
                 const picked = MyNows.resolveFilters(MYNOS_FILTER_GROUPS, options, filters);
                 const p = Math.max(1, Number(page) || 1);
                 const path = `/api/library/list/comic/${picked["分类"]}/${picked["标签"]}/${picked["地区"]}/${picked["状态"]}/${picked["排序"]}/${p}.bc`;
-                const d = await this.apiGet(path);
-                return this.pageResult(d, p);
+                return this.libraryPage(path, p);
             },
         },
     ];
@@ -902,8 +1042,7 @@ class MyNows extends ComicSource {
             if (picked["排序"]) sort = picked["排序"];
 
             const path = `/api/library/list/comic/${encodeURIComponent(cat)}/${encodeURIComponent(tag)}/${encodeURIComponent(region)}/${encodeURIComponent(serialize)}/${encodeURIComponent(sort)}/${p}.bc`;
-            const d = await this.apiGet(path);
-            return this.pageResult(d, p);
+            return this.libraryPage(path, p);
         },
     };
 
@@ -1126,6 +1265,8 @@ class MyNows extends ComicSource {
             headers.http_client = "dart:io";
             return {
                 headers: headers,
+                clientCertificate: MYNOS_MTLS_IDENTITY.clientCertificate,
+                clientKey: MYNOS_MTLS_IDENTITY.clientKey,
                 // onResponse 必须返回 ArrayBuffer：Dart 侧结果经过 _jsToDart 会变成 Uint8List / List<int>。
                 onResponse: (data) => this.handlePage(data, key),
             };

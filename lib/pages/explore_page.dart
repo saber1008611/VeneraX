@@ -952,9 +952,11 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
                             change: change,
                             launch: (i, id) {
                               final rankOpt = filters[i];
-                              if (rankOpt.exclusive == false) {
+                              if (rankOpt.exclusive == false &&
+                                  rankOpt.compatibleWith == null) {
                                 temp[i] = id;
-                              } else if (rankOpt.compatibleWith != null) {
+                              } else if (rankOpt.compatibleWith != null ||
+                                  rankOpt.exclusive == true) {
                                 final group = selectedGroup();
                                 final clear = temp[i] == id;
                                 for (var j = 0; j < filters.length; j++) {
@@ -1003,7 +1005,11 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
                                   }
                                 }
                               }
-                              Navigator.of(context).pop(true);
+                              if (rankOpt.instantApply == false) {
+                                setSheetState(() {});
+                              } else {
+                                Navigator.of(context).pop(true);
+                              }
                             },
                           ),
                         ),

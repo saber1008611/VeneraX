@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 import 'package:rhttp/rhttp.dart' as rhttp;
@@ -75,8 +76,21 @@ HttpClientAdapter createIOAdapter({bool enableProxy = true}) =>
 HttpClient createIOHttpClient({
   String? proxy,
   Map<String, List<String>>? extraOverrides,
+  String? clientCertificate,
+  String? clientKey,
 }) {
-  final client = HttpClient();
+  final hasIdentity = clientCertificate != null && clientKey != null;
+  final tlsContext = hasIdentity
+      ? (SecurityContext(withTrustedRoots: true)
+          ..useCertificateChainBytes(utf8.encode(clientCertificate))
+          ..usePrivateKeyBytes(utf8.encode(clientKey)))
+      : null;
+  final HttpClient client;
+  if (hasIdentity) {
+    client = HttpClient(context: tlsContext);
+  } else {
+    client = HttpClient();
+  }
   client.maxConnectionsPerHost = 12;
   client.idleTimeout = const Duration(seconds: 30);
   client.findProxy = (uri) => proxy == null ? 'DIRECT' : 'PROXY $proxy';
@@ -94,7 +108,7 @@ HttpClient createIOHttpClient({
       : const <String, List<String>>{};
   if (overrides.isNotEmpty) {
     client.connectionFactory = (uri, proxyHost, proxyPort) =>
-        _connectDioHttp(uri, overrides, ignoreBadCertificate);
+        _connectDioHttp(uri, overrides, ignoreBadCertificate, tlsContext);
   }
   return client;
 }
@@ -108,6 +122,7 @@ Future<ConnectionTask<Socket>> _connectDioHttp(
   Uri uri,
   Map<String, List<String>> overrides,
   bool ignoreBadCertificate,
+  SecurityContext? tlsContext,
 ) async {
   final configured = overrides[uri.host];
   if (configured == null || configured.isEmpty) {
@@ -115,7 +130,7 @@ Future<ConnectionTask<Socket>> _connectDioHttp(
       uri.host,
       uri.port,
     ).timeout(const Duration(seconds: 6));
-    return _secureDioTask(uri, task, ignoreBadCertificate);
+    return _secureDioTask(uri, task, ignoreBadCertificate, tlsContext);
   }
 
   final start = _dioDnsNext[uri.host] ?? 0;
@@ -129,7 +144,7 @@ Future<ConnectionTask<Socket>> _connectDioHttp(
         address,
         uri.port,
       ).timeout(const Duration(seconds: 6));
-      return await _secureDioTask(uri, task, ignoreBadCertificate);
+      return await _secureDioTask(uri, task, ignoreBadCertificate, tlsContext);
     } catch (e, st) {
       lastError = e;
       lastStack = st;
@@ -145,6 +160,7 @@ Future<ConnectionTask<Socket>> _secureDioTask(
   Uri uri,
   ConnectionTask<Socket> task,
   bool ignoreBadCertificate,
+  SecurityContext? tlsContext,
 ) async {
   if (uri.scheme != 'https') return task;
   try {
@@ -152,6 +168,7 @@ Future<ConnectionTask<Socket>> _secureDioTask(
     final socket = await SecureSocket.secure(
       raw,
       host: uri.host,
+      context: tlsContext,
       onBadCertificate: ignoreBadCertificate ? (_) => true : null,
     ).timeout(const Duration(seconds: 8));
     return ConnectionTask.fromSocket(Future.value(socket), task.cancel);
@@ -172,11 +189,20 @@ final Map<String, IOHttpClientAdapter> _sharedIOImageAdapters = {};
 IOHttpClientAdapter sharedIOImageAdapter({
   String? proxy,
   Map<String, List<String>>? extraOverrides,
-}) => sharedIOHttpAdapter(proxy: proxy, extraOverrides: extraOverrides);
+  String? clientCertificate,
+  String? clientKey,
+}) => sharedIOHttpAdapter(
+  proxy: proxy,
+  extraOverrides: extraOverrides,
+  clientCertificate: clientCertificate,
+  clientKey: clientKey,
+);
 
 IOHttpClientAdapter sharedIOHttpAdapter({
   String? proxy,
   Map<String, List<String>>? extraOverrides,
+  String? clientCertificate,
+  String? clientKey,
 }) {
   final enabled = appdata.settings['enableDnsOverrides'] == true;
   final effectiveOverrides = proxy == null
@@ -187,10 +213,16 @@ IOHttpClientAdapter sharedIOHttpAdapter({
           extraOverrides: extraOverrides,
         )
       : const <String, List<String>>{};
+  final identityFingerprint = clientCertificate == null || clientKey == null
+      ? null
+      : crypto.sha256
+            .convert(utf8.encode('$clientCertificate\n$clientKey'))
+            .toString();
   final key = jsonEncode([
     proxy,
     effectiveOverrides,
     appdata.settings['ignoreBadCertificate'] == true,
+    identityFingerprint,
   ]);
   return _sharedIOImageAdapters.putIfAbsent(
     key,
@@ -198,6 +230,8 @@ IOHttpClientAdapter sharedIOHttpAdapter({
       createHttpClient: () => createIOHttpClient(
         proxy: proxy,
         extraOverrides: extraOverrides,
+        clientCertificate: clientCertificate,
+        clientKey: clientKey,
       ),
     ),
   );
@@ -219,7 +253,7 @@ class SourceDnsRegistry {
       final h = host.trim().toLowerCase();
       final valid = addrs
           .map((a) => a.trim())
-          .where((a) => a.isNotEmpty)
+          .where(DohResolver.isUsablePublicIpv4)
           .toList();
       if (h.isNotEmpty && valid.isNotEmpty) {
         normalized[h] = valid;
@@ -307,7 +341,7 @@ Map<String, List<String>> resolveDnsOverrides({
         final h = host.trim().toLowerCase();
         final valid = addrs
             .map((a) => a.trim())
-            .where((a) => a.isNotEmpty)
+            .where(DohResolver.isUsablePublicIpv4)
             .toList();
         if (h.isNotEmpty && valid.isNotEmpty) {
           result[h] = valid;
@@ -345,7 +379,7 @@ Map<String, List<String>> buildRhttpDnsOverrides({
     }
 
     if (addresses.isNotEmpty) {
-      result[host.trim()] = addresses;
+      result[host.trim().toLowerCase()] = addresses;
     }
   }
   return result;
@@ -357,10 +391,13 @@ rhttp.ClientSettings buildRhttpClientSettings({
   required Object? dnsOverrides,
   required bool sni,
   required bool verifyCertificates,
+  String? clientCertificate,
+  String? clientKey,
   Duration? timeout,
   Map<String, List<String>>? extraDnsOverrides,
   rhttp.HttpVersionPref httpVersionPref = rhttp.HttpVersionPref.all,
 }) {
+  final hasIdentity = clientCertificate != null && clientKey != null;
   return rhttp.ClientSettings(
     proxySettings: proxy == null
         ? const rhttp.ProxySettings.noProxy()
@@ -385,8 +422,46 @@ rhttp.ClientSettings buildRhttpClientSettings({
     tlsSettings: rhttp.TlsSettings(
       sni: sni,
       verifyCertificates: verifyCertificates,
+      clientCertificate: hasIdentity
+          ? rhttp.ClientCertificate(
+              certificate: clientCertificate,
+              privateKey: clientKey,
+            )
+          : null,
     ),
   );
+}
+
+/// Shared policy for source requests, thumbnails and reader images.
+Future<Map<String, List<String>>?> resolveRequestDns(
+  String? requestHost,
+  String? proxy,
+  Map extra,
+) async {
+  if (proxy != null) return null;
+  final host = requestHost?.toLowerCase() ?? '';
+  final raw = extra['dnsFallback'];
+  final explicit = raw is Map
+      ? buildRhttpDnsOverrides(enabled: true, config: raw)
+      : <String, List<String>>{};
+  final valid = <String, List<String>>{};
+  for (final entry in explicit.entries) {
+    final ips = entry.value.where(DohResolver.isUsablePublicIpv4).toList();
+    if (ips.isNotEmpty) valid[entry.key.toLowerCase()] = ips;
+  }
+  if (host.isNotEmpty &&
+      !valid.containsKey(host) &&
+      (extra['dohFallback'] == true || SourceDnsRegistry.shouldUseDoh(host))) {
+    final user = buildRhttpDnsOverrides(
+      enabled: appdata.settings['enableDnsOverrides'] == true,
+      config: appdata.settings['dnsOverrides'],
+    );
+    if (!user.containsKey(host)) {
+      final addresses = await DohResolver.resolve(host);
+      if (addresses.isNotEmpty) valid[host] = addresses;
+    }
+  }
+  return valid.isEmpty ? null : valid;
 }
 
 class RHttpAdapter implements HttpClientAdapter {
@@ -399,14 +474,14 @@ class RHttpAdapter implements HttpClientAdapter {
   /// the existing behavior for long streaming image reads.
   final Duration? timeout;
 
-  Future<rhttp.ClientSettings> get settings async => (await _resolveClient(
-    httpVersionPref: rhttp.HttpVersionPref.all,
-  )).$1;
+  Future<rhttp.ClientSettings> get settings async =>
+      (await _resolveClient(httpVersionPref: rhttp.HttpVersionPref.all)).$1;
 
   static Object _poolKey({
     required String? proxy,
     required bool sni,
     required bool verify,
+    required String? identity,
     required Map<String, List<String>> overrides,
     required Duration? timeout,
     required rhttp.HttpVersionPref httpVersionPref,
@@ -414,14 +489,22 @@ class RHttpAdapter implements HttpClientAdapter {
     proxy,
     sni,
     verify,
+    identity,
     jsonEncode(overrides),
     timeout?.inMilliseconds,
     httpVersionPref,
   );
 
+  static String? _identityFingerprint(String? certificate, String? key) {
+    if (certificate == null || key == null) return null;
+    return crypto.sha256.convert(utf8.encode('$certificate\n$key')).toString();
+  }
+
   Future<(rhttp.ClientSettings, Object, String?)> _resolveClient({
     required rhttp.HttpVersionPref httpVersionPref,
     Map<String, List<String>>? extraDnsOverrides,
+    String? clientCertificate,
+    String? clientKey,
   }) async {
     final proxy = enableProxy ? await getProxy() : null;
     final sni = appdata.settings['sni'] != false;
@@ -438,6 +521,7 @@ class RHttpAdapter implements HttpClientAdapter {
       proxy: proxy,
       sni: sni,
       verify: verify,
+      identity: _identityFingerprint(clientCertificate, clientKey),
       overrides: effectiveOverrides,
       timeout: timeout,
       httpVersionPref: httpVersionPref,
@@ -448,6 +532,8 @@ class RHttpAdapter implements HttpClientAdapter {
       dnsOverrides: dns,
       sni: sni,
       verifyCertificates: verify,
+      clientCertificate: clientCertificate,
+      clientKey: clientKey,
       timeout: timeout,
       extraDnsOverrides: extraDnsOverrides,
       httpVersionPref: httpVersionPref,
@@ -486,28 +572,32 @@ class RHttpAdapter implements HttpClientAdapter {
         : rhttp.HttpVersionPref.all;
 
     final proxy = enableProxy ? await getProxy() : null;
-    final extraDns = _parseExtraDnsOverrides(options.extra['dnsFallback']);
-    final userOverrides = buildRhttpDnsOverrides(
-      enabled: appdata.settings['enableDnsOverrides'] == true,
-      config: appdata.settings['dnsOverrides'],
+    final effectiveExtraDns = await resolveRequestDns(
+      options.uri.host,
+      proxy,
+      options.extra,
     );
-    final host = options.uri.host.toLowerCase();
-    final wantDoh =
-        proxy == null &&
-        !userOverrides.containsKey(host) &&
-        (options.extra['dohFallback'] == true ||
-            SourceDnsRegistry.shouldUseDoh(host));
-    Map<String, List<String>>? effectiveExtraDns = extraDns;
-    if (wantDoh) {
-      final resolved = await DohResolver.resolve(host);
-      if (resolved.isNotEmpty) {
-        effectiveExtraDns = {...?extraDns, host: resolved};
-      }
+    final rawCertificate = options.extra['clientCertificate'];
+    final rawKey = options.extra['clientKey'];
+    final clientCertificate =
+        rawCertificate is String && rawCertificate.trim().isNotEmpty
+        ? rawCertificate
+        : null;
+    final clientKey = rawKey is String && rawKey.trim().isNotEmpty
+        ? rawKey
+        : null;
+    if ((clientCertificate == null) != (clientKey == null)) {
+      throw ArgumentError(
+        'clientCertificate and clientKey must be supplied together',
+      );
     }
+    final identity = _identityFingerprint(clientCertificate, clientKey);
 
     final (configured, poolKey, _) = await _resolveClient(
       httpVersionPref: httpVersionPref,
       extraDnsOverrides: effectiveExtraDns,
+      clientCertificate: clientCertificate,
+      clientKey: clientKey,
     );
 
     // dio only reports the cancellation to its own caller; without forwarding
@@ -541,6 +631,7 @@ class RHttpAdapter implements HttpClientAdapter {
         proxy: proxy,
         sni: configured.tlsSettings?.sni ?? true,
         verify: configured.tlsSettings?.verifyCertificates ?? true,
+        identity: identity,
         overrides: resolveDnsOverrides(
           proxy: proxy,
           enabled: appdata.settings['enableDnsOverrides'] == true,
@@ -618,6 +709,7 @@ class RHttpAdapter implements HttpClientAdapter {
               proxy: proxy,
               sni: configured.tlsSettings?.sni ?? true,
               verify: configured.tlsSettings?.verifyCertificates ?? true,
+              identity: identity,
               overrides: resolveDnsOverrides(
                 proxy: proxy,
                 enabled: appdata.settings['enableDnsOverrides'] == true,
@@ -687,12 +779,6 @@ class RHttpAdapter implements HttpClientAdapter {
       isRedirect: false,
       headers: headers,
     );
-  }
-
-  static Map<String, List<String>>? _parseExtraDnsOverrides(Object? raw) {
-    if (raw is! Map) return null;
-    final parsed = buildRhttpDnsOverrides(enabled: true, config: raw);
-    return parsed.isEmpty ? null : parsed;
   }
 
   Future<rhttp.HttpResponse> _requestPooled(

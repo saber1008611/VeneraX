@@ -10,7 +10,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
-    '15 bundled sources parse with VeneraX QuickJS and expose filters',
+    '16 bundled sources parse with VeneraX QuickJS and expose filters',
     () async {
       final temp = await Directory.systemTemp.createTemp('filter-sources-');
       final previous = debugDefaultTargetPlatformOverride;
@@ -32,7 +32,7 @@ void main() {
                   p.startsWith('assets/source_updates/') && p.endsWith('.js'),
             )
             .toList();
-        expect(paths, hasLength(15));
+        expect(paths, hasLength(16));
         final keys = <String>{};
         var links = 0;
         for (final path in paths) {

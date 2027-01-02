@@ -520,7 +520,7 @@ let Network = {
      * @returns {Promise<{status: number, headers: {}, body: string}>} The response from the request.
      */
     async get(url, headers, extra) {
-        return this.sendRequest('GET', url, headers, extra);
+        return this.sendRequest('GET', url, headers, null, extra);
     },
 
     /**
@@ -567,7 +567,7 @@ let Network = {
      * @returns {Promise<{status: number, headers: {}, body: string}>} The response from the request.
      */
     async delete(url, headers, extra) {
-        return this.sendRequest('DELETE', url, headers, extra);
+        return this.sendRequest('DELETE', url, headers, null, extra);
     },
 
     /**
@@ -1143,7 +1143,7 @@ function Comment({userName, avatar, content, time, replyCount, id, isLiked, scor
  *
  * To keep the compatibility with the old version, do not use the constructor. Consider creating a new object with the properties directly.
  */
-function ImageLoadingConfig({url, method, data, headers, onResponse, modifyImage, onLoadFailed}) {
+function ImageLoadingConfig({url, method, data, headers, onResponse, modifyImage, onLoadFailed, dnsFallback, dohFallback, preferHttp3}) {
     this.url = url;
     this.method = method;
     this.data = data;
@@ -1151,6 +1151,9 @@ function ImageLoadingConfig({url, method, data, headers, onResponse, modifyImage
     this.onResponse = onResponse;
     this.modifyImage = modifyImage;
     this.onLoadFailed = onLoadFailed;
+    if (dnsFallback) this.dnsFallback = dnsFallback;
+    if (dohFallback) this.dohFallback = true;
+    if (preferHttp3) this.preferHttp3 = true;
 }
 
 class ComicSource {

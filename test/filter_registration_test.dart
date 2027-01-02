@@ -39,7 +39,7 @@ void main() {
       }
       await ComicSourceManager().init();
       final sources = ComicSourceManager().scriptSources;
-      expect(sources, hasLength(15));
+      expect(sources, hasLength(16));
       final titles = appdata.settings['explore_pages'] as List;
       for (final s in sources) {
         final title = s.explorePages.first.title;
@@ -56,7 +56,7 @@ void main() {
       }
       expect(
         sources.map((s) => s.explorePages.first.title).toSet(),
-        hasLength(15),
+        hasLength(16),
       );
       await Future<void>.delayed(const Duration(milliseconds: 200));
       debugDefaultTargetPlatformOverride = null;
